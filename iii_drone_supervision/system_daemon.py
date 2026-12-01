@@ -20,6 +20,7 @@ import traceback
 
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
+from .runtime_session import JOURNAL_EXPORT_PERIOD_SEC, JournalExporter, RuntimeSession
 from .log_retention import (
     BoundedLogStream,
     DEFAULT_DAEMON_LOG_MAX_BYTES,
@@ -145,13 +146,73 @@ async def _maybe_await(result):
     return result
 
 
+def _reason(request: dict) -> str | None:
+    """The optional ``reason`` of a boot, stop or shutdown: the session's
+    start or end reason (e.g. "auto stop: disarmed")."""
+    reason = request.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return None
+
+
+class _SessionJournalCopier:
+    """Copies the runtime units' journal into the active session every period.
+
+    The copy is incremental, so a cut power loses at most one period. A
+    session that ended or was replaced gets a last copy.
+    """
+
+    def __init__(
+        self,
+        manager: SystemManager,
+        exporter: JournalExporter | None = None,
+        period_sec: float = JOURNAL_EXPORT_PERIOD_SEC,
+    ):
+        self._manager = manager
+        self._exporter = exporter if exporter is not None else JournalExporter()
+        self._period_sec = period_sec
+        self._stopped = Event()
+        self._thread: Thread | None = None
+        self._last: RuntimeSession | None = None
+
+    def copy_once(self) -> None:
+        active_session = getattr(self._manager, "active_session", None)
+        session = active_session() if callable(active_session) else None
+        if self._last is not None and self._last is not session:
+            self._exporter.export(self._last)
+        self._last = session
+        self._exporter.export(session)
+
+    def _run(self) -> None:
+        while not self._stopped.wait(self._period_sec):
+            self.copy_once()
+
+    def start(self) -> None:
+        if not self._exporter.available:
+            return
+        self._thread = Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop copying, after a last copy of the session's journal."""
+        self._stopped.set()
+        if self._thread is None:
+            return
+        # A copy in progress finishes first (journalctl has a timeout).
+        self._thread.join(timeout=15.0)
+        self.copy_once()
+
+
 async def _handle_request(manager: SystemManager, request: dict) -> dict:
     command = request["command"]
     try:
         if command == "ping":
             return {"ok": True, "result": {"booted": manager.booted}}
         if command == "boot":
-            return {"ok": True, "result": manager.boot(request["profile"])}
+            return {
+                "ok": True,
+                "result": manager.boot(request["profile"], reason=_reason(request)),
+            }
         if command == "start":
             return {
                 "ok": True,
@@ -170,6 +231,7 @@ async def _handle_request(manager: SystemManager, request: dict) -> dict:
                     cleanup=request["cleanup"],
                     select_nodes=request["select_nodes"],
                     include_dependencies=request["include_dependencies"],
+                    reason=_reason(request),
                 ),
             }
         if command == "restart":
@@ -190,6 +252,7 @@ async def _handle_request(manager: SystemManager, request: dict) -> dict:
                     manager.shutdown_runtime(
                         select_nodes=request["select_nodes"],
                         include_dependencies=request["include_dependencies"],
+                        reason=_reason(request),
                     )
                 ),
             }
@@ -249,6 +312,8 @@ def serve(socket_path: Path) -> None:
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
         )
         server_thread.start()
+        journal_copier = _SessionJournalCopier(manager)
+        journal_copier.start()
 
         def request_stop(signum, frame):
             del frame
@@ -270,6 +335,7 @@ def serve(socket_path: Path) -> None:
             server.server_close()
             server_thread.join(timeout=1.0)
             manager.close()
+            journal_copier.stop()
             if socket_path.exists():
                 socket_path.unlink()
 
@@ -283,10 +349,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    configured = os.environ.get("III_SYSTEM_DAEMON_LOG")
+    if configured == "-":
+        # Under systemd: log to the journal, which the active session copies
+        # into its journal/ folder.
+        serve(Path(args.socket))
+        return 0
     daemon_log = Path(
-        os.environ.get(
-            "III_SYSTEM_DAEMON_LOG", resolve_runtime_dir() / "system_manager.log"
-        )
+        configured or resolve_runtime_dir() / "system_manager.log"
     ).expanduser()
     max_bytes = configured_max_bytes(
         "III_SYSTEM_DAEMON_LOG_MAX_BYTES",

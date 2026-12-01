@@ -193,7 +193,24 @@ This separation is intentional:
 
 ## Logs And Visibility
 
-Each launched entity and daemon-managed service gets its own log directory under the resolved runtime/log base path. The CLI uses daemon-reported log directories for:
+Every system run is a runtime session ([`runtime_session.py`](iii_drone_supervision/runtime_session.py)): `boot` opens it, a whole-system `stop` or a `shutdown` ends it. It logs into the flight data tree, next to the flight recordings and PX4 logs:
+
+```text
+<workspace>/flight-data/<profile>/logs/<UTC date>/<session id>/
+  session.yaml          session_id, profile, host, started_at, start_reason, source;
+                        ended_at and end_reason at a clean stop (none: cut off)
+  <entity>/process.log  every run of the entity (bounded)
+  <entity>/current.log  the current run
+  <entity>/ros/         the entity's ROS_LOG_DIR
+  journal/              runtime_api.log, system_daemon.log (journal copied every 30 s)
+  flights.txt           flight ids the flight recorder started in the session
+```
+
+The session id is the UTC start time (`2026-12-01_14-15-02Z`, `_2` on a clash). `session.yaml` is written at the start and rewritten at a clean stop, so a power cut leaves a session without `ended_at`. Every entity and service gets `III_SESSION_ID` and `III_SESSION_DIR`. At each session start, the oldest whole sessions beyond `III_SESSION_LOG_MAX_BYTES` (default 2 GB) in the profile's `logs/` are deleted (never the active session or `ground/`). `III_FLIGHT_DATA_ROOT` moves the tree for isolated harnesses.
+
+`boot`, `stop` and `shutdown` requests take an optional `reason`, recorded as the session's `start_reason` or `end_reason` (defaults: `system start`, `system stop`, `system shutdown`). A whole-system start after a stop resumes the session (its processes run on). `status`, `runtime_status` and `boot` report `session_id`, `session_dir` and `session_started_at` (null when not booted).
+
+The CLI uses daemon-reported log directories for:
 
 - `iii system logs <entity_id>`
 - tmux panes that follow per-entity logs

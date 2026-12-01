@@ -7,8 +7,8 @@ from iii_drone_supervision.system_daemon import _handle_request
 class _FakeManager:
     booted = False
 
-    def boot(self, profile):
-        return {"profile": profile}
+    def boot(self, profile, reason=None):
+        return {"profile": profile} if reason is None else {"profile": profile, "reason": reason}
 
     def start(self, **kwargs):
         return kwargs

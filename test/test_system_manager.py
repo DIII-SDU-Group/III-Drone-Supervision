@@ -10,6 +10,7 @@ import pytest
 
 from iii_drone_supervision.system_manager import EntityRuntimeState, SystemManager
 import iii_drone_supervision.system_manager as system_manager_module
+from iii_drone_supervision.runtime_session import open_session
 
 
 def test_launch_description_propagates_selected_profile_to_children(tmp_path, monkeypatch):
@@ -25,9 +26,9 @@ def test_launch_description_propagates_selected_profile_to_children(tmp_path, mo
 
     monkeypatch.setattr(system_manager_module, "get_system_profile", lambda _name: profile)
     monkeypatch.setattr(system_manager_module, "resolve_ros_params_file", lambda _name: "/tmp/hil.yaml")
-    monkeypatch.setattr(system_manager_module, "entity_log_dir", lambda *_args: tmp_path)
+    session = open_session("hil", root=tmp_path, source=lambda: "")
 
-    description = manager._build_launch_description("hil", generation=1)
+    description = manager._build_launch_description("hil", generation=1, session=session)
     group = next(action for action in description.entities if isinstance(action, GroupAction))
     context = LaunchContext()
     environment = {
@@ -37,6 +38,10 @@ def test_launch_description_propagates_selected_profile_to_children(tmp_path, mo
     }
 
     assert environment["III_SYSTEM_PROFILE"] == "hil"
+    assert environment["III_SESSION_ID"] == session.session_id
+    assert environment["III_SESSION_DIR"] == str(session.directory)
+    assert environment["ROS_LOG_DIR"] == str(session.directory / "configuration_server" / "ros")
+    assert manager.log_dir("configuration_server") == str(session.directory / "configuration_server")
 
 
 class _ProcessEvent:

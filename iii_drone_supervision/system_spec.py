@@ -14,6 +14,8 @@ from launch.actions import GroupAction, SetEnvironmentVariable
 from launch_ros.actions import Node
 from iii_drone_configuration.schema_utils import resolve_active_parameter_file, seed_runtime_configuration
 
+from .runtime_session import RuntimeSession, open_session
+
 
 LaunchFactory = Callable[[str], Node]
 ServiceCommandFactory = Callable[[str], str]
@@ -158,17 +160,6 @@ def resolve_runtime_dir() -> Path:
     if workspace_root is not None:
         return workspace_root / "runtime"
     return Path.home() / ".cache" / "iii_drone" / "runtime"
-
-
-def resolve_log_base_dir(profile_name: str) -> Path:
-    base = os.environ.get("ROS_LOG_DIR_BASE")
-    if base:
-        return Path(base).expanduser() / profile_name
-    return resolve_runtime_dir() / "logs" / profile_name
-
-
-def entity_log_dir(profile_name: str, entity_id: str) -> Path:
-    return resolve_log_base_dir(profile_name) / entity_id
 
 
 def resolve_ros_params_file(profile_name: str) -> str:
@@ -760,21 +751,31 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
     return profile
 
 
-def build_system_launch_description(profile_name: str) -> LaunchDescription:
+def build_system_launch_description(
+    profile_name: str, session: RuntimeSession | None = None
+) -> LaunchDescription:
+    """The whole graph as one launch description, logging into ``session``.
+
+    A direct ``ros2 launch`` is a system run of its own: without a session,
+    one is opened for it.
+    """
     profile = get_system_profile(profile_name)
+    if session is None:
+        session = open_session(profile.name, start_reason="ros2 launch")
     launch_entities = []
     for entity in profile.entities:
-        launch_entities.append(build_entity_launch_group(profile.name, entity))
+        launch_entities.append(build_entity_launch_group(profile.name, entity, session))
     return LaunchDescription(launch_entities)
 
 
-def build_entity_launch_group(profile_name: str, entity: SystemEntitySpec) -> GroupAction:
-    log_dir = entity_log_dir(profile_name, entity.entity_id)
-    log_dir.mkdir(parents=True, exist_ok=True)
+def build_entity_launch_group(
+    profile_name: str, entity: SystemEntitySpec, session: RuntimeSession
+) -> GroupAction:
+    _, session_environment = session.prepare_entity(entity.entity_id)
     action = entity.launch_factory(profile_name)
     active_parameter_file = resolve_ros_params_file(profile_name)
     environment_actions = [
-        SetEnvironmentVariable("ROS_LOG_DIR", str(log_dir)),
+        *(SetEnvironmentVariable(name, value) for name, value in session_environment.items()),
         SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
         SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
     ]

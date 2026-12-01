@@ -393,11 +393,21 @@ class ServiceReadinessMonitor:
 class ServiceProcess:
     """Owns one daemon-managed process plus readiness monitoring and logs."""
 
-    def __init__(self, spec: SystemServiceSpec, profile_name: str, node: Node, log_dir: Path):
+    def __init__(
+        self,
+        spec: SystemServiceSpec,
+        profile_name: str,
+        node: Node,
+        log_dir: Path,
+        *,
+        environment: dict[str, str] | None = None,
+    ):
         self.spec = spec
         self.profile_name = profile_name
         self._node = node
         self._log_dir = log_dir
+        # Added to the daemon's environment (the session's variables).
+        self._environment = dict(environment or {})
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._monitor = ServiceReadinessMonitor(node, spec)
 
@@ -517,7 +527,7 @@ class ServiceProcess:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
-                    env=os.environ.copy(),
+                    env={**os.environ, **self._environment},
                 )
             except Exception as exc:
                 self._last_returncode = None

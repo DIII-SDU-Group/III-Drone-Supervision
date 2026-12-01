@@ -13,9 +13,9 @@ from iii_drone_supervision.system_spec import (
     SystemProfileSpec,
     build_entity_launch_group,
     build_system_launch_description,
-    entity_log_dir,
     get_system_profile,
 )
+from iii_drone_supervision.runtime_session import open_session
 from iii_drone_supervision.tmux_spec import get_tmux_session_spec
 
 
@@ -471,12 +471,13 @@ def test_micro_ros_agent_binary_can_be_bound_to_host_tool(monkeypatch):
 
 
 def test_launch_description_wraps_each_entity_in_log_directory_group(tmp_path, monkeypatch):
-    monkeypatch.setenv("ROS_LOG_DIR_BASE", str(tmp_path))
+    monkeypatch.setenv("III_FLIGHT_DATA_ROOT", str(tmp_path / "flight-data"))
     monkeypatch.setenv("CONFIG_BASE_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("III_OPERATIONS_ROOT", str(tmp_path / "operations"))
 
     profile = get_system_profile("sim")
-    group = build_entity_launch_group(profile.name, profile.entities[0])
+    session = open_session("sim", source=lambda: "")
+    group = build_entity_launch_group(profile.name, profile.entities[0], session)
 
     assert isinstance(group, GroupAction)
     sub_entities = group.get_sub_entities()
@@ -488,9 +489,13 @@ def test_launch_description_wraps_each_entity_in_log_directory_group(tmp_path, m
         if isinstance(entity, SetEnvironmentVariable)
     }
     assert environment["III_SYSTEM_PROFILE"] == "sim"
-    assert entity_log_dir("sim", profile.entities[0].entity_id) == Path(tmp_path) / "sim" / profile.entities[0].entity_id
+    assert environment["III_SESSION_ID"] == session.session_id
+    assert environment["ROS_LOG_DIR"] == str(
+        session.directory / profile.entities[0].entity_id / "ros"
+    )
+    assert session.directory.parent.parent == Path(tmp_path) / "flight-data" / "sim" / "logs"
 
-    description = build_system_launch_description("sim")
+    description = build_system_launch_description("sim", session)
     assert len(description.entities) == len(profile.entities)
 
 

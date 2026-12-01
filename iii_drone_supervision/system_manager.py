@@ -22,7 +22,13 @@ from lifecycle_msgs.msg import State
 
 from .service_manager import ServiceProcess
 from .supervisor import Supervisor
-from .system_spec import entity_log_dir, get_system_profile, resolve_ros_params_file
+from .system_spec import get_system_profile, resolve_ros_params_file
+from .runtime_session import (
+    DEFAULT_SHUTDOWN_REASON,
+    DEFAULT_STOP_REASON,
+    RuntimeSession,
+    open_session,
+)
 from .tmux_spec import get_tmux_session_spec
 from .log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
 
@@ -73,6 +79,8 @@ class SystemManager:
 
         self._entity_states: dict[str, EntityRuntimeState] = {}
         self._log_dirs: dict[str, str] = {}
+        # The system run the launched entities log into; see runtime_session.
+        self._session: RuntimeSession | None = None
         self._launch_generation = 0
         self._service_runtimes: dict[str, ServiceProcess] = {}
 
@@ -141,7 +149,9 @@ class SystemManager:
     def booted(self) -> bool:
         return self._booted
 
-    def _build_launch_description(self, profile_name: str, generation: int) -> LaunchDescription:
+    def _build_launch_description(
+        self, profile_name: str, generation: int, session: RuntimeSession
+    ) -> LaunchDescription:
         profile = get_system_profile(profile_name)
         entities = []
         self._entity_states = {}
@@ -149,15 +159,17 @@ class SystemManager:
         active_parameter_file = resolve_ros_params_file(profile_name)
 
         for entity in profile.entities:
-            log_dir = entity_log_dir(profile_name, entity.entity_id)
-            log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir, session_environment = session.prepare_entity(entity.entity_id)
             self._entity_states[entity.entity_id] = EntityRuntimeState(entity_id=entity.entity_id)
             self._log_dirs[entity.entity_id] = str(log_dir)
 
             target_action = entity.launch_factory(profile_name)
             action = GroupAction(
                 [
-                    SetEnvironmentVariable("ROS_LOG_DIR", str(log_dir)),
+                    *(
+                        SetEnvironmentVariable(name, value)
+                        for name, value in session_environment.items()
+                    ),
                     SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
                     SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
                     target_action,
@@ -192,18 +204,53 @@ class SystemManager:
 
         return LaunchDescription(entities)
 
-    def _build_services(self, profile_name: str) -> None:
+    def _build_services(self, profile_name: str, session: RuntimeSession) -> None:
         profile = get_system_profile(profile_name)
         for service in profile.services:
-            log_dir = entity_log_dir(profile_name, service.service_id)
-            log_dir.mkdir(parents=True, exist_ok=True)
+            log_dir, session_environment = session.prepare_entity(service.service_id)
             self._log_dirs[service.service_id] = str(log_dir)
             self._service_runtimes[service.service_id] = ServiceProcess(
                 service,
                 profile_name,
                 self._node,
                 log_dir,
+                environment=session_environment,
             )
+
+    def active_session(self) -> RuntimeSession | None:
+        """The session the launched entities log into; None when not booted."""
+        return getattr(self, "_session", None)
+
+    def _session_status(self) -> dict:
+        session = self.active_session()
+        if session is None:
+            return {"session_id": None, "session_dir": None, "session_started_at": None}
+        return session.status()
+
+    def _end_session(self, reason: str | None, default_reason: str) -> None:
+        session = self.active_session()
+        if session is None or session.ended:
+            return
+        try:
+            session.end(reason or default_reason)
+        except OSError as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_manager] failed to end session {session.session_id}: {exc}", flush=True)
+            return
+        print(
+            f"[system_manager] session {session.session_id} ended: {session.end_reason}",
+            flush=True,
+        )
+
+    def _resume_session(self) -> None:
+        session = self.active_session()
+        if session is None or not session.ended:
+            return
+        try:
+            session.resume()
+        except OSError as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_manager] failed to resume session {session.session_id}: {exc}", flush=True)
+            return
+        print(f"[system_manager] session {session.session_id} resumed by a start", flush=True)
 
     @staticmethod
     def _write_log_file(path, text: str | bytes, *, append: bool = True) -> None:
@@ -384,7 +431,8 @@ class SystemManager:
 
         return callback
 
-    def boot(self, profile_name: str) -> dict:
+    def boot(self, profile_name: str, *, reason: str | None = None) -> dict:
+        """Launch the profile's entities: a new session starts (``reason``)."""
         self._ensure_ros_runtime()
         with self._lock:
             if self._booted:
@@ -397,15 +445,27 @@ class SystemManager:
                     "booted": True,
                     "profile": self._profile_name,
                     "tmux": self.tmux_session_spec(),
+                    **self._session_status(),
                 }
 
             profile = get_system_profile(profile_name)
             self._profile_name = profile.name
             self._launch_generation += 1
             generation = self._launch_generation
-            self._launch_service = LaunchService()
-            launch_description = self._build_launch_description(profile.name, generation)
-            self._build_services(profile.name)
+            session = open_session(profile.name, start_reason=reason)
+            self._session = session
+            print(
+                f"[system_manager] session {session.session_id} started: {session.directory}",
+                flush=True,
+            )
+            try:
+                self._launch_service = LaunchService()
+                launch_description = self._build_launch_description(profile.name, generation, session)
+                self._build_services(profile.name, session)
+            except Exception as exc:
+                self._end_session(f"boot failed: {exc}", DEFAULT_SHUTDOWN_REASON)
+                self._session = None
+                raise
             self._launch_service.include_launch_description(launch_description)
             self._launch_task = asyncio.get_running_loop().create_task(self._launch_service.run_async())
             self._supervisor = Supervisor(
@@ -421,6 +481,7 @@ class SystemManager:
             "booted": True,
             "profile": self._profile_name,
             "tmux": self.tmux_session_spec(),
+            **self._session_status(),
         })
 
     def _require_booted(self) -> None:
@@ -553,6 +614,9 @@ class SystemManager:
         self._ensure_ros_runtime()
         self._require_booted()
         assert self._supervisor is not None
+        # A stopped system started again runs on in the same processes, so
+        # in the same session.
+        self._resume_session()
 
         service_results = self._start_profile_services(select_nodes, wait_ready=bool(select_nodes))
         blocked_nodes = self._nodes_blocked_by_services(select_nodes)
@@ -671,7 +735,16 @@ class SystemManager:
             self._set_desired_active(desired_nodes, activate)
         return self._return_with_health(result)
 
-    def stop(self, *, cleanup: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
+    def stop(
+        self,
+        *,
+        cleanup: bool,
+        select_nodes: list[str],
+        include_dependencies: bool,
+        reason: str | None = None,
+        end_session: bool = True,
+    ) -> dict:
+        """Stop managed nodes; a whole-system stop ends the session (``reason``)."""
         self._ensure_ros_runtime()
         self._require_booted()
         assert self._supervisor is not None
@@ -691,6 +764,8 @@ class SystemManager:
             for service_id, service in sorted(getattr(self, "_service_runtimes", {}).items()):
                 service_results[service_id] = service.stop()
             result["services"] = service_results
+            if end_session:
+                self._end_session(reason, DEFAULT_STOP_REASON)
         return self._return_with_health(result)
 
     async def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
@@ -700,12 +775,13 @@ class SystemManager:
             shutdown_result = await self.shutdown_runtime(
                 select_nodes=[],
                 include_dependencies=include_dependencies,
+                reason="system restart",
             )
             if not shutdown_result.get("success"):
                 shutdown_result.setdefault("error", "System shutdown failed during cold full restart.")
                 return shutdown_result
 
-            boot_result = self.boot(profile_name)
+            boot_result = self.boot(profile_name, reason="system restart")
             if not boot_result.get("booted"):
                 return {
                     "success": False,
@@ -762,6 +838,7 @@ class SystemManager:
             cleanup=cold,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
+            end_session=False,
         )
         if not stop_result["success"]:
             return stop_result
@@ -918,7 +995,14 @@ class SystemManager:
             "survivors": pending,
         }
 
-    async def shutdown_runtime(self, *, select_nodes: list[str], include_dependencies: bool) -> dict:
+    async def shutdown_runtime(
+        self,
+        *,
+        select_nodes: list[str],
+        include_dependencies: bool,
+        reason: str | None = None,
+    ) -> dict:
+        """Shut the launched runtime down; its session ends (``reason``)."""
         self._ensure_ros_runtime()
         if not self._booted:
             return self._return_with_health({"success": True, "message": "System runtime is not booted."})
@@ -959,6 +1043,9 @@ class SystemManager:
             for state in self._entity_states.values():
                 state.alive = False
                 state.pid = None
+        # A session already ended by a whole-system stop keeps that end.
+        self._end_session(reason, DEFAULT_SHUTDOWN_REASON)
+        self._session = None
         result = {
             "success": bool(process_cleanup["success"]),
             "process_cleanup": process_cleanup,
@@ -1063,6 +1150,7 @@ class SystemManager:
         return {
             "booted": self._booted,
             "profile": self._profile_name,
+            **self._session_status(),
             "managed_nodes": managed_nodes,
             "services": self._service_statuses(),
             "processes": {
@@ -1111,6 +1199,7 @@ class SystemManager:
         return {
             "booted": booted,
             "profile": profile,
+            **self._session_status(),
             "active": bool(booted and nodes_active and services_ready),
             "managed_nodes": managed_nodes,
             "services": services,
@@ -1328,6 +1417,7 @@ class SystemManager:
                 service.destroy()
             self._booted = False
             self._service_runtimes = {}
+            self._end_session(None, "system daemon stopped")
         if self._executor is not None and self._node is not None:
             self._executor.remove_node(self._node)
             self._executor.shutdown(timeout_sec=1.0)
