@@ -169,3 +169,41 @@ def test_without_a_server_it_waits_quietly():
             link.run(lambda s: asyncio.sleep(0), 1.0)
     finally:
         link.stop()
+
+
+
+def test_importing_mavsdk_keeps_the_daemons_event_loop_policy(monkeypatch):
+    """mavsdk installs uvloop's policy, which breaks ROS launch's process spawning."""
+    import asyncio
+    import sys
+    import types
+
+    from iii_drone_supervision.flight_data import px4_link
+
+    class ForeignPolicy(asyncio.DefaultEventLoopPolicy):
+        pass
+
+    module = types.ModuleType("mavsdk_grpc")
+
+    class System:
+        pass
+
+    module.System = System
+    original = asyncio.get_event_loop_policy()
+
+    def install_foreign_policy(name, *args, **kwargs):
+        if name == "mavsdk_grpc":
+            asyncio.set_event_loop_policy(ForeignPolicy())
+            return module
+        return real_import(name, *args, **kwargs)
+
+    import builtins
+
+    real_import = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__", install_foreign_policy)
+    monkeypatch.delitem(sys.modules, "mavsdk_grpc", raising=False)
+    try:
+        assert px4_link._import_system() is System
+        assert asyncio.get_event_loop_policy() is original
+    finally:
+        asyncio.set_event_loop_policy(original)

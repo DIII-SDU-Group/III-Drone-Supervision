@@ -71,13 +71,23 @@ def grpc_port_from_environment(environ: dict[str, str] | None = None) -> int:
 
 
 def _import_system() -> Any:
-    """MAVSDK's gRPC ``System`` (``mavsdk_grpc`` is the package's new name)."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)
-        try:
-            from mavsdk_grpc import System  # type: ignore[import-not-found]
-        except ImportError:
-            from mavsdk import System  # type: ignore[import-not-found]
+    """MAVSDK's gRPC ``System`` (``mavsdk_grpc`` is the package's new name).
+
+    Importing it installs uvloop's event loop policy for the whole process.
+    That policy has no child watcher, so ROS launch in the same daemon could
+    no longer start any node; the daemon's own policy is put back.
+    """
+    policy = asyncio.get_event_loop_policy()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            try:
+                from mavsdk_grpc import System  # type: ignore[import-not-found]
+            except ImportError:
+                from mavsdk import System  # type: ignore[import-not-found]
+    finally:
+        if asyncio.get_event_loop_policy() is not policy:
+            asyncio.set_event_loop_policy(policy)
     return System
 
 
