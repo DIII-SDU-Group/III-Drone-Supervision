@@ -15,7 +15,6 @@ from iii_drone_supervision.system_spec import (
     build_system_launch_description,
     get_system_profile,
 )
-from iii_drone_supervision.runtime_session import open_session
 from iii_drone_supervision.tmux_spec import get_tmux_session_spec
 
 
@@ -34,7 +33,6 @@ _CABLE_PROFILE_GRAPHS = {
             "maneuver_controller",
             "powerline_overview_provider",
             "pylon_overview_provider",
-            "rosbag_recorder",
             "mission_executor",
             "tf",
             "sim_assets",
@@ -55,7 +53,6 @@ _CABLE_PROFILE_GRAPHS = {
                     "pl_mapper": "active",
                     "powerline_overview_provider": "active",
                     "pylon_overview_provider": "active",
-                    "rosbag_recorder": "active",
                 }
             },
             "pl_dir_computer": {
@@ -79,7 +76,6 @@ _CABLE_PROFILE_GRAPHS = {
             "maneuver_controller",
             "powerline_overview_provider",
             "pylon_overview_provider",
-            "rosbag_recorder",
             "mission_executor",
             "tf",
             "cable_camera",
@@ -100,7 +96,6 @@ _CABLE_PROFILE_GRAPHS = {
                     "pl_mapper": "active",
                     "powerline_overview_provider": "active",
                     "pylon_overview_provider": "active",
-                    "rosbag_recorder": "active",
                 }
             },
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
@@ -121,7 +116,6 @@ _CABLE_PROFILE_GRAPHS = {
             "maneuver_controller",
             "powerline_overview_provider",
             "pylon_overview_provider",
-            "rosbag_recorder",
             "mission_executor",
             "tf",
             "custom_operation",
@@ -139,7 +133,6 @@ _CABLE_PROFILE_GRAPHS = {
                     "pl_mapper": "active",
                     "powerline_overview_provider": "active",
                     "pylon_overview_provider": "active",
-                    "rosbag_recorder": "active",
                 }
             },
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
@@ -251,7 +244,6 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
         "configuration_server",
         "trajectory_generator",
         "maneuver_controller",
-        "rosbag_recorder",
         "mission_executor",
         "tf",
         "custom_operation",
@@ -284,7 +276,7 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
             "active_depend": {"trajectory_generator": "active", "tf": "active"},
         },
         "mission_executor": {
-            "config_depend": {"maneuver_controller": "active", "rosbag_recorder": "active"},
+            "config_depend": {"maneuver_controller": "active"},
         },
         "custom_operation": {"active_depend": {"mission_executor": "active"}},
     }
@@ -306,7 +298,7 @@ def test_opti_track_pose_relay_service_reads_the_profile_parameter_file(monkeypa
     relay = get_system_profile("opti_track").service_map()["opti_track_pose_relay"]
 
     assert relay.command("opti_track") == (
-        "ros2 run iii_drone_core opti_track_pose_relay --ros-args "
+        "ros2 run iii_drone_core opti_track_pose_relay --ros-args --disable-external-lib-logs "
         "--params-file /config/iii_drone/parameter_sets/opti_track/tracked/default.yaml"
     )
     assert resolved == ["opti_track"]
@@ -470,18 +462,15 @@ def test_micro_ros_agent_binary_can_be_bound_to_host_tool(monkeypatch):
     )
 
 
-def test_launch_description_wraps_each_entity_in_log_directory_group(tmp_path, monkeypatch):
-    monkeypatch.setenv("III_FLIGHT_DATA_ROOT", str(tmp_path / "flight-data"))
+def test_launch_description_wraps_each_entity_in_a_profile_group(tmp_path, monkeypatch):
     monkeypatch.setenv("CONFIG_BASE_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("III_OPERATIONS_ROOT", str(tmp_path / "operations"))
 
     profile = get_system_profile("sim")
-    session = open_session("sim", source=lambda: "")
-    group = build_entity_launch_group(profile.name, profile.entities[0], session)
+    group = build_entity_launch_group(profile.name, profile.entities[0])
 
     assert isinstance(group, GroupAction)
     sub_entities = group.get_sub_entities()
-    assert any(isinstance(entity, SetEnvironmentVariable) for entity in sub_entities)
     context = LaunchContext()
     environment = {
         perform_substitutions(context, entity.name): perform_substitutions(context, entity.value)
@@ -489,14 +478,80 @@ def test_launch_description_wraps_each_entity_in_log_directory_group(tmp_path, m
         if isinstance(entity, SetEnvironmentVariable)
     }
     assert environment["III_SYSTEM_PROFILE"] == "sim"
-    assert environment["III_SESSION_ID"] == session.session_id
-    assert environment["ROS_LOG_DIR"] == str(
-        session.directory / profile.entities[0].entity_id / "ros"
-    )
-    assert session.directory.parent.parent == Path(tmp_path) / "flight-data" / "sim" / "logs"
+    # Node logs are the daemon's captured output in the open flight: no
+    # per-entity ROS log directory and no session variables.
+    assert "ROS_LOG_DIR" not in environment
+    assert not any(name.startswith("III_SESSION") for name in environment)
 
-    description = build_system_launch_description("sim", session)
+    description = build_system_launch_description("sim")
     assert len(description.entities) == len(profile.entities)
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_every_launched_entity_disables_ros_file_logging_and_launch_log_output(profile_name, monkeypatch):
+    captured = []
+    monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: captured.append(kwargs) or kwargs)
+    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda name: f"/active/{name}.yaml")
+    monkeypatch.setattr(system_spec_module, "resolve_node_management_config", lambda name: f"/cfg/{name}")
+
+    profile = get_system_profile(profile_name)
+    for entity in profile.entities:
+        entity.launch_factory(profile_name)
+
+    assert len(captured) == len(profile.entities)
+    for kwargs in captured:
+        assert "--disable-external-lib-logs" in kwargs["ros_arguments"]
+        # Neither the launch log file nor the screen: the daemon receives the
+        # output as process events and writes it into the open flight.
+        assert kwargs["output"] == {"stdout": [], "stderr": []}
+
+    # A direct `ros2 launch` shows the output instead.
+    captured.clear()
+    build_system_launch_description(profile_name)
+    assert {str(kwargs["output"]) for kwargs in captured} == {"screen"}
+
+
+def test_wrapped_ros2_run_commands_disable_ros_file_logging():
+    import yaml
+
+    config_dir = Path(system_spec_module.__file__).resolve().parents[1] / "node_management_config"
+    for name in ("custom_operation.yaml", "cable_camera.yaml"):
+        command = yaml.safe_load((config_dir / name).read_text(encoding="utf-8"))["command"]
+        assert command.startswith("ros2 run ") and "--disable-external-lib-logs" in command
+
+
+_KEEP_RUNNING = {
+    "sim": ["configuration_server", "tf", "charger_gripper", "hough_transformer", "pl_dir_computer",
+            "pl_mapper", "powerline_overview_provider", "pylon_overview_provider"],
+    "real": ["configuration_server", "tf", "charger_gripper", "hough_transformer", "pl_dir_computer",
+             "pl_mapper", "powerline_overview_provider", "pylon_overview_provider", "cable_camera", "mmwave"],
+    "hil": ["configuration_server", "tf", "hough_transformer", "pl_dir_computer", "pl_mapper",
+            "powerline_overview_provider", "pylon_overview_provider"],
+    "opti_track": ["configuration_server", "tf"],
+}
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_keep_running_on_auto_stop_lists_only_what_the_profile_runs(profile_name):
+    profile = get_system_profile(profile_name)
+    keep = list(profile.keep_running_on_auto_stop)
+
+    assert keep == _KEEP_RUNNING[profile_name]
+    present = set(profile.entity_map()) | set(profile.service_map())
+    assert set(keep) <= present
+    # The PX4 link users always stop: the mission graph and the agent.
+    assert {"mission_executor", "maneuver_controller", "trajectory_generator",
+            "custom_operation", "micro_ros_agent", "opti_track_pose_relay"}.isdisjoint(keep)
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_the_retired_rosbag_recorder_is_gone(profile_name):
+    profile = get_system_profile(profile_name)
+
+    assert "rosbag_recorder" not in profile.entity_map()
+    for entity in profile.managed_entities():
+        assert "rosbag_recorder" not in entity.managed_node.config_depend
+        assert "rosbag_recorder" not in entity.managed_node.active_depend
 
 
 def test_tmux_spec_only_references_entities_from_the_profile():

@@ -85,7 +85,8 @@ It provides:
 
 - a long-lived background process owned by systemd
 - Unix-socket request/response handling
-- JSON commands such as `boot`, `start`, `status`, `restart`, `service_start`, `service_stop`, `service_restart`, and `log_dir`
+- JSON commands such as `boot`, `start`, `status`, `restart`, `service_start`, `service_stop`, `service_restart`, `log_dir` and `flight_data_status`
+- the flight data module (`flight_data/controller.py`, [`docs/flight-data.md`](../../../docs/flight-data.md)): flights from III boot to shutdown cut at each disarm without a hold, the per-flight rosbag, node output into `<flight>/logs/<entity>/output.log`, the journal copy, the PX4 link client, clock and log downloads, the auto stop after a flight, retention; while the newest PX4 log downloads it refuses `boot`, `start`, `restart`, `shutdown` and `kill_session` (`PX4_LOG_DOWNLOAD_IN_PROGRESS`)
 
 The daemon is intentionally not exposed as a ROS service/action API. This reduces the CLI’s dependency on ROS transport details and keeps the same systemd-owned control surface for native onboard deployment and the devcontainer.
 
@@ -166,7 +167,7 @@ stack:
 
 - `configuration_server`, `tf` (the `tf_real_launch.yaml` wrapper; world->drone
   comes from PX4 odometry), `trajectory_generator`, `maneuver_controller`,
-  `rosbag_recorder`, `mission_executor`, and `custom_operation`
+  `mission_executor`, and `custom_operation`
 - services `micro_ros_agent` and `opti_track_pose_relay`
 
 Payload (`charger_gripper`), sensor (`cable_camera`, `mmwave`), perception
@@ -174,8 +175,11 @@ Payload (`charger_gripper`), sensor (`cable_camera`, `mmwave`), perception
 (`powerline_overview_provider`, `pylon_overview_provider`) entities never
 start, whether or not the payload is mounted. Its dependency overrides drop the
 edges to them: `maneuver_controller` activates after `trajectory_generator` and
-`tf`; `mission_executor` configures after `maneuver_controller` and
-`rosbag_recorder`. `real` keeps its full graph.
+`tf`; `mission_executor` configures after `maneuver_controller`. `real` keeps
+its full graph.
+
+The rosbag is no longer a node of the graph: the system daemon records one
+bag per flight (`flight_data/recorder.py`, `config/recording/<profile>.yaml`).
 
 ## Services And External Availability
 

@@ -50,9 +50,9 @@ def test_service_process_writes_prepared_log_before_start(tmp_path):
         assert snapshot.alive is False
         assert snapshot.ready is False
         assert snapshot.ready_reason == "service process is not running"
-        assert snapshot.current_log_path == str(tmp_path / "current.log")
+        assert snapshot.current_log_path == str(tmp_path / "output.log")
 
-        log_text = (tmp_path / "current.log").read_text(encoding="utf-8")
+        log_text = (tmp_path / "output.log").read_text(encoding="utf-8")
         assert "SERVICE PREPARED" in log_text
         assert "loaded by the daemon and not running yet" in log_text
         assert "iii system service start demo_service" in log_text
@@ -86,12 +86,12 @@ def test_service_process_tracks_state_and_writes_current_run_log(tmp_path):
 
         deadline = time.time() + 2.0
         while time.time() < deadline:
-            if "service output" in (tmp_path / "current.log").read_text(encoding="utf-8"):
+            if "service output" in (tmp_path / "output.log").read_text(encoding="utf-8"):
                 break
             time.sleep(0.05)
 
         service.stop()
-        log_text = (tmp_path / "current.log").read_text(encoding="utf-8")
+        log_text = (tmp_path / "output.log").read_text(encoding="utf-8")
         assert "SERVICE START" in log_text
         assert "service output" in log_text
         assert "SERVICE END" in log_text
@@ -120,7 +120,7 @@ def test_service_start_reports_an_unresolvable_command_without_raising(tmp_path)
         assert snapshot.start_count == 0
         assert (
             "failed to resolve the command of service demo_service: configuration is blocked"
-            in (tmp_path / "current.log").read_text(encoding="utf-8")
+            in (tmp_path / "output.log").read_text(encoding="utf-8")
         )
     finally:
         service.destroy()

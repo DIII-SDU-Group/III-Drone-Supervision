@@ -1,0 +1,357 @@
+from datetime import datetime, timezone
+import json
+import os
+import threading
+import time
+
+import pytest
+
+from iii_drone_supervision.flight_data.px4_link import Px4Link
+from iii_drone_supervision.flight_data.px4_logs import (
+    LEDGER_FILE,
+    Px4LogDownloader,
+    Px4LogEntry,
+    assign_flight,
+    flight_spans,
+    next_starts,
+)
+from px4_fakes import FakeSystem, Flight, wait_until
+
+STATUS_KEYS = {
+    "state", "blocking", "file", "flight_id", "size_bytes", "progress", "eta_seconds",
+    "pending_count", "last_staged", "last_error", "detail",
+}
+
+
+def utc(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+class Rig:
+    def __init__(self, tmp_path):
+        self.system = FakeSystem()
+        self.vehicle = self.system.vehicle
+        self.link = Px4Link(
+            system_factory=lambda a, p: self.system, backoff_initial_s=0.01, backoff_max_s=0.02
+        )
+        self.root = tmp_path / "opti_track"
+        self.root.mkdir()
+        self.gate_open = True
+        self.events: list[tuple[str, str | None, dict]] = []
+        self.flights: list[Flight] = []
+        self.downloader: Px4LogDownloader | None = None
+
+    def flight(self, start: str, end: str | None) -> Flight:
+        flight_id = utc(start).strftime("%Y-%m-%d_%H-%M-%SZ")
+        path = self.root / flight_id[:10] / flight_id
+        path.mkdir(parents=True)
+        flight = Flight(flight_id, path, utc(start), utc(end) if end else None)
+        self.flights.append(flight)
+        return flight
+
+    def start(self, **kwargs) -> Px4LogDownloader:
+        self.link.start()
+        assert wait_until(lambda: self.link.connected and self.link.telemetry().armed is not None)
+        options = dict(
+            poll_s=0.01,
+            stable_s=0.03,
+            drain_quiet_s=0.1,
+            drain_stall_s=0.5,
+        )
+        options.update(kwargs)
+        self.downloader = Px4LogDownloader(
+            self.link,
+            profile_root=lambda: self.root,
+            flights=lambda: list(self.flights),
+            on_event=lambda name, flight_id, fields: self.events.append((name, flight_id, fields)),
+            gate=lambda: self.gate_open,
+            **options,
+        )
+        self.downloader.start()
+        return self.downloader
+
+    def status(self) -> dict:
+        assert self.downloader is not None
+        return self.downloader.status()
+
+    def downloaded_ids(self) -> list[int]:
+        return [entry_id for entry_id, _path, _at in self.vehicle.downloads]
+
+    def staged(self, name: str) -> list[str]:
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob(name))
+
+    def stop(self) -> None:
+        if self.downloader is not None:
+            self.downloader.stop()
+        self.link.stop()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    rig = Rig(tmp_path)
+    yield rig
+    rig.stop()
+
+
+def test_entries_and_assignment_rules():
+    assert Px4LogEntry(3, "2026-12-02T10:40:00Z", 10).file_name == "2026-12-02_10-40-00Z.ulg"
+    undated = Px4LogEntry(4, "1970-01-01T00:00:00Z", 99)
+    assert undated.when is None
+    assert str(undated.relative_path) == "undated/log_id4_99.ulg"
+
+    f1 = Flight("f1", "/f1", utc("2026-12-02T10:00:00Z"), utc("2026-12-02T10:30:00Z"))
+    cut_off = Flight("f2", "/f2", "2026-12-02T10:30:00Z", None)
+    open_ = Flight("f3", "/f3", "2026-12-02T11:00:00Z", None)
+    spans = flight_spans([open_, f1, cut_off])
+    assert [s.id for s in spans] == ["f1", "f2", "f3"]
+    assert spans[1].end == utc("2026-12-02T11:00:00Z")  # cut off: ends at the next start
+    assert spans[2].end is None
+
+    def assign(start: str, end: str | None):
+        span = assign_flight(Px4LogEntry(1, start, 1), utc(end) if end else None, spans)
+        return span.id if span else None
+
+    assert assign("2026-12-02T10:10:00Z", None) == "f1"
+    assert assign("2026-12-02T10:45:00Z", None) == "f2"
+    assert assign("2026-12-02T12:00:00Z", None) == "f3"
+    # PX4 booted before III: the first flight it runs into.
+    assert assign("2026-12-02T09:55:00Z", "2026-12-02T10:40:00Z") == "f1"
+    # Ended (next log started) before any flight: unknown.
+    assert assign("2026-12-02T09:00:00Z", "2026-12-02T09:55:00Z") is None
+    assert assign_flight(undated, None, spans) is None
+
+    entries = [Px4LogEntry(1, "2026-12-02T09:00:00Z", 1), Px4LogEntry(2, "2026-12-02T10:00:00Z", 1)]
+    end_of = next_starts(entries)
+    assert end_of(entries[0]) == utc("2026-12-02T10:00:00Z")
+    assert end_of(entries[1]) is None
+
+
+def test_newest_first_after_a_cut_then_back_fill(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
+    f2 = rig.flight("2026-12-02T10:30:00Z", "2026-12-02T11:00:00Z")
+    rig.flight("2026-12-02T11:00:00Z", None)
+    v = rig.vehicle
+    v.add_entry(0, "2026-12-02T09:00:00Z", 5000)   # before any flight -> unknown
+    v.add_entry(1, "2026-12-02T09:55:00Z", 6000)   # PX4 boot log -> f1
+    v.add_entry(2, "2026-12-02T10:10:00Z", 7000)   # -> f1
+    v.add_entry(3, "2026-12-02T10:40:00Z", 400_000)  # the cut's log -> f2, first
+    v.add_entry(4, "1970-01-01T00:00:00Z", 3000)   # undated -> unknown/px4/undated
+
+    # The cut: disarmed, but the link nodes are still stopping.
+    rig.gate_open = False
+    downloader = rig.start()
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_link_nodes_stop")
+    downloader.request_after_cut(f2.id)
+    assert wait_until(
+        lambda: rig.status()["state"] == "waiting_for_link_nodes_stop" and not rig.status()["blocking"]
+    )
+    assert rig.downloaded_ids() == []
+
+    rig.gate_open = True
+    assert wait_until(lambda: rig.status()["state"] == "downloading", 5, 0.001)
+    status = rig.status()
+    assert set(status) == STATUS_KEYS
+    assert status["blocking"] is True
+    assert status["file"] == "2026-12-02_10-40-00Z.ulg"
+    assert status["flight_id"] == f2.id
+    assert status["size_bytes"] == 400_000
+
+    assert wait_until(lambda: rig.status()["state"] == "idle" and len(rig.vehicle.downloads) == 5, 10)
+    assert rig.downloaded_ids() == [3, 2, 1, 0, 4]
+    assert rig.status()["blocking"] is False
+    assert rig.status()["pending_count"] == 0
+    assert rig.staged("2026-12-02_10-40-00Z.ulg") == [f"2026-12-02/{f2.id}/px4/2026-12-02_10-40-00Z.ulg"]
+    assert rig.staged("2026-12-02_10-10-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_10-10-00Z.ulg"]
+    assert rig.staged("2026-12-02_09-55-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_09-55-00Z.ulg"]
+    assert rig.staged("2026-12-02_09-00-00Z.ulg") == ["unknown/px4/2026-12-02_09-00-00Z.ulg"]
+    assert rig.staged("log_id4_3000.ulg") == ["unknown/px4/undated/log_id4_3000.ulg"]
+    assert (rig.root / "unknown/px4/undated/log_id4_3000.ulg").stat().st_size == 3000
+    assert not list(rig.root.rglob("*.part*"))
+
+    started = [e for e in rig.events if e[0] == "px4_log_download_started"]
+    assert started[0] == (
+        "px4_log_download_started", f2.id,
+        {"file": "2026-12-02_10-40-00Z.ulg", "size": 400_000, "first": True},
+    )
+    assert all(e[2]["first"] is False for e in started[1:])
+    staged = [e for e in rig.events if e[0] == "px4_log_staged"]
+    assert [(e[1], e[2]["file"]) for e in staged] == [
+        (f2.id, "2026-12-02_10-40-00Z.ulg"),
+        (f1.id, "2026-12-02_10-10-00Z.ulg"),
+        (f1.id, "2026-12-02_09-55-00Z.ulg"),
+        (None, "2026-12-02_09-00-00Z.ulg"),
+        (None, "undated/log_id4_3000.ulg"),
+    ]
+    last = rig.status()["last_staged"]
+    assert last["file"] == "undated/log_id4_3000.ulg" and last["flight_id"] is None
+    assert last["size_bytes"] == 3000 and last["at"].endswith("Z")
+    ledger = [json.loads(line) for line in (rig.root / LEDGER_FILE).read_text().splitlines()]
+    assert len(ledger) == 5
+
+
+def test_skips_logs_staged_anywhere(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    v = rig.vehicle
+    v.add_entry(0, "2026-12-02T09:00:00Z", 5000)
+    v.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    v.add_entry(2, "2026-12-02T10:10:00Z", 7000)
+    v.add_entry(3, "2026-12-02T10:20:00Z", 8000)
+    # Staged elsewhere (another flight's or unknown's px4/), or deleted since (ledger).
+    other = rig.root / "2026-11-30" / "2026-11-30_08-00-00Z" / "px4"
+    other.mkdir(parents=True)
+    (other / "2026-12-02_10-05-00Z.ulg").write_bytes(b"\0" * 6000)
+    unknown = rig.root / "unknown" / "px4"
+    unknown.mkdir(parents=True)
+    (unknown / "2026-12-02_09-00-00Z.ulg").write_bytes(b"\0" * 5000)
+    (rig.root / LEDGER_FILE).write_text(json.dumps({"file": "2026-12-02_10-10-00Z.ulg", "size": 7000}) + "\n")
+    # A file of the right name but another size is not the same log; a
+    # rosbag folder is not a px4/ folder.
+    rosbag = f1.path / "rosbag"
+    rosbag.mkdir()
+    (rosbag / "2026-12-02_10-20-00Z.ulg").write_bytes(b"\0" * 8000)
+
+    rig.start()
+    assert wait_until(lambda: len(rig.vehicle.downloads) == 1 and rig.status()["state"] == "idle", 5)
+    time.sleep(0.2)
+    assert rig.downloaded_ids() == [3]
+    assert (f1.path / "px4" / "2026-12-02_10-20-00Z.ulg").stat().st_size == 8000
+
+
+def test_gate_closed_waits_then_resumes(rig):
+    rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    rig.vehicle.armed = True
+    rig.gate_open = False
+    rig.start()
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_disarm")
+    rig.vehicle.armed = False
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_link_nodes_stop")
+    time.sleep(0.1)
+    assert rig.vehicle.list_calls == 0 and rig.vehicle.downloads == []
+    rig.gate_open = True
+    assert wait_until(lambda: rig.downloaded_ids() == [1] and rig.status()["state"] == "idle")
+
+
+def _slow_backfill(rig, size=2_000_000):
+    rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", size)
+    rig.vehicle.chunk_seconds = 0.003
+    rig.start()
+    assert wait_until(
+        lambda: rig.status()["state"] == "backfilling" and (rig.status()["progress"] or 0) > 0.05, 5, 0.001
+    )
+
+
+def test_arming_cancels_and_drains_before_the_next_download(rig):
+    _slow_backfill(rig)
+    status = rig.status()
+    assert status["blocking"] is False
+    assert status["eta_seconds"] is not None and status["eta_seconds"] > 0
+
+    rig.vehicle.armed = True
+    rig.gate_open = False
+    rig.downloader.cancel("armed")
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_disarm")
+    cancelled = list(rig.root.rglob("*.ulg.part.cancelled"))
+    assert len(cancelled) == 1
+    assert not list(rig.root.rglob("*.ulg.part"))
+    failed = [e for e in rig.events if e[0] == "px4_log_download_failed"]
+    assert failed and failed[0][2]["cancelled"] is True and "armed" in failed[0][2]["error"]
+
+    # Disarmed again while PX4 still sends the cancelled log: drain first.
+    rig.vehicle.armed = False
+    rig.gate_open = True
+    assert wait_until(lambda: rig.status()["state"] == "draining", 5, 0.001)
+    assert len(rig.vehicle.downloads) == 1
+    assert wait_until(lambda: len(rig.vehicle.downloads) == 2, 15)
+    assert rig.vehicle.background_done, "a second download started while the first was still sent"
+    assert rig.vehicle.downloads[1][2] > rig.vehicle.background_done[0]
+    assert wait_until(lambda: rig.status()["state"] == "idle" and rig.status()["last_staged"], 15)
+    assert not list(rig.root.rglob("*.part*"))
+    assert len(list(rig.root.rglob("*.ulg"))) == 1
+
+
+def test_pause_and_resume_backfill(rig):
+    _slow_backfill(rig)
+    rig.downloader.pause_backfill("iii system start")
+    assert wait_until(
+        lambda: rig.status()["state"] in ("idle", "draining") and "paused" in rig.status()["detail"]
+        or rig.status()["state"] == "draining",
+        5,
+    )
+    assert wait_until(lambda: rig.status()["state"] == "idle" and "paused" in rig.status()["detail"], 15)
+    assert len(rig.vehicle.downloads) == 1
+    rig.downloader.resume_backfill()
+    assert wait_until(lambda: len(rig.vehicle.downloads) == 2, 5)
+    assert wait_until(lambda: rig.status()["last_staged"] is not None, 15)
+
+
+def test_stale_partial_files_are_removed_at_start(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    px4 = f1.path / "px4"
+    px4.mkdir()
+    old = px4 / "2026-12-02_10-05-00Z.ulg.part"
+    old.write_bytes(b"\0" * 100)
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    recent = rig.root / "unknown" / "px4" / "2026-12-01_10-05-00Z.ulg.part"
+    recent.parent.mkdir(parents=True)
+    recent.write_bytes(b"\0" * 100)
+    rig.gate_open = False
+    rig.vehicle.armed = True
+    rig.start()
+    assert wait_until(lambda: not old.exists())
+    # A recent one may still be written by mavsdk_server: watched, then deleted.
+    assert wait_until(lambda: not recent.exists())
+    assert wait_until(lambda: not list(rig.root.rglob("*.part*")), 3)
+
+
+def test_a_log_still_being_written_is_not_taken_after_a_cut(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
+    entry = rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    stop = threading.Event()
+
+    def grow():
+        while not stop.is_set():
+            entry.size_bytes += 1000
+            time.sleep(0.005)
+
+    grower = threading.Thread(target=grow, daemon=True)
+    grower.start()
+    rig.gate_open = False
+    downloader = rig.start(after_cut_stable_checks=3, backfill_stable_checks=1)
+    downloader.request_after_cut(f1.id)
+    rig.gate_open = True
+    try:
+        # Four listings for the cut's log, then the back-fill's two.
+        assert wait_until(
+            lambda: rig.vehicle.list_calls >= 6 and rig.status()["state"] == "idle"
+            and not rig.status()["blocking"],
+            5,
+        )
+        assert rig.vehicle.downloads == []
+    finally:
+        stop.set()
+        grower.join()
+
+
+def test_a_failing_listing_never_keeps_blocking(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
+    rig.vehicle.fail_list = True
+    rig.gate_open = False
+    downloader = rig.start()
+    downloader.request_after_cut(f1.id)
+    assert rig.status()["blocking"] is True
+    rig.gate_open = True
+    assert wait_until(lambda: rig.status()["last_error"] is not None and not rig.status()["blocking"], 5)
+    assert "LOG_REQUEST_LIST" in rig.status()["last_error"]
+
+
+def test_disabled():
+    downloader = Px4LogDownloader(
+        None, profile_root=lambda: "/nonexistent", flights=list, gate=lambda: True, enabled=False
+    )
+    downloader.start()
+    downloader.request_after_cut("x")
+    status = downloader.status()
+    assert set(status) == STATUS_KEYS
+    assert status["state"] == "disabled" and status["blocking"] is False

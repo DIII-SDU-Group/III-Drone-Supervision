@@ -14,16 +14,41 @@ from launch.actions import GroupAction, SetEnvironmentVariable
 from launch_ros.actions import Node
 from iii_drone_configuration.schema_utils import resolve_active_parameter_file, seed_runtime_configuration
 
-from .runtime_session import RuntimeSession, open_session
 
 
-LaunchFactory = Callable[[str], Node]
+LaunchFactory = Callable[..., Node]
 ServiceCommandFactory = Callable[[str], str]
 
 # `opti_track` is the reduced "flight basics" profile for the OptiTrack lab,
 # which has no cable: payload, perception and overview entities run only in
 # the cable profiles. The payload may still be mounted; its drivers never start.
 _CABLE_PROFILES = ("sim", "real", "hil")
+
+# What keeps running when the flight data module stops the system after a
+# flight (docs/flight-data.md "Auto stop"): configuration, transforms, the
+# payload, perception and its sensors. Only the ones a profile runs apply.
+DEFAULT_KEEP_RUNNING_ON_AUTO_STOP = (
+    "configuration_server",
+    "tf",
+    "charger_gripper",
+    "hough_transformer",
+    "pl_dir_computer",
+    "pl_mapper",
+    "powerline_overview_provider",
+    "pylon_overview_provider",
+    "cable_camera",
+    "mmwave",
+)
+
+# ROS's own log files are disabled: the daemon captures each node's output
+# into the open flight's logs/<node>/output.log (docs/flight-data.md).
+DISABLE_ROS_FILE_LOGGING = "--disable-external-lib-logs"
+
+
+def captured_output() -> dict[str, list[str]]:
+    """Launch output config for daemon-launched processes: no launch log
+    file and no screen; the daemon receives the output as process I/O events."""
+    return {"stdout": [], "stderr": []}
 
 
 @dataclass(frozen=True)
@@ -97,6 +122,8 @@ class SystemProfileSpec:
     name: str
     entities: tuple[SystemEntitySpec, ...]
     services: tuple[SystemServiceSpec, ...] = ()
+    # Entities and services the auto stop after a flight leaves running.
+    keep_running_on_auto_stop: tuple[str, ...] = ()
     monitor_period_ms: int = 1000
     request_state_timeout_ms: int = 30000
     max_threads: int = 10
@@ -222,7 +249,10 @@ def _opti_track_pose_relay_command(profile_name: str) -> str:
     # environment (no III_SYSTEM_PARAMETER_FILE), so pass the profile
     # parameter file explicitly, resolved exactly as for the entities.
     params_file = shlex.quote(resolve_ros_params_file(profile_name))
-    return f"ros2 run iii_drone_core opti_track_pose_relay --ros-args --params-file {params_file}"
+    return (
+        f"ros2 run iii_drone_core opti_track_pose_relay --ros-args {DISABLE_ROS_FILE_LOGGING} "
+        f"--params-file {params_file}"
+    )
 
 
 def _node_entity(
@@ -240,14 +270,14 @@ def _node_entity(
     respawn: bool = True,
     sim_time: bool = True,
 ) -> SystemEntitySpec:
-    def factory(profile_name: str) -> Node:
+    def factory(profile_name: str, output: str | dict = "") -> Node:
         return Node(
             package=package,
             executable=executable,
             namespace=namespace,
             name=name,
             arguments=list(arguments),
-            ros_arguments=list(ros_arguments),
+            ros_arguments=[*ros_arguments, DISABLE_ROS_FILE_LOGGING],
             parameters=[
                 resolve_ros_params_file(profile_name),
                 # SIM only: in HIL the onboard nodes run on wall time as on
@@ -255,7 +285,7 @@ def _node_entity(
                 # of each taking the 250 Hz /clock (4-5 % of a Pi core apiece).
                 {"use_sim_time": sim_time and profile_name == "sim"},
             ],
-            output="log",
+            output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
         )
@@ -278,14 +308,15 @@ def _managed_wrapper_entity(
     profiles: tuple[str, ...],
     respawn: bool = True,
 ) -> SystemEntitySpec:
-    def factory(profile_name: str) -> Node:
+    def factory(profile_name: str, output: str | dict = "") -> Node:
         del profile_name
         return Node(
             package="iii_drone_supervision",
             executable="managed_node_wrapper",
             arguments=[resolve_node_management_config(config_file)],
+            ros_arguments=[DISABLE_ROS_FILE_LOGGING],
             parameters=[],
-            output="log",
+            output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
         )
@@ -440,17 +471,6 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         profiles=_CABLE_PROFILES,
     ),
     _node_entity(
-        "rosbag_recorder",
-        package="iii_drone_mission",
-        executable="rosbag_recorder",
-        namespace="/mission/rosbag_recorder",
-        name="rosbag_recorder",
-        managed_node=ManagedNodeSpec(
-            node_name="rosbag_recorder",
-            node_namespace="/mission/rosbag_recorder",
-        ),
-    ),
-    _node_entity(
         "mission_executor",
         package="iii_drone_mission",
         executable="mission_executor",
@@ -465,7 +485,6 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
                 "charger_gripper": "active",
                 "powerline_overview_provider": "active",
                 "pylon_overview_provider": "active",
-                "rosbag_recorder": "active",
             },
             service_depend={"micro_ros_agent": "ready"},
         ),
@@ -675,10 +694,7 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                 "active_depend": {"trajectory_generator": "active", "tf": "active"}
             },
             "mission_executor": {
-                "config_depend": {
-                    "maneuver_controller": "active",
-                    "rosbag_recorder": "active",
-                },
+                "config_depend": {"maneuver_controller": "active"},
                 "service_depend": pose_gate,
             },
             "custom_operation": {"service_depend": pose_gate},
@@ -707,7 +723,6 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                     "pl_mapper": "active",
                     "powerline_overview_provider": "active",
                     "pylon_overview_provider": "active",
-                    "rosbag_recorder": "active",
                 }
             },
         }
@@ -746,36 +761,37 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
         if normalized in service.profiles
     )
 
-    profile = SystemProfileSpec(name=normalized, entities=tuple(adjusted_entities), services=services)
+    present = {entity.entity_id for entity in adjusted_entities} | {service.service_id for service in services}
+    profile = SystemProfileSpec(
+        name=normalized,
+        entities=tuple(adjusted_entities),
+        services=services,
+        keep_running_on_auto_stop=tuple(
+            entity_id for entity_id in DEFAULT_KEEP_RUNNING_ON_AUTO_STOP if entity_id in present
+        ),
+    )
     _validate_profile(profile)
     return profile
 
 
-def build_system_launch_description(
-    profile_name: str, session: RuntimeSession | None = None
-) -> LaunchDescription:
-    """The whole graph as one launch description, logging into ``session``.
+def build_system_launch_description(profile_name: str) -> LaunchDescription:
+    """The whole graph as one launch description, for a direct ``ros2 launch``.
 
-    A direct ``ros2 launch`` is a system run of its own: without a session,
-    one is opened for it.
+    Only the system daemon captures node output into flight data; a direct
+    launch shows it on the screen.
     """
     profile = get_system_profile(profile_name)
-    if session is None:
-        session = open_session(profile.name, start_reason="ros2 launch")
-    launch_entities = []
-    for entity in profile.entities:
-        launch_entities.append(build_entity_launch_group(profile.name, entity, session))
-    return LaunchDescription(launch_entities)
+    return LaunchDescription(
+        [build_entity_launch_group(profile.name, entity, output="screen") for entity in profile.entities]
+    )
 
 
 def build_entity_launch_group(
-    profile_name: str, entity: SystemEntitySpec, session: RuntimeSession
+    profile_name: str, entity: SystemEntitySpec, *, output: str | dict = ""
 ) -> GroupAction:
-    _, session_environment = session.prepare_entity(entity.entity_id)
-    action = entity.launch_factory(profile_name)
+    action = entity.launch_factory(profile_name, output=output) if output else entity.launch_factory(profile_name)
     active_parameter_file = resolve_ros_params_file(profile_name)
     environment_actions = [
-        *(SetEnvironmentVariable(name, value) for name, value in session_environment.items()),
         SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
         SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
     ]

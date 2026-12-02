@@ -1,0 +1,392 @@
+"""One flight's record: ``flight.yaml`` and ``timeline.jsonl`` (docs/flight-data.md).
+
+Everything is written as it happens and survives a power loss:
+``flight.yaml`` is replaced atomically (tmp file, fsync, rename, directory
+fsync) on every change, and each timeline event is one appended, flushed and
+fsynced JSON line. A torn last timeline line (power loss mid-write) is
+skipped by ``read_timeline`` and never merges with the next event.
+
+API:
+
+- ``FlightRecord.open(profile_root, *, profile, reason, previous_id=None,
+  source="", host=None, now=None) -> FlightRecord``: creates the flight folder
+  (``layout.new_flight_dir``), writes ``flight.yaml`` and appends
+  ``flight_opened`` (``reason``: ``iii_boot``, ``cut`` or ``daemon_start``).
+- ``FlightRecord.attach(path)``: an existing flight, writable (set ``next``,
+  stage a PX4 log into an older flight). ``FlightRecord.load(path)``: the same,
+  read-only (mutators raise ``RuntimeError``).
+- ``.id``, ``.path``, ``.data`` (a copy of flight.yaml), ``.started_at``,
+  ``.ended_at``, ``.closed``, ``.flown``, ``.airborne``, ``.rosbag_dir``,
+  ``.px4_dir``, ``.logs_dir``, ``.timeline_path``.
+- ``.event(name, *, at=None, **fields)``: append one timeline event
+  ``{"t": "<ISO UTC, ms>Z", "event": name, **fields}``.
+- ``.observe(name, *, at=None, **fields)``: ``event`` plus the bookkeeping the
+  event implies (``takeoff`` -> ``note_takeoff``, ``landed`` ->
+  ``note_landing``, ``mission_started`` -> ``note_mission``,
+  ``custom_operation_started`` -> ``note_custom_operation``). Use it for the
+  ``CutPolicy`` decisions.
+- ``.update(**fields)``: merge fields into flight.yaml (atomic rewrite).
+- ``.note_takeoff(now)``, ``.note_landing(now)``: ``takeoffs``,
+  ``airborne_seconds``, ``flown``; ``.note_mission(mission_id)``;
+  ``.note_custom_operation()``. These do not write timeline events.
+- ``.set_px4_log(file, size, state)``: add or update a ``px4_logs`` entry
+  (``pending``, ``downloading``, ``staged``).
+- ``.set_rosbag(**info)``: merge into ``rosbag``.
+- ``.set_next(next_id)``.
+- ``.close(reason, now)``: ``ended_at``/``end_reason``, airborne time up to
+  now, ``flown: false`` without a takeoff, ``flight_closed`` event. Once.
+- ``close_stale_open_flights(profile_root, now, *, keep=None) -> list[str]``:
+  flights a crash, power loss or daemon restart left open get ``cut_off:
+  true`` (``ended_at`` stays absent), an ``error`` and a ``flight_closed``
+  (``power_loss_or_crash``) event; their files stay.
+- ``read_timeline(path) -> list[dict]``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import socket
+from threading import RLock
+from typing import Any
+
+import yaml
+
+from . import layout
+from .layout import utc
+
+
+START_REASONS = ("iii_boot", "cut", "daemon_start")
+END_REASONS = ("cut", "shutdown", "daemon_stop")
+CUT_OFF_REASON = "power_loss_or_crash"
+PX4_LOG_STATES = ("pending", "downloading", "staged")
+
+# flight.yaml key order (docs/flight-data.md).
+_KEY_ORDER = (
+    "id", "profile", "host", "source", "started_at", "start_reason", "ended_at",
+    "end_reason", "cut_off", "previous", "next", "flown", "takeoffs",
+    "airborne_seconds", "missions", "custom_operations", "px4_logs", "rosbag",
+)
+
+
+def event_time(now: datetime) -> str:
+    """``2026-12-02T14:02:10.123Z``: timeline times keep milliseconds."""
+    moment = utc(now)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return event_time(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (set, tuple)):
+        return list(value)
+    return str(value)
+
+
+def read_timeline(path: Path) -> list[dict]:
+    """The events of a ``timeline.jsonl``; torn or broken lines are skipped."""
+    events = []
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+class FlightRecord:
+    """``flight.yaml`` and ``timeline.jsonl`` of one flight folder."""
+
+    def __init__(self, path: Path, data: dict, *, writable: bool):
+        self._path = Path(path)
+        self._data = data
+        self._writable = writable
+        self._lock = RLock()
+        self._airborne_since: datetime | None = None
+        self._timeline_checked = False
+
+    # -- construction -----------------------------------------------------
+
+    @classmethod
+    def open(
+        cls,
+        profile_root: Path,
+        *,
+        profile: str,
+        reason: str,
+        previous_id: str | None = None,
+        source: str = "",
+        host: str | None = None,
+        now: datetime | None = None,
+    ) -> "FlightRecord":
+        started = utc(now)
+        flight_id, path = layout.new_flight_dir(profile_root, started)
+        data = {
+            "id": flight_id,
+            "profile": profile,
+            "host": host if host is not None else socket.gethostname(),
+            "source": source or "",
+            "started_at": layout.iso8601(started),
+            "start_reason": reason,
+            "previous": previous_id or None,
+            "next": None,
+            "flown": None,
+            "takeoffs": 0,
+            "airborne_seconds": 0.0,
+            "missions": [],
+            "custom_operations": 0,
+            "px4_logs": [],
+            "rosbag": None,
+        }
+        record = cls(path, data, writable=True)
+        record._write()
+        record.event("flight_opened", at=started, reason=reason, previous=previous_id or None)
+        return record
+
+    @classmethod
+    def attach(cls, path: Path) -> "FlightRecord":
+        path = Path(path)
+        data = layout.read_flight_yaml(path)
+        data.setdefault("id", path.name)
+        return cls(path, data, writable=True)
+
+    @classmethod
+    def load(cls, path: Path) -> "FlightRecord":
+        path = Path(path)
+        data = layout.read_flight_yaml(path)
+        data.setdefault("id", path.name)
+        return cls(path, data, writable=False)
+
+    # -- reading ----------------------------------------------------------
+
+    @property
+    def id(self) -> str:
+        return str(self._data.get("id") or self._path.name)
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def data(self) -> dict:
+        with self._lock:
+            return json.loads(json.dumps(self._data, default=_json_default))
+
+    @property
+    def started_at(self) -> datetime | None:
+        return layout.parse_iso8601(self._data.get("started_at"))
+
+    @property
+    def ended_at(self) -> datetime | None:
+        return layout.parse_iso8601(self._data.get("ended_at"))
+
+    @property
+    def closed(self) -> bool:
+        return self._data.get("ended_at") is not None or bool(self._data.get("cut_off"))
+
+    @property
+    def flown(self) -> bool | None:
+        return self._data.get("flown")
+
+    @property
+    def airborne(self) -> bool:
+        return self._airborne_since is not None
+
+    @property
+    def timeline_path(self) -> Path:
+        return self._path / layout.TIMELINE_FILE
+
+    @property
+    def rosbag_dir(self) -> Path:
+        return self._path / layout.ROSBAG_DIRECTORY
+
+    @property
+    def px4_dir(self) -> Path:
+        return self._path / layout.PX4_DIRECTORY
+
+    @property
+    def logs_dir(self) -> Path:
+        return self._path / layout.LOGS_DIRECTORY
+
+    def timeline(self) -> list[dict]:
+        return read_timeline(self.timeline_path)
+
+    # -- writing ----------------------------------------------------------
+
+    def _require_writable(self) -> None:
+        if not self._writable:
+            raise RuntimeError(f"flight {self.id} is loaded read-only")
+
+    def _ordered(self) -> dict:
+        ordered = {key: self._data[key] for key in _KEY_ORDER if key in self._data}
+        ordered.update({key: value for key, value in self._data.items() if key not in ordered})
+        return ordered
+
+    def _write(self) -> None:
+        layout.write_atomically(
+            self._path / layout.FLIGHT_FILE,
+            yaml.safe_dump(self._ordered(), sort_keys=False, default_flow_style=None, width=1000),
+        )
+
+    def event(self, name: str, *, at: datetime | None = None, **fields: Any) -> dict:
+        self._require_writable()
+        entry = {"t": event_time(utc(at)), "event": name, **fields}
+        line = json.dumps(entry, default=_json_default, separators=(", ", ": ")) + "\n"
+        with self._lock:
+            path = self.timeline_path
+            created = not path.exists()
+            with path.open("a+b") as stream:
+                prefix = b""
+                if not self._timeline_checked:
+                    # A power loss may have torn the last line: start a new one.
+                    size = stream.seek(0, os.SEEK_END)
+                    if size > 0:
+                        stream.seek(size - 1)
+                        if stream.read(1) != b"\n":
+                            prefix = b"\n"
+                    self._timeline_checked = True
+                stream.write(prefix + line.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if created:
+                layout.fsync_directory(self._path)
+        return entry
+
+    def observe(self, name: str, *, at: datetime | None = None, **fields: Any) -> dict:
+        now = utc(at)
+        with self._lock:
+            entry = self.event(name, at=now, **fields)
+            if name == "takeoff":
+                self.note_takeoff(now)
+            elif name == "landed":
+                self.note_landing(now)
+            elif name == "mission_started":
+                self.note_mission(str(fields.get("mission_id", "") or ""))
+            elif name == "custom_operation_started":
+                self.note_custom_operation()
+        return entry
+
+    def update(self, **fields: Any) -> None:
+        self._require_writable()
+        with self._lock:
+            self._data.update(fields)
+            self._write()
+
+    def note_takeoff(self, now: datetime | None = None) -> None:
+        self._require_writable()
+        with self._lock:
+            if self._airborne_since is not None:
+                return
+            self._airborne_since = utc(now)
+            self._data["takeoffs"] = int(self._data.get("takeoffs") or 0) + 1
+            self._data["flown"] = True
+            self._write()
+
+    def _add_airborne_time(self, now: datetime) -> None:
+        if self._airborne_since is None:
+            return
+        elapsed = max(0.0, (utc(now) - self._airborne_since).total_seconds())
+        self._data["airborne_seconds"] = round(
+            float(self._data.get("airborne_seconds") or 0.0) + elapsed, 1
+        )
+        self._airborne_since = None
+
+    def note_landing(self, now: datetime | None = None) -> None:
+        self._require_writable()
+        with self._lock:
+            if self._airborne_since is None:
+                return
+            self._add_airborne_time(utc(now))
+            self._write()
+
+    def note_mission(self, mission_id: str) -> None:
+        self._require_writable()
+        with self._lock:
+            missions = list(self._data.get("missions") or [])
+            missions.append(mission_id or "mission")
+            self._data["missions"] = missions
+            self._write()
+
+    def note_custom_operation(self) -> None:
+        self._require_writable()
+        with self._lock:
+            self._data["custom_operations"] = int(self._data.get("custom_operations") or 0) + 1
+            self._write()
+
+    def set_px4_log(self, file: str, size: int, state: str) -> None:
+        self._require_writable()
+        with self._lock:
+            logs = [dict(entry) for entry in (self._data.get("px4_logs") or [])]
+            entry = {"file": file, "size": int(size), "state": state}
+            for index, existing in enumerate(logs):
+                if existing.get("file") == file:
+                    logs[index] = entry
+                    break
+            else:
+                logs.append(entry)
+            self._data["px4_logs"] = sorted(logs, key=lambda item: str(item.get("file", "")))
+            self._write()
+
+    def set_rosbag(self, **info: Any) -> None:
+        self._require_writable()
+        with self._lock:
+            rosbag = dict(self._data.get("rosbag") or {})
+            rosbag.update(info)
+            self._data["rosbag"] = rosbag
+            self._write()
+
+    def set_next(self, next_id: str | None) -> None:
+        self.update(next=next_id or None)
+
+    def close(self, reason: str, now: datetime | None = None) -> bool:
+        """End the flight; False when it was already closed."""
+        self._require_writable()
+        ended = utc(now)
+        with self._lock:
+            if self.closed:
+                return False
+            self._add_airborne_time(ended)
+            self._data["ended_at"] = layout.iso8601(ended)
+            self._data["end_reason"] = reason
+            self._data["flown"] = int(self._data.get("takeoffs") or 0) > 0
+            self._write()
+            self.event("flight_closed", at=ended, reason=reason)
+        return True
+
+
+def close_stale_open_flights(
+    profile_root: Path,
+    now: datetime | None = None,
+    *,
+    keep: str | None = None,
+) -> list[str]:
+    """Mark flights left open by a crash, power loss or restart as cut off."""
+    closed = []
+    for span in layout.list_flights(profile_root):
+        if span.ended_at is not None or span.cut_off or span.id == keep:
+            continue
+        record = FlightRecord.attach(span.path)
+        at = utc(now)
+        record.update(
+            cut_off=True,
+            flown=int(record.data.get("takeoffs") or 0) > 0,
+        )
+        record.event(
+            "error",
+            at=at,
+            detail="flight cut off: the system daemon stopped without closing it "
+            "(power loss, crash or restart)",
+        )
+        record.event("flight_closed", at=at, reason=CUT_OFF_REASON)
+        closed.append(span.id)
+    return closed

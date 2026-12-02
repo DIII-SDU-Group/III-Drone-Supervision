@@ -152,8 +152,7 @@ Profiles currently supported:
 - `hil`
 - `opti_track`: the reduced "flight basics" graph for the OptiTrack lab, which
   has no cable. It runs the configuration server, TF, trajectory generator,
-  maneuver controller, rosbag recorder, mission executor, and custom
-  operations, plus the `micro_ros_agent` and `opti_track_pose_relay` services.
+  maneuver controller, mission executor, and custom operations, plus the `micro_ros_agent` and `opti_track_pose_relay` services.
   Payload, perception, sensor, and corridor overview entities never start,
   whether or not the payload is mounted.
 
@@ -178,7 +177,10 @@ Responsibility split:
   Owns operator presentation only.
 
 - `system_manager.py`
-  Owns process runtime, daemon-managed services, lifecycle orchestration, status, and log-directory bookkeeping.
+  Owns process runtime, daemon-managed services, lifecycle orchestration, status, and the auto stop.
+
+- `flight_data/`
+  Owns flight data ([`docs/flight-data.md`](../../docs/flight-data.md)): flights and their cuts, the per-flight rosbag, node logs, the journal copy, the PX4 link, clock and log downloads, retention ([`flight_data/controller.py`](iii_drone_supervision/flight_data/controller.py) wires it into the daemon).
 
 - `tools/III-Drone-CLI`
   Owns the terminal UI surface and tmux session creation.
@@ -193,29 +195,30 @@ This separation is intentional:
 
 ## Logs And Visibility
 
-Every system run is a runtime session ([`runtime_session.py`](iii_drone_supervision/runtime_session.py)): `boot` opens it, a whole-system `stop` or a `shutdown` ends it. It logs into the flight data tree, next to the flight recordings and PX4 logs:
+Node output is flight data ([`docs/flight-data.md`](../../docs/flight-data.md)). From III boot to shutdown a flight is always open, and the daemon writes each entity's and service's captured output (with `RUN START`/`RUN END` separators) into it, switching to the next flight at each cut:
 
 ```text
-<workspace>/flight-data/<profile>/logs/<UTC date>/<session id>/
-  session.yaml          session_id, profile, host, started_at, start_reason, source;
-                        ended_at and end_reason at a clean stop (none: cut off)
-  <entity>/process.log  every run of the entity (bounded)
-  <entity>/current.log  the current run
-  <entity>/ros/         the entity's ROS_LOG_DIR
-  journal/              runtime_api.log, system_daemon.log (journal copied every 30 s)
-  flights.txt           flight ids the flight recorder started in the session
+<workspace>/flight-data/<profile>/<UTC date>/<flight id>/
+  flight.yaml, timeline.jsonl, rosbag/, px4/
+  logs/<entity>/output.log      every III node's and service's output (bounded)
+  logs/ros2_bag/output.log      the flight's ros2 bag record
+  logs/journal/runtime_api.log, logs/journal/system_daemon.log
 ```
 
-The session id is the UTC start time (`2026-12-01_14-15-02Z`, `_2` on a clash). `session.yaml` is written at the start and rewritten at a clean stop, so a power cut leaves a session without `ended_at`. Every entity and service gets `III_SESSION_ID` and `III_SESSION_DIR`. At each session start, the oldest whole sessions beyond `III_SESSION_LOG_MAX_BYTES` (default 2 GB) in the profile's `logs/` are deleted (never the active session or `ground/`). `III_FLIGHT_DATA_ROOT` moves the tree for isolated harnesses.
+ROS's own log files are disabled (`--disable-external-lib-logs` on every launched node, the wrapped `ros2 run` commands and the daemon itself) and launched processes neither write the launch log file nor the screen: the captured output holds the same lines. Without an open flight (before boot, after shutdown) output goes to `<runtime dir>/logs/<entity>/output.log`. `III_FLIGHT_DATA_ROOT` moves the tree for isolated harnesses.
 
-`boot`, `stop` and `shutdown` requests take an optional `reason`, recorded as the session's `start_reason` or `end_reason` (defaults: `system start`, `system stop`, `system shutdown`). A whole-system start after a stop resumes the session (its processes run on). `status`, `runtime_status` and `boot` report `session_id`, `session_dir` and `session_started_at` (null when not booted).
+The daemon's `log_dir` returns `<open flight>/logs/<entity>`; `status`, `runtime_status` and `boot` report the open flight as `log_session_id` (its id) and `log_session_dir` (its `logs/` folder), null without a flight. `{"command": "flight_data_status"}` (answered at once) and `flight_data` in the `status` reply carry the open flight, recording, PX4 link, PX4 log download, auto stop and storage.
+
+While the PX4 log closed at the last cut downloads, `boot`, `start`, `restart`, `shutdown` and `kill_session` are refused with `{"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "<file, progress, time left>", "px4_log": {...}}`; `kill_session` exists only for this check (the CLI asks before it kills the tmux session). A back-fill of older logs is paused instead and the command proceeds.
+
+**Auto stop.** With `III_AUTO_STOP_AFTER_FLIGHT=1` (provisioned on `real` and `opti_track`), a flight cut stops every managed node and service outside the profile's `keep_running_on_auto_stop` (`system_spec.py`) through the normal stop path (reason `auto stop after flight`); `iii system start` brings them back. A cold full `restart` keeps the open flight; `shutdown` closes it; the daemon's stop closes it as `daemon_stop` and its next start opens a `daemon_start` flight.
 
 The CLI uses daemon-reported log directories for:
 
 - `iii system logs <entity_id>`
 - tmux panes that follow per-entity logs
 
-Each pane observes daemon-owned runtime logs instead of spawning a node directly. Service logs use the same `current.log` and `process.log` convention as launched entities.
+Each pane observes daemon-owned runtime logs instead of spawning a node directly.
 
 ## Development Notes
 

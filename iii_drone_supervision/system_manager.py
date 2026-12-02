@@ -22,15 +22,8 @@ from lifecycle_msgs.msg import State
 
 from .service_manager import ServiceProcess
 from .supervisor import Supervisor
-from .system_spec import get_system_profile, resolve_ros_params_file
-from .runtime_session import (
-    DEFAULT_SHUTDOWN_REASON,
-    DEFAULT_STOP_REASON,
-    RuntimeSession,
-    open_session,
-)
+from .system_spec import DISABLE_ROS_FILE_LOGGING, get_system_profile, resolve_ros_params_file
 from .tmux_spec import get_tmux_session_spec
-from .log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
 
 try:
     from iii_drone_interfaces.msg import SubsystemHealthStatus, SystemHealthStatus
@@ -57,7 +50,6 @@ class EntityRuntimeState:
     exit_count: int = 0
     generation: int = 0
     pid: int | None = None
-    current_log_path: str | None = None
     desired_active: bool = False
     recovery_in_progress: bool = False
 
@@ -78,17 +70,18 @@ class SystemManager:
         self._supervisor: Supervisor | None = None
 
         self._entity_states: dict[str, EntityRuntimeState] = {}
-        self._log_dirs: dict[str, str] = {}
-        # The system run the launched entities log into; see runtime_session.
-        self._session: RuntimeSession | None = None
         self._launch_generation = 0
         self._service_runtimes: dict[str, ServiceProcess] = {}
+        # The flight data module (flight_data.controller): the open flight's
+        # node logs and timeline. None runs without flight data.
+        self._flight_data = None
 
         self._ensure_ros_runtime()
 
     def _ensure_ros_runtime(self) -> None:
         if not rclpy.ok():
-            rclpy.init(args=None)
+            # The daemon's own ROS log file is disabled like the nodes'.
+            rclpy.init(args=["--ros-args", DISABLE_ROS_FILE_LOGGING])
 
         if getattr(self, "_node", None) is None:
             self._node = Node("system_manager", namespace="/supervision")
@@ -149,27 +142,18 @@ class SystemManager:
     def booted(self) -> bool:
         return self._booted
 
-    def _build_launch_description(
-        self, profile_name: str, generation: int, session: RuntimeSession
-    ) -> LaunchDescription:
+    def _build_launch_description(self, profile_name: str, generation: int) -> LaunchDescription:
         profile = get_system_profile(profile_name)
         entities = []
         self._entity_states = {}
-        self._log_dirs = {}
         active_parameter_file = resolve_ros_params_file(profile_name)
 
         for entity in profile.entities:
-            log_dir, session_environment = session.prepare_entity(entity.entity_id)
             self._entity_states[entity.entity_id] = EntityRuntimeState(entity_id=entity.entity_id)
-            self._log_dirs[entity.entity_id] = str(log_dir)
 
             target_action = entity.launch_factory(profile_name)
             action = GroupAction(
                 [
-                    *(
-                        SetEnvironmentVariable(name, value)
-                        for name, value in session_environment.items()
-                    ),
                     SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
                     SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
                     target_action,
@@ -180,7 +164,7 @@ class SystemManager:
                 RegisterEventHandler(
                     OnProcessStart(
                         target_action=target_action,
-                        on_start=self._make_process_started_callback(entity.entity_id, generation, log_dir),
+                        on_start=self._make_process_started_callback(entity.entity_id, generation),
                     )
                 )
             )
@@ -188,8 +172,8 @@ class SystemManager:
                 RegisterEventHandler(
                     OnProcessIO(
                         target_action=target_action,
-                        on_stdout=self._make_process_io_callback(entity.entity_id, generation, log_dir, "stdout"),
-                        on_stderr=self._make_process_io_callback(entity.entity_id, generation, log_dir, "stderr"),
+                        on_stdout=self._make_process_io_callback(entity.entity_id, generation, "stdout"),
+                        on_stderr=self._make_process_io_callback(entity.entity_id, generation, "stderr"),
                     )
                 )
             )
@@ -197,80 +181,119 @@ class SystemManager:
                 RegisterEventHandler(
                     OnProcessExit(
                         target_action=target_action,
-                        on_exit=self._make_process_exited_callback(entity.entity_id, generation, log_dir),
+                        on_exit=self._make_process_exited_callback(entity.entity_id, generation),
                     )
                 )
             )
 
         return LaunchDescription(entities)
 
-    def _build_services(self, profile_name: str, session: RuntimeSession) -> None:
+    def _build_services(self, profile_name: str) -> None:
         profile = get_system_profile(profile_name)
         for service in profile.services:
-            log_dir, session_environment = session.prepare_entity(service.service_id)
-            self._log_dirs[service.service_id] = str(log_dir)
-            self._service_runtimes[service.service_id] = ServiceProcess(
+            service_id = service.service_id
+            self._service_runtimes[service_id] = ServiceProcess(
                 service,
                 profile_name,
                 self._node,
-                log_dir,
-                environment=session_environment,
+                lambda text, service_id=service_id: self._write_entity_log(service_id, text),
             )
 
-    def active_session(self) -> RuntimeSession | None:
-        """The session the launched entities log into; None when not booted."""
-        return getattr(self, "_session", None)
+    # -- flight data -------------------------------------------------------------
 
-    def _session_status(self) -> dict:
-        session = self.active_session()
-        if session is None:
-            return {"session_id": None, "session_dir": None, "session_started_at": None}
-        return session.status()
+    def set_flight_data(self, flight_data) -> None:
+        """The flight data module: node logs, timeline events, auto stop."""
+        self._flight_data = flight_data
 
-    def _end_session(self, reason: str | None, default_reason: str) -> None:
-        session = self.active_session()
-        if session is None or session.ended:
-            return
+    def _flight_call(self, method: str, *args, **kwargs):
+        """Call the flight data module; its failures never reach the system."""
+        flight_data = getattr(self, "_flight_data", None)
+        if flight_data is None:
+            return None
         try:
-            session.end(reason or default_reason)
-        except OSError as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_manager] failed to end session {session.session_id}: {exc}", flush=True)
-            return
-        print(
-            f"[system_manager] session {session.session_id} ended: {session.end_reason}",
-            flush=True,
-        )
+            return getattr(flight_data, method)(*args, **kwargs)
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_manager] flight data {method} failed: {exc}", flush=True)
+            return None
 
-    def _resume_session(self) -> None:
-        session = self.active_session()
-        if session is None or not session.ended:
-            return
-        try:
-            session.resume()
-        except OSError as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_manager] failed to resume session {session.session_id}: {exc}", flush=True)
-            return
-        print(f"[system_manager] session {session.session_id} resumed by a start", flush=True)
+    def _write_entity_log(self, entity_id: str, text: str | bytes) -> None:
+        """An entity's output: the open flight's logs/<entity>/output.log."""
+        self._flight_call("write_log", entity_id, text)
 
-    @staticmethod
-    def _write_log_file(path, text: str | bytes, *, append: bool = True) -> None:
-        write_bounded_log(
-            path,
-            text,
-            append=append,
-            max_bytes=configured_max_bytes(
-                "III_SYSTEM_ENTITY_LOG_MAX_BYTES",
-                DEFAULT_ENTITY_LOG_MAX_BYTES,
-            ),
-        )
+    def _flight_event(self, name: str, **fields) -> None:
+        self._flight_call("event", name, **fields)
 
-    @classmethod
-    def _append_process_log(cls, log_dir, text: str | bytes) -> None:
-        cls._write_log_file(log_dir / "process.log", text)
+    def _log_location(self) -> dict:
+        """The open flight whose logs/ holds the entities' output."""
+        flight = self._flight_call("open_flight")
+        if not flight:
+            return {"log_session_id": None, "log_session_dir": None}
+        flight_id, logs_dir = flight
+        return {"log_session_id": flight_id, "log_session_dir": logs_dir}
 
-    @classmethod
-    def _write_current_log(cls, log_dir, text: str | bytes, *, append: bool = True) -> None:
-        cls._write_log_file(log_dir / "current.log", text, append=append)
+    def running_entities(self) -> set[str]:
+        """Managed nodes wanted active with a live process, and live services."""
+        running = set()
+        with self._lock:
+            if not self._booted:
+                return running
+            for entity_id, state in self._entity_states.items():
+                if state.alive and state.desired_active:
+                    running.add(entity_id)
+            services = dict(self._service_runtimes)
+        for service_id, service in services.items():
+            try:
+                if service.alive:
+                    running.add(service_id)
+            except Exception:
+                running.add(service_id)
+        return running
+
+    def auto_stop(self, *, keep_running: list[str], reason: str) -> dict:
+        """Stop every managed node and service outside ``keep_running``.
+
+        The ordinary stop path (lifecycle deactivation, service stop);
+        ``iii system start`` brings them back.
+        """
+        if not self._booted or self._supervisor is None:
+            return {"success": True, "stopped": [], "kept": [], "detail": "the system is not booted"}
+        keep = set(keep_running)
+        running = self.running_entities()
+        node_ids = [node_id for node_id in self.managed_node_ids() if node_id not in keep]
+        service_ids = [service_id for service_id in self.service_ids() if service_id not in keep]
+        kept = sorted(entity_id for entity_id in running if entity_id in keep)
+        stopped = sorted(entity_id for entity_id in running if entity_id not in keep)
+        result: dict = {"success": True, "stopped": stopped, "kept": kept}
+        errors = []
+        if node_ids:
+            node_result = self.stop(
+                cleanup=False,
+                select_nodes=node_ids,
+                include_dependencies=False,
+                reason=reason,
+            )
+            result["managed_nodes"] = node_result.get("managed_nodes", [])
+            if not node_result.get("success"):
+                errors.append(node_result.get("error") or "stopping the nodes failed")
+        services = {}
+        for service_id in service_ids:
+            runtime = getattr(self, "_service_runtimes", {}).get(service_id)
+            if runtime is None:
+                continue
+            try:
+                was_alive = runtime.alive
+                services[service_id] = runtime.stop()
+            except Exception as exc:
+                errors.append(f"{service_id}: {exc}")
+                continue
+            if was_alive:
+                self._flight_event("node_stopped", node=service_id, reason=reason)
+        result["services"] = services
+        if errors:
+            result["success"] = False
+            result["error"] = "; ".join(errors)
+        self.publish_health_status()
+        return result
 
     @staticmethod
     def _run_separator(kind: str, *, entity_id: str, generation: int, pid: int, returncode: int | None = None) -> str:
@@ -281,28 +304,29 @@ class SystemManager:
             fields += f" returncode={returncode}"
         return f"\n{line}\n[system_manager] RUN {kind}: {fields} time={timestamp}\n{line}\n"
 
-    def _make_process_started_callback(self, entity_id: str, generation: int, log_dir):
+    def _make_process_started_callback(self, entity_id: str, generation: int):
         def callback(event, context):
             del context
             header = self._run_separator("START", entity_id=entity_id, generation=generation, pid=event.pid)
             recover_after_respawn = False
             with self._lock:
                 state = self._entity_states[entity_id]
-                recover_after_respawn = state.start_count > 0 and state.desired_active
+                respawned = state.start_count > 0
+                recover_after_respawn = respawned and state.desired_active
                 state.generation = generation
                 state.pid = event.pid
                 state.alive = True
                 state.start_count += 1
-                state.current_log_path = str(log_dir / "current.log")
                 state.recovery_in_progress = recover_after_respawn
-            self._append_process_log(log_dir, header)
-            self._write_current_log(log_dir, header, append=False)
+            self._write_entity_log(entity_id, header)
+            if respawned:
+                self._flight_event("node_started", node=entity_id, reason="process respawned", pid=event.pid)
             # A new process starts unconfigured, whatever its predecessor was.
             self._invalidate_lifecycle_state(entity_id)
             if recover_after_respawn:
                 Thread(
                     target=self._recover_respawned_entity,
-                    args=(entity_id, generation, event.pid, log_dir),
+                    args=(entity_id, generation, event.pid),
                     daemon=True,
                 ).start()
             self.publish_health_status()
@@ -316,7 +340,7 @@ class SystemManager:
         if invalidate is not None:
             invalidate(entity_id)
 
-    def _recover_respawned_entity(self, entity_id: str, generation: int, pid: int, log_dir) -> None:
+    def _recover_respawned_entity(self, entity_id: str, generation: int, pid: int) -> None:
         """Restore an unexpectedly respawned lifecycle node to its desired Active state."""
         deadline = time.monotonic() + 45.0
         result_message = ""
@@ -370,8 +394,7 @@ class SystemManager:
                     state.recovery_in_progress = False
             if result_message:
                 line = f"[system_manager] {result_message}"
-                self._append_process_log(log_dir, line)
-                self._write_current_log(log_dir, line)
+                self._write_entity_log(entity_id, line + "\n")
                 print(line, flush=True)
             self.publish_health_status()
 
@@ -391,19 +414,16 @@ class SystemManager:
             with lock:
                 update_states()
 
-    def _make_process_io_callback(self, entity_id: str, generation: int, log_dir, stream_name: str):
+    def _make_process_io_callback(self, entity_id: str, generation: int, stream_name: str):
+        del generation, stream_name
+
         def callback(event):
-            self._append_process_log(log_dir, event.text)
-            with self._lock:
-                state = self._entity_states.get(entity_id)
-                write_current = state is not None and state.generation == generation and state.current_log_path is not None
-            if write_current:
-                self._write_current_log(log_dir, event.text)
+            self._write_entity_log(entity_id, event.text)
             return None
 
         return callback
 
-    def _make_process_exited_callback(self, entity_id: str, generation: int, log_dir):
+    def _make_process_exited_callback(self, entity_id: str, generation: int):
         def callback(event, context):
             del context
             footer = self._run_separator(
@@ -413,26 +433,31 @@ class SystemManager:
                 pid=event.pid,
                 returncode=event.returncode,
             )
-            self._append_process_log(log_dir, footer)
-            write_current = False
+            self._write_entity_log(entity_id, footer)
             with self._lock:
                 state = self._entity_states[entity_id]
                 if state.generation != generation or state.pid != event.pid:
                     return None
-                write_current = state.current_log_path is not None
                 state.alive = False
                 state.pid = None
                 state.exit_count += 1
+                booted = getattr(self, "_booted", False)
             self._invalidate_lifecycle_state(entity_id)
-            if write_current:
-                self._write_current_log(log_dir, footer)
+            if booted:
+                self._flight_event(
+                    "node_stopped", node=entity_id, reason=f"process exited (return code {event.returncode})"
+                )
             self.publish_health_status()
             return None
 
         return callback
 
     def boot(self, profile_name: str, *, reason: str | None = None) -> dict:
-        """Launch the profile's entities: a new session starts (``reason``)."""
+        """Launch the profile's entities; flight data opens a flight (III boot).
+
+        ``reason`` is kept for callers; flights record their own start reason.
+        """
+        del reason
         self._ensure_ros_runtime()
         with self._lock:
             if self._booted:
@@ -445,27 +470,19 @@ class SystemManager:
                     "booted": True,
                     "profile": self._profile_name,
                     "tmux": self.tmux_session_spec(),
-                    **self._session_status(),
+                    **self._log_location(),
                 }
 
             profile = get_system_profile(profile_name)
             self._profile_name = profile.name
             self._launch_generation += 1
             generation = self._launch_generation
-            session = open_session(profile.name, start_reason=reason)
-            self._session = session
-            print(
-                f"[system_manager] session {session.session_id} started: {session.directory}",
-                flush=True,
-            )
-            try:
-                self._launch_service = LaunchService()
-                launch_description = self._build_launch_description(profile.name, generation, session)
-                self._build_services(profile.name, session)
-            except Exception as exc:
-                self._end_session(f"boot failed: {exc}", DEFAULT_SHUTDOWN_REASON)
-                self._session = None
-                raise
+            # The flight opens before anything is launched, so every node's
+            # output lands in it.
+            self._flight_call("on_boot", profile.name)
+            self._launch_service = LaunchService()
+            launch_description = self._build_launch_description(profile.name, generation)
+            self._build_services(profile.name)
             self._launch_service.include_launch_description(launch_description)
             self._launch_task = asyncio.get_running_loop().create_task(self._launch_service.run_async())
             self._supervisor = Supervisor(
@@ -481,7 +498,7 @@ class SystemManager:
             "booted": True,
             "profile": self._profile_name,
             "tmux": self.tmux_session_spec(),
-            **self._session_status(),
+            **self._log_location(),
         })
 
     def _require_booted(self) -> None:
@@ -614,9 +631,6 @@ class SystemManager:
         self._ensure_ros_runtime()
         self._require_booted()
         assert self._supervisor is not None
-        # A stopped system started again runs on in the same processes, so
-        # in the same session.
-        self._resume_session()
 
         service_results = self._start_profile_services(select_nodes, wait_ready=bool(select_nodes))
         blocked_nodes = self._nodes_blocked_by_services(select_nodes)
@@ -689,6 +703,7 @@ class SystemManager:
                     "blocked_nodes": {},
                 }
                 self._set_desired_active(all_nodes, activate)
+                self._note_started(prestarted_managed, service_results, activate=activate)
                 return self._return_with_health(result)
 
         ready, missing_nodes = self._wait_for_lifecycle_nodes(effective_select_nodes, timeout_sec=60.0)
@@ -733,7 +748,26 @@ class SystemManager:
             if not desired_nodes:
                 desired_nodes = select_nodes
             self._set_desired_active(desired_nodes, activate)
+        self._note_started(managed if success else [], service_results, activate=activate)
         return self._return_with_health(result)
+
+    @staticmethod
+    def _managed_keys(managed: list) -> list[str]:
+        keys = []
+        for node in managed or []:
+            key = node.get("key") if isinstance(node, dict) else None
+            if isinstance(key, str) and key not in keys:
+                keys.append(key)
+        return keys
+
+    def _note_started(self, managed: list, service_results: dict, *, activate: bool, reason: str = "system start") -> None:
+        """node_started timeline events for started services and activated nodes."""
+        for service_id, service_result in sorted((service_results or {}).items()):
+            if isinstance(service_result, dict) and service_result.get("success") and not service_result.get("already_running"):
+                self._flight_event("node_started", node=service_id, reason=reason)
+        if activate:
+            for key in self._managed_keys(managed):
+                self._flight_event("node_started", node=key, reason=reason)
 
     def stop(
         self,
@@ -742,9 +776,11 @@ class SystemManager:
         select_nodes: list[str],
         include_dependencies: bool,
         reason: str | None = None,
-        end_session: bool = True,
     ) -> dict:
-        """Stop managed nodes; a whole-system stop ends the session (``reason``)."""
+        """Stop managed nodes (and, for the whole system, its services).
+
+        ``reason`` goes into the open flight's ``node_stopped`` events.
+        """
         self._ensure_ros_runtime()
         self._require_booted()
         assert self._supervisor is not None
@@ -757,25 +793,30 @@ class SystemManager:
             ignore_dependencies=not include_dependencies,
         )
         result = {"success": success, "managed_nodes": managed}
+        stop_reason = reason or "system stop"
+        for key in self._managed_keys(managed):
+            self._flight_event("node_stopped", node=key, reason=stop_reason)
         if not success:
             result["error"] = self._format_stop_failure(cleanup=cleanup)
         elif not select_nodes:
             service_results = {}
             for service_id, service in sorted(getattr(self, "_service_runtimes", {}).items()):
                 service_results[service_id] = service.stop()
+                if isinstance(service_results[service_id], dict) and not service_results[service_id].get("already_stopped"):
+                    self._flight_event("node_stopped", node=service_id, reason=stop_reason)
             result["services"] = service_results
-            if end_session:
-                self._end_session(reason, DEFAULT_STOP_REASON)
         return self._return_with_health(result)
 
     async def restart(self, *, cold: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         self._require_booted()
         if cold and not select_nodes:
             profile_name = self._profile_name or os.environ.get("III_SYSTEM_PROFILE", "sim")
+            # A restart is not III's shutdown: the open flight continues.
             shutdown_result = await self.shutdown_runtime(
                 select_nodes=[],
                 include_dependencies=include_dependencies,
                 reason="system restart",
+                end_flight=False,
             )
             if not shutdown_result.get("success"):
                 shutdown_result.setdefault("error", "System shutdown failed during cold full restart.")
@@ -838,7 +879,7 @@ class SystemManager:
             cleanup=cold,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
-            end_session=False,
+            reason="system restart",
         )
         if not stop_result["success"]:
             return stop_result
@@ -1001,10 +1042,16 @@ class SystemManager:
         select_nodes: list[str],
         include_dependencies: bool,
         reason: str | None = None,
+        end_flight: bool = True,
     ) -> dict:
-        """Shut the launched runtime down; its session ends (``reason``)."""
+        """Shut the launched runtime down; III's shutdown closes the open
+        flight (``end_flight``; a restart keeps it)."""
+        del reason
         self._ensure_ros_runtime()
         if not self._booted:
+            if end_flight:
+                # A flight a daemon start opened ends here too.
+                self._flight_call("on_shutdown")
             return self._return_with_health({"success": True, "message": "System runtime is not booted."})
 
         assert self._supervisor is not None
@@ -1043,9 +1090,8 @@ class SystemManager:
             for state in self._entity_states.values():
                 state.alive = False
                 state.pid = None
-        # A session already ended by a whole-system stop keeps that end.
-        self._end_session(reason, DEFAULT_SHUTDOWN_REASON)
-        self._session = None
+        if end_flight:
+            self._flight_call("on_shutdown")
         result = {
             "success": bool(process_cleanup["success"]),
             "process_cleanup": process_cleanup,
@@ -1150,7 +1196,7 @@ class SystemManager:
         return {
             "booted": self._booted,
             "profile": self._profile_name,
-            **self._session_status(),
+            **self._log_location(),
             "managed_nodes": managed_nodes,
             "services": self._service_statuses(),
             "processes": {
@@ -1199,7 +1245,7 @@ class SystemManager:
         return {
             "booted": booted,
             "profile": profile,
-            **self._session_status(),
+            **self._log_location(),
             "active": bool(booted and nodes_active and services_ready),
             "managed_nodes": managed_nodes,
             "services": services,
@@ -1307,15 +1353,27 @@ class SystemManager:
         }
 
     def log_dir(self, entity_id: str) -> str:
-        if entity_id not in self._log_dirs:
+        """``logs/<entity>`` of the open flight (``output.log`` in it)."""
+        known = set(self._entity_states) | set(getattr(self, "_service_runtimes", {}))
+        if not known:
+            profile_name = self._profile_name or os.environ.get("III_SYSTEM_PROFILE", "sim")
+            profile = get_system_profile(profile_name)
+            known = set(profile.entity_map()) | set(profile.service_map())
+        known.add("ros2_bag")
+        if entity_id not in known:
             raise KeyError(f"Unknown entity: {entity_id}")
-        return self._log_dirs[entity_id]
+        log_dir = self._flight_call("log_dir", entity_id)
+        if log_dir is None:
+            raise KeyError(f"No flight data logs for {entity_id}")
+        return log_dir
 
     def service_start(self, service_id: str) -> dict:
         self._require_booted()
         if service_id not in self._service_runtimes:
             raise KeyError(f"Unknown service: {service_id}")
         result = self._service_runtimes[service_id].start()
+        if result.get("success") and not result.get("already_running"):
+            self._flight_event("node_started", node=service_id, reason="service start")
         snapshot = self._service_runtimes[service_id].snapshot()
         return self._return_with_health({
             **result,
@@ -1330,6 +1388,8 @@ class SystemManager:
         if service_id not in self._service_runtimes:
             raise KeyError(f"Unknown service: {service_id}")
         result = self._service_runtimes[service_id].stop()
+        if result.get("success") and not result.get("already_stopped"):
+            self._flight_event("node_stopped", node=service_id, reason="service stop")
         snapshot = self._service_runtimes[service_id].snapshot()
         return self._return_with_health({
             **result,
@@ -1417,7 +1477,6 @@ class SystemManager:
                 service.destroy()
             self._booted = False
             self._service_runtimes = {}
-            self._end_session(None, "system daemon stopped")
         if self._executor is not None and self._node is not None:
             self._executor.remove_node(self._node)
             self._executor.shutdown(timeout_sec=1.0)

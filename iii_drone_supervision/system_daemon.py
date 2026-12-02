@@ -1,4 +1,19 @@
-"""Background daemon exposing the III system manager over a Unix socket."""
+"""Background daemon exposing the III system manager over a Unix socket.
+
+It also owns flight data (``flight_data.controller``, docs/flight-data.md):
+``{"command": "flight_data_status"}`` and ``flight_data`` in the ``status``
+reply carry the open flight, recording, PX4 link, PX4 log download, auto stop
+and storage. While the PX4 log closed at the last cut downloads, ``boot``,
+``start``, ``restart``, ``shutdown`` and ``kill_session`` are refused::
+
+    {"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS",
+     "error": "PX4 log still downloading: <file>, 40 % of 16.0 MB, about 42 s left; ...",
+     "px4_log": {...}}
+
+``kill_session`` does nothing else: the CLI asks before it kills the tmux
+session. ``auto_stop`` is the flight data module's own request (the auto stop
+after a flight, queued like every lifecycle command).
+"""
 
 from __future__ import annotations
 
@@ -20,7 +35,7 @@ import traceback
 
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
-from .runtime_session import JOURNAL_EXPORT_PERIOD_SEC, JournalExporter, RuntimeSession
+from .flight_data.controller import FlightDataController
 from .log_retention import (
     BoundedLogStream,
     DEFAULT_DAEMON_LOG_MAX_BYTES,
@@ -64,9 +79,37 @@ def _daemon_lock(socket_path: Path):
 class _DaemonServer(socketserver.ThreadingUnixStreamServer):
     allow_reuse_address = True
 
-    def __init__(self, socket_path: str, manager: SystemManager):
+    def __init__(self, socket_path: str, manager: SystemManager, flight_data: FlightDataController | None = None):
         self.manager = manager
+        self.flight_data = flight_data
         super().__init__(socket_path, _DaemonHandler)
+
+
+def _flight_data_status(flight_data) -> dict:
+    if flight_data is None:
+        return {"available": False, "error": "flight data is not running in this daemon"}
+    try:
+        return flight_data.status()
+    except Exception as exc:  # never fail the status
+        return {"available": False, "error": f"flight data status failed: {exc}"}
+
+
+def _kill_session(flight_data) -> dict:
+    refusal = _gate(flight_data, "kill_session")
+    if refusal is not None:
+        return refusal
+    return {"ok": True, "result": {"allowed": True}}
+
+
+def _gate(flight_data, command: str) -> dict | None:
+    """The refusal of a command while the newest PX4 log downloads."""
+    if flight_data is None:
+        return None
+    try:
+        return flight_data.command_gate(command)
+    except Exception as exc:  # pragma: no cover - defensive runtime path
+        print(f"[system_daemon] flight data gate failed: {exc}", flush=True)
+        return None
 
 
 class _DaemonHandler(socketserver.StreamRequestHandler):
@@ -80,6 +123,11 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = {"ok": True, "result": {"booted": self.server.manager.booted}}  # type: ignore[attr-defined]
         elif command == "runtime_status":
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
+        elif command == "flight_data_status":
+            # Answered at once, not behind a running lifecycle command.
+            response = {"ok": True, "result": {"flight_data": _flight_data_status(self.server.flight_data)}}  # type: ignore[attr-defined]
+        elif command == "kill_session":
+            response = _kill_session(self.server.flight_data)  # type: ignore[attr-defined]
         else:
             response = self.server.dispatch(request)  # type: ignore[attr-defined]
         try:
@@ -100,8 +148,9 @@ class _QueuedRequest:
 
 
 class _DaemonRuntime:
-    def __init__(self, manager: SystemManager):
+    def __init__(self, manager: SystemManager, flight_data: FlightDataController | None = None):
         self.manager = manager
+        self.flight_data = flight_data
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
 
@@ -129,7 +178,7 @@ class _DaemonRuntime:
                 except Empty:
                     break
 
-                queued.response = await _handle_request(self.manager, queued.request)
+                queued.response = await _handle_request(self.manager, queued.request, self.flight_data)
                 queued.done.set()
                 processed = True
 
@@ -147,64 +196,18 @@ async def _maybe_await(result):
 
 
 def _reason(request: dict) -> str | None:
-    """The optional ``reason`` of a boot, stop or shutdown: the session's
-    start or end reason (e.g. "auto stop: disarmed")."""
+    """The optional ``reason`` of a stop or shutdown (e.g. "auto stop after flight")."""
     reason = request.get("reason")
     if isinstance(reason, str) and reason.strip():
         return reason.strip()
     return None
 
 
-class _SessionJournalCopier:
-    """Copies the runtime units' journal into the active session every period.
-
-    The copy is incremental, so a cut power loses at most one period. A
-    session that ended or was replaced gets a last copy.
-    """
-
-    def __init__(
-        self,
-        manager: SystemManager,
-        exporter: JournalExporter | None = None,
-        period_sec: float = JOURNAL_EXPORT_PERIOD_SEC,
-    ):
-        self._manager = manager
-        self._exporter = exporter if exporter is not None else JournalExporter()
-        self._period_sec = period_sec
-        self._stopped = Event()
-        self._thread: Thread | None = None
-        self._last: RuntimeSession | None = None
-
-    def copy_once(self) -> None:
-        active_session = getattr(self._manager, "active_session", None)
-        session = active_session() if callable(active_session) else None
-        if self._last is not None and self._last is not session:
-            self._exporter.export(self._last)
-        self._last = session
-        self._exporter.export(session)
-
-    def _run(self) -> None:
-        while not self._stopped.wait(self._period_sec):
-            self.copy_once()
-
-    def start(self) -> None:
-        if not self._exporter.available:
-            return
-        self._thread = Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        """Stop copying, after a last copy of the session's journal."""
-        self._stopped.set()
-        if self._thread is None:
-            return
-        # A copy in progress finishes first (journalctl has a timeout).
-        self._thread.join(timeout=15.0)
-        self.copy_once()
-
-
-async def _handle_request(manager: SystemManager, request: dict) -> dict:
+async def _handle_request(manager: SystemManager, request: dict, flight_data=None) -> dict:
     command = request["command"]
+    refusal = _gate(flight_data, command)
+    if refusal is not None:
+        return refusal
     try:
         if command == "ping":
             return {"ok": True, "result": {"booted": manager.booted}}
@@ -257,7 +260,22 @@ async def _handle_request(manager: SystemManager, request: dict) -> dict:
                 ),
             }
         if command == "status":
-            return {"ok": True, "result": await asyncio.to_thread(manager.status)}
+            status = await asyncio.to_thread(manager.status)
+            status["flight_data"] = _flight_data_status(flight_data)
+            return {"ok": True, "result": status}
+        if command == "flight_data_status":
+            return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
+        if command == "kill_session":
+            return {"ok": True, "result": {"allowed": True}}
+        if command == "auto_stop":
+            return {
+                "ok": True,
+                "result": await asyncio.to_thread(
+                    manager.auto_stop,
+                    keep_running=list(request.get("keep_running") or []),
+                    reason=_reason(request) or "auto stop after flight",
+                ),
+            }
         if command == "runtime_status":
             return {"ok": True, "result": manager.runtime_snapshot()}
         if command == "list_nodes":
@@ -306,14 +324,23 @@ def serve(socket_path: Path) -> None:
 
         manager = SystemManager()
         runtime = _DaemonRuntime(manager)
-        server = _DaemonServer(str(socket_path), manager)
+        flight_data = None
+        try:
+            flight_data = FlightDataController(
+                running_entities=manager.running_entities,
+                submit=runtime.dispatch,
+            )
+            manager.set_flight_data(flight_data)
+            runtime.flight_data = flight_data
+            flight_data.start()
+        except Exception:  # flight data never keeps the daemon from serving
+            traceback.print_exc()
+        server = _DaemonServer(str(socket_path), manager, flight_data)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
         server_thread = Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
         )
         server_thread.start()
-        journal_copier = _SessionJournalCopier(manager)
-        journal_copier.start()
 
         def request_stop(signum, frame):
             del frame
@@ -334,8 +361,14 @@ def serve(socket_path: Path) -> None:
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=1.0)
+            if flight_data is not None:
+                # Its ROS node goes before rclpy shuts down with the manager.
+                flight_data.stop_inputs()
             manager.close()
-            journal_copier.stop()
+            if flight_data is not None:
+                # The open flight ends with the daemon (a crash leaves it to
+                # the next start, which closes it as cut off).
+                flight_data.close("daemon_stop")
             if socket_path.exists():
                 socket_path.unlink()
 
@@ -351,8 +384,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     configured = os.environ.get("III_SYSTEM_DAEMON_LOG")
     if configured == "-":
-        # Under systemd: log to the journal, which the active session copies
-        # into its journal/ folder.
+        # Under systemd: log to the journal, which flight data copies into
+        # the open flight's logs/journal/.
         serve(Path(args.socket))
         return 0
     daemon_log = Path(

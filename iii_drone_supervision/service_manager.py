@@ -10,6 +10,7 @@ import signal
 import subprocess
 from threading import Lock, Thread
 import time
+from typing import Callable
 
 import rclpy
 from rclpy import qos
@@ -390,25 +391,53 @@ class ServiceReadinessMonitor:
         self._px4_message_format_monitor.destroy()
 
 
+LogWriter = Callable[[str | bytes], None]
+
+
+def directory_log_writer(log_dir: Path) -> tuple[LogWriter, str]:
+    """A writer appending to ``<log_dir>/output.log`` (bounded), and that path."""
+    path = Path(log_dir) / "output.log"
+
+    def write(text: str | bytes) -> None:
+        write_bounded_log(
+            path,
+            text,
+            max_bytes=configured_max_bytes(
+                "III_SYSTEM_ENTITY_LOG_MAX_BYTES",
+                DEFAULT_ENTITY_LOG_MAX_BYTES,
+            ),
+            ensure_newline=False,
+        )
+
+    return write, str(path)
+
+
 class ServiceProcess:
-    """Owns one daemon-managed process plus readiness monitoring and logs."""
+    """Owns one daemon-managed process plus readiness monitoring and logs.
+
+    ``log`` receives the service's output and run separators: a writer (the
+    daemon routes it into the open flight's ``logs/<service>/output.log``)
+    or a directory whose ``output.log`` it appends to.
+    """
 
     def __init__(
         self,
         spec: SystemServiceSpec,
         profile_name: str,
         node: Node,
-        log_dir: Path,
+        log: LogWriter | Path,
         *,
         environment: dict[str, str] | None = None,
     ):
         self.spec = spec
         self.profile_name = profile_name
         self._node = node
-        self._log_dir = log_dir
-        # Added to the daemon's environment (the session's variables).
+        if callable(log):
+            self._log, self._log_path = log, None
+        else:
+            self._log, self._log_path = directory_log_writer(Path(log))
+        # Added to the daemon's environment.
         self._environment = dict(environment or {})
-        self._log_dir.mkdir(parents=True, exist_ok=True)
         self._monitor = ServiceReadinessMonitor(node, spec)
 
         self._lock = Lock()
@@ -418,29 +447,17 @@ class ServiceProcess:
         self._exit_count = 0
         self._last_returncode: int | None = None
         self._command: str | None = None
-        self._current_log_path: str | None = str(self._log_dir / "current.log")
         self._stop_requested = False
         self._watcher_thread: Thread | None = None
         self._output_thread: Thread | None = None
         self._write_prepared_log()
 
-    @staticmethod
-    def _write_log_file(path: Path, text: str | bytes, *, append: bool = True) -> None:
-        write_bounded_log(
-            path,
-            text,
-            append=append,
-            max_bytes=configured_max_bytes(
-                "III_SYSTEM_ENTITY_LOG_MAX_BYTES",
-                DEFAULT_ENTITY_LOG_MAX_BYTES,
-            ),
-        )
-
-    def _append_process_log(self, text: str | bytes) -> None:
-        self._write_log_file(self._log_dir / "process.log", text)
-
-    def _write_current_log(self, text: str | bytes, *, append: bool = True) -> None:
-        self._write_log_file(self._log_dir / "current.log", text, append=append)
+    def _write(self, text: str | bytes) -> None:
+        try:
+            self._log(text)
+        except Exception:
+            # Logging must never stop a service.
+            pass
 
     @staticmethod
     def _run_separator(
@@ -489,9 +506,7 @@ class ServiceProcess:
                 command=command,
             )
 
-        text = header + message
-        self._append_process_log(text)
-        self._write_current_log(text, append=False)
+        self._write(header + message)
 
     def start(self) -> dict:
         with self._lock:
@@ -512,8 +527,7 @@ class ServiceProcess:
                     f"[system_manager] failed to resolve the command of service "
                     f"{self.spec.service_id}: {exc}\n"
                 )
-                self._append_process_log(message)
-                self._write_current_log(message, append=False)
+                self._write(message)
                 return {"success": False, "error": str(exc)}
             working_directory = os.path.expanduser(self.spec.resolved_working_directory())
 
@@ -532,13 +546,11 @@ class ServiceProcess:
             except Exception as exc:
                 self._last_returncode = None
                 message = f"[system_manager] failed to start service {self.spec.service_id}: {exc}\n"
-                self._append_process_log(message)
-                self._write_current_log(message, append=False)
+                self._write(message)
                 return {"success": False, "error": str(exc)}
 
             self._process = process
             self._start_count += 1
-            self._current_log_path = str(self._log_dir / "current.log")
             header = self._run_separator(
                 "START",
                 service_id=self.spec.service_id,
@@ -546,8 +558,7 @@ class ServiceProcess:
                 pid=process.pid,
                 command=self._command,
             )
-            self._append_process_log(header)
-            self._write_current_log(header, append=False)
+            self._write(header)
 
             self._output_thread = Thread(
                 target=self._pump_output,
@@ -568,11 +579,7 @@ class ServiceProcess:
         if process.stdout is None:
             return
         for line in iter(process.stdout.readline, b""):
-            self._append_process_log(line)
-            with self._lock:
-                write_current = self._generation == generation and self._current_log_path is not None
-            if write_current:
-                self._write_current_log(line)
+            self._write(line)
 
     def _watch_process(self, process: subprocess.Popen, generation: int) -> None:
         returncode = process.wait()
@@ -592,9 +599,7 @@ class ServiceProcess:
             pid=process.pid,
             returncode=returncode,
         )
-        self._append_process_log(footer)
-        if current:
-            self._write_current_log(footer)
+        self._write(footer)
 
         if restart and rclpy.ok():
             time.sleep(self.spec.restart_delay_sec)
@@ -665,7 +670,7 @@ class ServiceProcess:
             exit_count = self._exit_count
             generation = self._generation
             command = self._command
-            current_log_path = self._current_log_path
+            current_log_path = self._log_path
             last_returncode = self._last_returncode
 
         if alive:
@@ -687,6 +692,12 @@ class ServiceProcess:
             last_returncode=last_returncode,
             ready_reason=reason,
         )
+
+    @property
+    def alive(self) -> bool:
+        """The process runs (no readiness check)."""
+        with self._lock:
+            return self._process is not None and self._process.poll() is None
 
     def destroy(self) -> None:
         self.stop()
