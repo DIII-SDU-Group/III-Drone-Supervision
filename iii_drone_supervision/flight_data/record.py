@@ -323,10 +323,12 @@ class FlightRecord:
             self._data["custom_operations"] = int(self._data.get("custom_operations") or 0) + 1
             self._write()
 
-    def set_px4_log(self, file: str, size: int, state: str) -> None:
+    def set_px4_log(self, file: str, size: int, state: str, *, replaces: str | None = None) -> None:
+        """Note a PX4 log; ``replaces`` is the name it had while downloading."""
         self._require_writable()
         with self._lock:
-            logs = [dict(entry) for entry in (self._data.get("px4_logs") or [])]
+            logs = [dict(entry) for entry in (self._data.get("px4_logs") or [])
+                    if not (replaces and entry.get("file") == replaces)]
             entry = {"file": file, "size": int(size), "state": state}
             for index, existing in enumerate(logs):
                 if existing.get("file") == file:

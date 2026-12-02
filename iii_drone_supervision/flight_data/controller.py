@@ -793,7 +793,8 @@ class FlightDataController:
             "px4_log_download_failed": "pending",
         }.get(name)
         if state and file:
-            self._guard("noting the PX4 log", record.set_px4_log, file, size, state)
+            self._guard("noting the PX4 log", record.set_px4_log, file, size, state,
+                        replaces=fields.get("downloaded_as"))
         if name == "px4_log_staged" and file:
             log_start = layout.flight_id_start(Path(file).name.split(".", 1)[0])
             started = record.started_at

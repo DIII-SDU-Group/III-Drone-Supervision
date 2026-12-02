@@ -355,3 +355,31 @@ def test_disabled():
     status = downloader.status()
     assert set(status) == STATUS_KEYS
     assert status["state"] == "disabled" and status["blocking"] is False
+
+
+def _ulog(path, start_us, stamps_us, *, sync_at=None):
+    import struct
+
+    body = b"ULog\x01\x12\x35\x01" + struct.pack("<Q", start_us)
+    for index, stamp in enumerate(stamps_us):
+        if sync_at == index:
+            body += b"\x08\x00S\x2f\x73\x13\x20\x25\x0c\xbb\x12"
+        payload = struct.pack("<H", 7) + struct.pack("<Q", stamp) + b"\x00" * 4  # 'D': msg_id, timestamp, data
+        body += struct.pack("<HB", len(payload), 0x44) + payload
+    body += struct.pack("<HB", 9 + 5, 0x4C) + b"\x06" + struct.pack("<Q", stamps_us[-1] + 500_000) + b"hello"
+    path.write_bytes(body)
+
+
+def test_a_log_is_named_by_its_creation_time(tmp_path):
+    from iii_drone_supervision.flight_data import px4_logs
+
+    log = tmp_path / "a.ulg"
+    _ulog(log, 1_000_000, [1_500_000, 30_000_000, 61_000_000], sync_at=1)
+    assert px4_logs.ulog_span_seconds(log) == 60.5  # the logging message is the newest
+    _ulog(log, 1_000_000, [2_000_000, 11_000_000])  # no sync marker: the whole file is read
+    assert px4_logs.ulog_span_seconds(log) == 10.5
+    (tmp_path / "b.ulg").write_bytes(b"not a ulog")
+    assert px4_logs.ulog_span_seconds(tmp_path / "b.ulg") is None
+    entry = px4_logs.Px4LogEntry(5, "2026-12-02T10:12:14Z", 1)
+    assert px4_logs.created_name(entry, 1805.078) == "2026-12-02_09-42-08Z.ulg"
+    assert px4_logs.created_name(entry, None) == "2026-12-02_10-12-14Z.ulg"  # unreadable: the listed time

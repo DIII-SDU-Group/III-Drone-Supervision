@@ -65,10 +65,11 @@ import bisect
 import contextlib
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import struct
 import threading
 import time
 from typing import Any, Callable, Iterable
@@ -271,6 +272,72 @@ def read_ledger(profile_root: Path) -> set[tuple[str, int]]:
         except (ValueError, KeyError, TypeError):
             continue
     return staged
+
+
+_ULOG_MAGIC = b"ULog\x01\x12\x35"
+_ULOG_SYNC = b"\x08\x00S\x2f\x73\x13\x20\x25\x0c\xbb\x12"
+_ULOG_TAIL_BYTES = 4 * 1024 * 1024
+_ULOG_MAX_SPAN_US = 7 * 24 * 3600 * 1_000_000
+
+
+def _last_ulog_timestamp(data: bytes, offset: int, start: int) -> int | None:
+    """The newest message timestamp from ``offset`` on (data, logging and tagged logging)."""
+    newest = None
+    end = len(data)
+    while offset + 3 <= end:
+        size, kind = struct.unpack_from("<HB", data, offset)
+        payload = offset + 3
+        if payload + size > end:
+            break
+        stamp = None
+        if kind == 0x44 and size >= 10:  # 'D': msg_id, then the topic's timestamp field
+            stamp = struct.unpack_from("<Q", data, payload + 2)[0]
+        elif kind == 0x4C and size >= 9:  # 'L': level, timestamp
+            stamp = struct.unpack_from("<Q", data, payload + 1)[0]
+        elif kind == 0x43 and size >= 11:  # 'C': level, tag, timestamp
+            stamp = struct.unpack_from("<Q", data, payload + 3)[0]
+        if stamp is not None and start <= stamp <= start + _ULOG_MAX_SPAN_US:
+            newest = stamp if newest is None else max(newest, stamp)
+        offset = payload + size
+    return newest
+
+
+def ulog_span_seconds(path: Path) -> float | None:
+    """How long a ULog file runs: its newest message timestamp minus its start.
+
+    PX4 lists a log with the time it was last written; minus this span, that
+    is when the log was created. Reads the header and the tail after the last
+    sync marker, so a long log costs little; scans the whole file only when
+    the tail has no marker. None when the file is not a readable ULog.
+    """
+    try:
+        with open(path, "rb") as stream:
+            header = stream.read(16)
+            if len(header) < 16 or header[:7] != _ULOG_MAGIC:
+                return None
+            start = struct.unpack_from("<Q", header, 8)[0]
+            size = os.fstat(stream.fileno()).st_size
+            tail_start = max(16, size - _ULOG_TAIL_BYTES)
+            stream.seek(tail_start)
+            tail = stream.read()
+            sync = tail.rfind(_ULOG_SYNC)
+            newest = _last_ulog_timestamp(tail, sync, start) if sync >= 0 else None
+            if newest is None:
+                stream.seek(16)
+                newest = _last_ulog_timestamp(stream.read(), 0, start)
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    return (newest - start) / 1e6
+
+
+def created_name(entry: "Px4LogEntry", span_seconds: float | None) -> str:
+    """``<UTC creation>Z.ulg``: PX4's listed (last-written) time minus the log's span."""
+    when = entry.when
+    if when is None or span_seconds is None:
+        return entry.file_name
+    return (when - timedelta(seconds=span_seconds)).strftime("%Y-%m-%d_%H-%M-%SZ") + ".ulg"
 
 
 def _append_ledger(profile_root: Path, row: dict) -> None:
@@ -921,26 +988,39 @@ class Px4LogDownloader:
                 {"file": target.file, "size": entry.size, "error": message, "cancelled": False},
             )
             raise RuntimeError(message)
-        os.replace(part, path)
+        # PX4 lists a log with its last-written time; it is named by when
+        # it was created (that time minus the log's own span).
+        final = path
+        if entry.when is not None:
+            name = created_name(entry, ulog_span_seconds(part))
+            final = path.with_name(name)
+            counter = 2
+            while final != path and final.exists():
+                final = path.with_name(f"{Path(name).stem}_{counter}.ulg")
+                counter += 1
+        os.replace(part, final)
+        staged_file = (str(Path(target.file).with_name(final.name)) if final != path else target.file)
         elapsed = self._monotonic() - started
         at = self._now_iso()
         with contextlib.suppress(OSError):
+            # Keyed by PX4's listing (name from the listed time) so the
+            # back-fill recognises the log whatever it was renamed to.
             _append_ledger(
                 self._root(),
-                {"file": entry.file_name, "size": entry.size, "flight_id": target.flight_id, "at": at},
+                {"file": entry.file_name, "size": entry.size, "flight_id": target.flight_id, "at": at,
+                 "staged_as": staged_file},
             )
         with self._lock:
             self._last_staged = {
-                "file": target.file,
+                "file": staged_file,
                 "flight_id": target.flight_id,
                 "size_bytes": entry.size,
                 "at": at,
             }
-        self._emit(
-            "px4_log_staged",
-            target.flight_id,
-            {"file": target.file, "size": entry.size, "seconds": round(elapsed, 1)},
-        )
+        fields = {"file": staged_file, "size": entry.size, "seconds": round(elapsed, 1)}
+        if staged_file != target.file:
+            fields["downloaded_as"] = target.file
+        self._emit("px4_log_staged", target.flight_id, fields)
 
     async def _receive(self, system: Any, raw: Any, part: Path, abort: threading.Event) -> str:
         """Follow one download until done or ``abort``; runs on the link's loop."""
