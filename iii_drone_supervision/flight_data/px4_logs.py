@@ -64,7 +64,10 @@ Events (``on_event(name, flight_id or None, fields)``; ``file`` is relative to
 the flight's or ``unknown``'s ``px4/`` folder): ``px4_log_download_started``
 (``file``, ``size``, ``first``), ``px4_log_staged`` (``file``, ``size``,
 ``seconds``), ``px4_log_download_failed`` (``file``, ``size``, ``error``,
-``cancelled``), ``px4_log_torn`` (``file``, ``size``, ``found_size``).
+``cancelled``), ``px4_log_torn`` (``file``, ``size``, ``found_size``),
+``px4_log_renamed`` (``file``, ``size``, ``renamed_from``): at start, a log
+staged under PX4's listed (last-written) name, before logs were named by their
+creation, is renamed to its creation time.
 """
 
 from __future__ import annotations
@@ -310,6 +313,27 @@ def torn_logs(profile_root: Path) -> list[tuple[Path, tuple[str, int]]]:
             if size not in noted:
                 torn.extend((path, key) for key in noted.values())
     return torn
+
+
+def legacy_named_logs(profile_root: Path) -> list[tuple[Path, dict]]:
+    """Staged logs still under PX4's listed name (ledger rows without ``staged_as``)."""
+    rows = {(row["file"], row["size"]): row for row in _ledger_rows(profile_root) if row["staged_as"] == row["file"]}
+    renamed = {(row["file"], row["size"]) for row in _ledger_rows(profile_root) if row["staged_as"] != row["file"]}
+    found = []
+    root = Path(profile_root)
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [name for name in subdirectories if name not in _SKIP_DIRECTORIES]
+        if PX4_DIRECTORY not in Path(directory).relative_to(root).parts:
+            continue
+        for name in files:
+            path = Path(directory) / name
+            try:
+                key = (name, path.stat().st_size)
+            except OSError:
+                continue
+            if key in rows and key not in renamed:
+                found.append((path, rows[key]))
+    return found
 
 
 def _fsync_file(path: Path) -> None:
@@ -695,6 +719,10 @@ class Px4LogDownloader:
             self._startup_cleanup()
         except Exception as exc:
             self._fail(f"removing partial PX4 log downloads failed: {exc}")
+        try:
+            self._rename_legacy_logs()
+        except Exception as exc:
+            self._fail(f"renaming PX4 logs to their creation time failed: {exc}")
         owed = True  # a back-fill pass is owed at start and whenever the gate closed
         while not self._stop.is_set():
             try:
@@ -822,6 +850,29 @@ class Px4LogDownloader:
                     watched = path
             last = now - max(0.0, age)
             self._drains.append(_Drain(watched, 0, stat.st_size, last, now + self._drain_stall * 4))
+
+    def _rename_legacy_logs(self) -> None:
+        """Logs staged under PX4's listed (last-written) name get their creation name."""
+        root = self._root()
+        for path, row in legacy_named_logs(root):
+            # The listed name is PX4's last-written time: YYYY-MM-DD_HH-MM-SSZ.
+            entry = Px4LogEntry(0, path.stem.replace("_", "T", 1).replace("-", ":").replace(":", "-", 2), row["size"])
+            if entry.when is None:
+                continue  # undated (log_id<id>_<size>.ulg): no time to name it by
+            name = created_name(entry, ulog_span_seconds(path))
+            target = path.with_name(name)
+            if name == path.name or target.exists():
+                continue
+            os.replace(path, target)
+            fsync_directory(path.parent)
+            px4_dir = next((p for p in path.parents if p.name == PX4_DIRECTORY), path.parent)
+            staged_as = str(target.relative_to(px4_dir))
+            flight_dir = px4_dir.parent
+            flight_id = None if flight_dir.name == UNKNOWN_DIRECTORY else flight_dir.name
+            _append_ledger(root, {"file": row["file"], "size": row["size"], "flight_id": flight_id,
+                                  "at": self._now_iso(), "staged_as": staged_as})
+            self._emit("px4_log_renamed", flight_id,
+                       {"file": staged_as, "size": row["size"], "renamed_from": str(path.relative_to(px4_dir))})
 
     def _drain_tick(self) -> None:
         now = self._monotonic()

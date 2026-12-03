@@ -878,10 +878,11 @@ class FlightDataController:
             "px4_log_staged": "staged",
             "px4_log_download_failed": "pending",
             "px4_log_torn": "pending",
+            "px4_log_renamed": "staged",
         }.get(name)
         if state and file:
             self._guard("noting the PX4 log", record.set_px4_log, file, size, state,
-                        replaces=fields.get("downloaded_as"))
+                        replaces=fields.get("downloaded_as") or fields.get("renamed_from"))
         if name == "px4_log_staged" and file:
             log_start = layout.flight_id_start(Path(file).name.split(".", 1)[0])
             started = record.started_at

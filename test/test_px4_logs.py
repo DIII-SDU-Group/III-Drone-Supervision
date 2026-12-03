@@ -426,3 +426,39 @@ def test_a_log_is_named_by_its_creation_time(tmp_path):
     entry = px4_logs.Px4LogEntry(5, "2026-12-02T10:12:14Z", 1)
     assert px4_logs.created_name(entry, 1805.078) == "2026-12-02_09-42-08Z.ulg"
     assert px4_logs.created_name(entry, None) == "2026-12-02_10-12-14Z.ulg"  # unreadable: the listed time
+
+
+def test_logs_staged_under_the_listed_name_get_their_creation_name(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    px4 = f1.path / "px4"
+    px4.mkdir()
+    legacy = px4 / "2026-12-02_10-20-00Z.ulg"  # PX4's listed (last-written) time
+    _ulog(legacy, 1_000_000, [1_500_000, 30_000_000, 61_000_000], sync_at=1)  # runs 60.5 s
+    size = legacy.stat().st_size
+    undated = rig.root / "unknown" / "px4" / "undated"
+    undated.mkdir(parents=True)
+    (undated / "log_id4_3000.ulg").write_bytes(b"\0" * 3000)
+    (rig.root / LEDGER_FILE).write_text(
+        json.dumps({"file": "2026-12-02_10-20-00Z.ulg", "size": size}) + "\n"
+        + json.dumps({"file": "undated/log_id4_3000.ulg", "size": 3000}) + "\n")
+    rig.vehicle.add_entry(3, "2026-12-02T10:20:00Z", size)
+
+    rig.start()
+    assert wait_until(lambda: rig.status()["state"] == "idle" and rig.events, 5)
+    time.sleep(0.2)
+
+    assert not legacy.exists() and (px4 / "2026-12-02_10-18-59Z.ulg").stat().st_size == size
+    assert (undated / "log_id4_3000.ulg").exists()
+    assert rig.events == [("px4_log_renamed", f1.id, {"file": "2026-12-02_10-18-59Z.ulg", "size": size,
+                                                      "renamed_from": "2026-12-02_10-20-00Z.ulg"})]
+    assert rig.downloaded_ids() == []  # still staged: the ledger knows the new name
+    ledger = [json.loads(line) for line in (rig.root / LEDGER_FILE).read_text().splitlines()]
+    assert ledger[-1]["staged_as"] == "2026-12-02_10-18-59Z.ulg" and ledger[-1]["flight_id"] == f1.id
+    # A second start finds nothing left to rename.
+    rig.downloader.stop()
+    rig.events.clear()
+    rig.start()
+    assert wait_until(lambda: rig.status()["state"] == "idle", 5)
+    time.sleep(0.2)
+    assert [e for e in rig.events if e[0] == "px4_log_renamed"] == []
+
