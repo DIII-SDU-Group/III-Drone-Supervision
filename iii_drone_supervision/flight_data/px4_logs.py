@@ -682,7 +682,7 @@ class NoArmingLock:
     def held(self) -> str | None:
         return "no arming lock"
 
-    def release(self) -> None:
+    def release(self, *, wait: bool = True) -> None:
         return None
 
     def status(self) -> dict:
@@ -797,7 +797,7 @@ class Px4LogDownloader:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
         self._thread = None
-        self._release_lock()
+        self._release_lock(wait=False)
 
     # -- requests ------------------------------------------------------------------
 
@@ -865,6 +865,9 @@ class Px4LogDownloader:
             "done": 0,
             "total": None,
             "error": None,
+            # True when it ended before pulling anything because the vehicle
+            # or the arming lock forbade downloads (as an up-front refusal).
+            "refused": False,
             "started_at": self._now_iso(),
             "finished_at": None,
         }
@@ -981,20 +984,23 @@ class Px4LogDownloader:
             if self._request is not None:
                 self._request.update(changes)
 
-    def _finish_request(self, state: str, detail: str, error: str | None = None) -> None:
+    def _finish_request(self, state: str, detail: str, error: str | None = None, *, refused: bool = False) -> None:
         with self._lock:
             request = self._request
             if request is None or request["state"] not in ("queued", "running"):
                 return
-            request.update(state=state, detail=detail, error=error, finished_at=self._now_iso())
+            if refused and any(item.get("state") == "pulled" for item in request.get("files") or []):
+                refused = False  # stopped part-way: some logs were pulled
+            request.update(state=state, detail=detail, error=error, refused=refused,
+                           finished_at=self._now_iso())
 
-    def _release_lock(self) -> None:
+    def _release_lock(self, *, wait: bool = True) -> None:
         with self._lock:
             engaged = self._lock_engaged
             self._lock_engaged = False
         if engaged:
             try:
-                self._arming_lock.release()
+                self._arming_lock.release(wait=wait)
             except Exception as exc:
                 self._fail(f"releasing the arming lock failed: {exc}")
 
@@ -1082,7 +1088,7 @@ class Px4LogDownloader:
             request = self._request if self._request and self._request["state"] in ("queued", "running") else None
             listing = self._listing_owed
         if cancelled is not None and request is not None:
-            self._finish_request("failed", f"cancelled: {cancelled}", f"cancelled: {cancelled}")
+            self._finish_request("failed", f"cancelled: {cancelled}", f"cancelled: {cancelled}", refused=True)
             request = None
         try:
             connected = bool(self._link.connected)
@@ -1107,7 +1113,7 @@ class Px4LogDownloader:
         closed = self._closed_state()
         if closed is not None:
             if request is not None:
-                self._finish_request("failed", closed[1], f"not downloaded: {closed[1]}")
+                self._finish_request("failed", closed[1], f"not downloaded: {closed[1]}", refused=True)
             self._release_lock()
             self._set(closed[0], closed[1])
             return
@@ -1444,7 +1450,8 @@ class Px4LogDownloader:
         try:
             listed = self._listing_job("pull")
         except _Interrupted as interrupted:
-            self._finish_request("failed", interrupted.reason, f"not downloaded: {interrupted.reason}")
+            self._finish_request("failed", interrupted.reason, f"not downloaded: {interrupted.reason}",
+                                 refused=True)
             self._set("idle", interrupted.reason)
             return
         except Exception as exc:
@@ -1486,7 +1493,7 @@ class Px4LogDownloader:
                     refusal = f"III's PX4 arming check stopped confirming ({refusal})"
             if refusal:
                 self._mark_file(index, "on_px4", refusal)
-                self._finish_request("failed", refusal, f"stopped: {refusal}; the rest stays on PX4")
+                self._finish_request("failed", refusal, f"stopped: {refusal}; the rest stays on PX4", refused=True)
                 return
             self._mark_file(index, "downloading")
             self._update_request(detail=f"downloading {target.file} of flight {target.flight_id}")
@@ -1494,7 +1501,7 @@ class Px4LogDownloader:
                 final = self._download(entry, raw, target)
             except _Interrupted as interrupted:
                 self._mark_file(index, "on_px4", f"cancelled: {interrupted.reason}")
-                self._finish_request("failed", interrupted.reason, f"stopped: {interrupted.reason}")
+                self._finish_request("failed", interrupted.reason, f"stopped: {interrupted.reason}", refused=True)
                 self._set("idle", interrupted.reason)
                 return
             except Exception as exc:
@@ -1564,8 +1571,8 @@ class Px4LogDownloader:
             refusal = f"the arming lock failed: {exc}"
         if refusal:
             with contextlib.suppress(Exception):
-                self._arming_lock.release()
-            self._finish_request("failed", refusal, f"not downloaded: {refusal}")
+                self._arming_lock.release(wait=False)
+            self._finish_request("failed", refusal, f"not downloaded: {refusal}", refused=True)
             self._set("idle", refusal)
             return False
         with self._lock:

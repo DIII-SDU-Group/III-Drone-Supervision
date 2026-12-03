@@ -53,7 +53,7 @@ class FakeArmingLock:
     def held(self):
         return None if self.engaged else "not engaged"
 
-    def release(self):
+    def release(self, *, wait=True):
         self.calls.append("release")
         self.engaged = False
 
@@ -275,6 +275,7 @@ def test_without_the_arming_check_confirming_nothing_is_downloaded(rig):
     assert downloader.request_download([f1.id])["ok"] is True
     assert wait_until(lambda: rig.status()["request"]["state"] == "failed", 5)
     assert "did not confirm" in rig.status()["request"]["error"]
+    assert rig.status()["request"]["refused"] is True
     assert rig.vehicle.downloads == []
     assert rig.status()["blocking"] is False
     assert [entry["state"] for entry in rig.logs(f1)] == ["on_px4", "on_px4"]
@@ -667,3 +668,47 @@ def test_logs_pulled_under_the_listed_name_get_their_creation_name(rig):
     assert wait_until(lambda: rig.status()["state"] == "idle" and rig.status()["last_listed_at"], 5)
     assert [e for e in rig.events if e[0] == "px4_log_renamed"] == []
 
+
+
+def test_a_request_the_vehicle_stops_before_any_log_is_a_refusal(rig):
+    # Armed a moment after the request was accepted (the link's telemetry lags ROS).
+    f1, _, _ = _three_flights(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    original = rig.lock.engage
+
+    def engage_then_arm():
+        result = original()
+        rig.refusal = "the aircraft is armed"
+        return result
+
+    rig.lock.engage = engage_then_arm
+    assert downloader.request_download([f1.id])["ok"] is True
+    assert wait_until(lambda: rig.status()["request"]["state"] == "failed", 5)
+    request = rig.status()["request"]
+    assert request["refused"] is True and "armed" in request["error"]
+    assert rig.vehicle.downloads == []
+    assert [entry["state"] for entry in rig.logs(f1)] == ["on_px4", "on_px4"]
+
+
+def test_a_completed_request_is_not_a_refusal(rig):
+    f1, _, _ = _three_flights(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    assert downloader.request_download([f1.id])["ok"] is True
+    assert wait_until(lambda: rig.status()["request"]["state"] == "done", 10)
+    assert rig.status()["request"]["refused"] is False
+
+
+def test_a_request_cancelled_by_arming_before_any_log_is_a_refusal(rig):
+    f1, _, _ = _three_flights(rig)
+    # The listing waits stable_s between its two reads: arming comes meanwhile.
+    downloader = rig.start(stable_s=0.5)
+    assert wait_until(rig.listed, 10)
+    assert downloader.request_download([f1.id])["ok"] is True
+    time.sleep(0.1)
+    downloader.cancel("armed")
+    assert wait_until(lambda: rig.status()["request"]["state"] == "failed", 5)
+    request = rig.status()["request"]
+    assert request["refused"] is True and "armed" in request["error"]
+    assert rig.vehicle.downloads == []

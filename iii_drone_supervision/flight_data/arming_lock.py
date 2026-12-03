@@ -15,7 +15,9 @@ that refuses arming in every mode while the system daemon holds the lock:
   token it refused arming for (0: it did not refuse).
 
 ``engage()`` publishes a new token and waits until the arming check confirms
-it: only then has PX4 been told to refuse arming. Without that confirmation
+it: only then has PX4 been told to refuse arming. ``release()`` likewise waits
+until the arming check has answered PX4 without refusing (PX4 keeps the last
+answer until it asks again), so arming works as soon as a download ends. Without that confirmation
 (III's nodes not running, the arming check not registered with PX4) no
 download starts and the refusal says why. ``held()`` says whether the
 confirmations keep coming; the downloader checks it before every log.
@@ -33,6 +35,8 @@ ACK_TOPIC = "/mission/px4_log_download_arming_check"
 # PX4 asks its external arming checks every 3 s.
 ACK_TIMEOUT_SECONDS = 10.0
 HELD_TIMEOUT_SECONDS = 10.0
+# The lock token is republished about every 0.5 s and PX4 asks every 3 s.
+RELEASE_TIMEOUT_SECONDS = 5.0
 REFUSAL_TEXT = "PX4 log download in progress"
 
 NOT_CONFIRMED = (
@@ -58,6 +62,7 @@ class DownloadArmingLock:
         sleep: Callable[[float], None] = time.sleep,
         ack_timeout_s: float = ACK_TIMEOUT_SECONDS,
         held_timeout_s: float = HELD_TIMEOUT_SECONDS,
+        release_timeout_s: float = RELEASE_TIMEOUT_SECONDS,
         poll_s: float = 0.1,
     ):
         self._inputs = inputs
@@ -65,6 +70,7 @@ class DownloadArmingLock:
         self._sleep = sleep
         self._ack_timeout = ack_timeout_s
         self._held_timeout = held_timeout_s
+        self._release_timeout = release_timeout_s
         self._poll = poll_s
         self._lock = threading.Lock()
         # A random start: a restarted daemon's tokens differ from its predecessor's.
@@ -98,7 +104,7 @@ class DownloadArmingLock:
                 self._detail = "III's PX4 arming check refuses arming"
                 return None
             self._sleep(self._poll)
-        self.release()
+        self.release(wait=False)
         self._detail = "not confirmed by III's PX4 arming check"
         return NOT_CONFIRMED.format(timeout=self._ack_timeout)
 
@@ -119,13 +125,38 @@ class DownloadArmingLock:
             return f"no confirmation from III's PX4 arming check for {age:.0f} s"
         return None
 
-    def release(self) -> None:
+    def release(self, *, wait: bool = True) -> None:
+        """Let PX4 arm again; with ``wait``, until the arming check has told PX4 so.
+
+        PX4 keeps the arming check's last answer until it asks again (every
+        3 s): without waiting, an arming right after the release would still
+        be refused. Waits only while the arming check refused for this lock,
+        and at most ``release_timeout_s``.
+        """
         with self._lock:
+            token = self._token
             self._token = 0
         self._detail = "released"
         inputs = self._ros()
-        if inputs is not None:
-            inputs.set_download_lock(0)
+        if inputs is None:
+            return
+        since = self._monotonic()
+        inputs.set_download_lock(0)
+        if not wait or not token:
+            return
+        ack = inputs.arming_check_ack()
+        if not ack or ack[0] != token:
+            return  # the arming check was not refusing for this lock
+        deadline = since + self._release_timeout
+        while self._monotonic() < deadline:
+            ack = inputs.arming_check_ack()
+            if ack and ack[0] == 0 and ack[1] >= since:
+                return
+            self._sleep(self._poll)
+        self._detail = (
+            f"released; III's PX4 arming check did not confirm it within {self._release_timeout:.0f} s "
+            "(PX4 may refuse arming until it asks again)"
+        )
 
     def status(self) -> dict:
         inputs = self._ros()
