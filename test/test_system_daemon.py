@@ -132,7 +132,12 @@ def test_daemon_reports_flight_data_in_status_and_on_its_own():
     flight_data = _FlightData()
 
     status = asyncio.run(_handle_request(manager, {"command": "status"}, flight_data))["result"]
-    assert status == {"booted": False, "flight_data": {"root": "/x", "profile": "sim", "flight": None}}
+    assert status == {
+        "booted": False,
+        "flight_data": {"root": "/x", "profile": "sim", "flight": None},
+        # Live visualization (iii viz) is reported beside it; off without the module.
+        "visualization": {"forwarding": False, "available": False},
+    }
     response = asyncio.run(_handle_request(manager, {"command": "flight_data_status"}, flight_data))
     assert response == {"ok": True, "result": {"flight_data": flight_data.status()}}
     # Without the module the status says so instead of failing.

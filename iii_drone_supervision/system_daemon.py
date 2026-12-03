@@ -20,6 +20,11 @@ While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
 
 ``kill_session`` does nothing else: the CLI asks before it kills the tmux
 session.
+
+It also owns live visualization (``visualization.controller``,
+docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
+``{"command": "viz_stop"}`` and ``{"command": "viz_status"}``, answered at
+once, and ``visualization`` in the ``status`` reply.
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ import traceback
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
 from .flight_data.controller import FlightDataController
+from .visualization import controller as visualization
 from .log_retention import (
     BoundedLogStream,
     DEFAULT_DAEMON_LOG_MAX_BYTES,
@@ -86,10 +92,21 @@ def _daemon_lock(socket_path: Path):
 class _DaemonServer(socketserver.ThreadingUnixStreamServer):
     allow_reuse_address = True
 
-    def __init__(self, socket_path: str, manager: SystemManager, flight_data: FlightDataController | None = None):
+    def __init__(
+        self,
+        socket_path: str,
+        manager: SystemManager,
+        flight_data: FlightDataController | None = None,
+        viz: "visualization.VisualizationController | None" = None,
+    ):
         self.manager = manager
         self.flight_data = flight_data
+        self.visualization = viz
         super().__init__(socket_path, _DaemonHandler)
+
+
+def _visualization_status(viz) -> dict:
+    return visualization.status(viz)
 
 
 def _flight_data_status(flight_data) -> dict:
@@ -135,6 +152,9 @@ def _gate(flight_data, command: str) -> dict | None:
         return None
 
 
+VIZ_COMMANDS = ("viz_start", "viz_stop", "viz_status")
+
+
 class _DaemonHandler(socketserver.StreamRequestHandler):
     def handle(self):
         raw = self.rfile.readline()
@@ -153,6 +173,9 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = _kill_session(self.server.flight_data)  # type: ignore[attr-defined]
         elif command == "flight_data_px4_download":
             response = _px4_download(self.server.flight_data, request)  # type: ignore[attr-defined]
+        elif command in VIZ_COMMANDS:
+            # Answered at once, not behind a running lifecycle command.
+            response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
         else:
             response = self.server.dispatch(request)  # type: ignore[attr-defined]
         try:
@@ -176,6 +199,7 @@ class _DaemonRuntime:
     def __init__(self, manager: SystemManager, flight_data: FlightDataController | None = None):
         self.manager = manager
         self.flight_data = flight_data
+        self.visualization = None
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
 
@@ -203,7 +227,9 @@ class _DaemonRuntime:
                 except Empty:
                     break
 
-                queued.response = await _handle_request(self.manager, queued.request, self.flight_data)
+                queued.response = await _handle_request(
+                    self.manager, queued.request, self.flight_data, visualization=self.visualization
+                )
                 queued.done.set()
                 processed = True
 
@@ -228,7 +254,7 @@ def _reason(request: dict) -> str | None:
     return None
 
 
-async def _handle_request(manager: SystemManager, request: dict, flight_data=None) -> dict:
+async def _handle_request(manager: SystemManager, request: dict, flight_data=None, *, visualization=None) -> dict:
     command = request["command"]
     refusal = _gate(flight_data, command)
     if refusal is not None:
@@ -287,6 +313,7 @@ async def _handle_request(manager: SystemManager, request: dict, flight_data=Non
         if command == "status":
             status = await asyncio.to_thread(manager.status)
             status["flight_data"] = _flight_data_status(flight_data)
+            status["visualization"] = _visualization_status(visualization)
             return {"ok": True, "result": status}
         if command == "flight_data_status":
             return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
@@ -350,7 +377,16 @@ def serve(socket_path: Path) -> None:
             flight_data.start()
         except Exception:  # flight data never keeps the daemon from serving
             traceback.print_exc()
-        server = _DaemonServer(str(socket_path), manager, flight_data)
+        viz = None
+        try:
+            # Off until `iii viz start`; its output goes to the open flight.
+            viz = visualization.VisualizationController(
+                lambda text: manager._write_entity_log(visualization.SERVICE_ID, text)
+            )
+            runtime.visualization = viz
+        except Exception:  # visualization never keeps the daemon from serving
+            traceback.print_exc()
+        server = _DaemonServer(str(socket_path), manager, flight_data, viz)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
         server_thread = Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
@@ -376,6 +412,8 @@ def serve(socket_path: Path) -> None:
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=1.0)
+            if viz is not None:
+                viz.close()
             if flight_data is not None:
                 # Its ROS node goes before rclpy shuts down with the manager.
                 flight_data.stop_inputs()
