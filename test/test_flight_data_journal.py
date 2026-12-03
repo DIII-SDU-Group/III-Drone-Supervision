@@ -23,6 +23,7 @@ def test_copies_new_lines_with_a_per_flight_cursor(tmp_path):
     journal = FakeJournal()
     copier = JournalCopier({"system_daemon": "iii-system-daemon.service"}, run=journal, journalctl="journalctl")
     logs = tmp_path / "flight" / "logs"
+    logs.parent.mkdir()
     journal.outputs = [
         "2026-12-02T14:02:11 a\n2026-12-02T14:02:12 b\n-- cursor: s=1\n",
         "-- Boot abc --\n2026-12-02T14:02:40 c\n-- cursor: s=2\n",
@@ -40,6 +41,7 @@ def test_copies_new_lines_with_a_per_flight_cursor(tmp_path):
     assert (logs / "journal" / ".system_daemon.cursor").read_text() == "s=2\n"
 
     # The next flight has its own cursor: it starts from its own start.
+    (tmp_path / "next").mkdir()
     copier.copy_into(tmp_path / "next" / "logs", SINCE)
     assert journal.calls[2][-2] == "--since"
 
@@ -69,3 +71,12 @@ def test_a_raising_journalctl_never_escapes(tmp_path):
         raise subprocess.TimeoutExpired(command, 10)
 
     JournalCopier(run=boom, journalctl="journalctl").copy_into(tmp_path, SINCE)
+
+
+def test_a_copy_into_a_moved_flight_never_recreates_it(tmp_path):
+    journal = FakeJournal()
+    copier = JournalCopier({"system_daemon": "iii-system-daemon.service"}, run=journal, journalctl="journalctl")
+    # The flight was re-dated (renamed) after this copy was asked for.
+    moved = tmp_path / "2026-10-12_07-37-42Z" / "logs"
+    copier.copy_into(moved, SINCE)
+    assert journal.calls == [] and not moved.parent.exists()

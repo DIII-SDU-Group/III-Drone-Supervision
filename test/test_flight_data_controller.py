@@ -803,6 +803,10 @@ def test_flights_opened_before_the_clock_synchronized_are_re_dated(tmp_path):
     )
     assert harness.controller._gate() is True
     assert harness.controller.status()["flight"]["clock_synchronized"] is True
+    # Nothing queued earlier may recreate the old folder.
+    harness.controller.housekeeping()
+    harness.controller.write_log("new_node", b"x\n")
+    assert not (profile / "2026-10-12").exists()
 
 
 def test_a_synchronized_clock_leaves_flights_alone(tmp_path):

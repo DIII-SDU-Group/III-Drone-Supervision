@@ -64,10 +64,19 @@ class JournalCopier:
     def available(self) -> bool:
         return bool(self.journalctl) and bool(self.units)
 
+    @property
+    def lock(self) -> Lock:
+        """Held for a whole copy: hold it to move a flight folder safely."""
+        return self._lock
+
     def copy_into(self, logs_dir: Path, since: datetime) -> None:
         if not self.available:
             return
         with self._lock:
+            if not Path(logs_dir).parent.is_dir():
+                # The flight folder was renamed (re-dated) or deleted since
+                # this copy was asked for: never recreate it.
+                return
             for name, unit in self.units.items():
                 try:
                     self._copy_unit(Path(logs_dir) / layout.JOURNAL_DIRECTORY, name, unit, since)

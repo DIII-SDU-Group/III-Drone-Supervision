@@ -48,6 +48,7 @@ in ``status()['error']``.
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -971,14 +972,22 @@ class FlightDataController:
             # and forgets a pending restart into the old path.
             self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
         renamed: dict[str, str] = {}
-        for record in moving:
-            old_id = record.id
-            if self._guard(f"renaming flight {old_id}", self._rename_flight, record) is not None:
-                renamed[old_id] = record.id
+        # A journal copy in progress would write into (and recreate) the old
+        # folder: rename only between copies.
+        with getattr(self._journal, "lock", None) or contextlib.nullcontext():
+            for record in moving:
+                old_id = record.id
+                if record is self._record:
+                    # Node log writes are held over the rename.
+                    self._guard(f"renaming flight {old_id}", self.router.move,
+                                lambda record=record: (self._rename_flight(record), record.logs_dir)[1])
+                else:
+                    self._guard(f"renaming flight {old_id}", self._rename_flight, record)
+                if record.id != old_id:
+                    renamed[old_id] = record.id
         self._relink(renamed)
         record = self._record
         if record is not None and record in moving:
-            self._guard("switching the node logs", self.router.switch, record.logs_dir)
             self._guard("pointing current at the flight", self._point_current, record)
         if recorder is not None and record is not None:
             self._write_recorder_events(

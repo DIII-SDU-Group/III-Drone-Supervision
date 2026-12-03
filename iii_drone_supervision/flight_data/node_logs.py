@@ -15,6 +15,9 @@ API:
 - ``.write(entity_id, text: str | bytes)``.
 - ``.switch(new_logs_dir)``: later lines go to the new flight; the old files
   are fsynced and closed.
+- ``.move(rename)``: the flight folder is renamed: ``rename()`` runs with
+  writes held (no write can recreate the old path) and returns the new logs
+  dir, which later lines go to.
 - ``.sync()``: flush and fsync every open file now.
 - ``.close()``: write pending partial lines (newline added), fsync, close.
 - ``.logs_dir``, ``.log_path(entity_id)``.
@@ -152,6 +155,11 @@ class FlightLogRouter:
         with self._lock:
             self._close_files()
             self._logs_dir = Path(new_logs_dir)
+
+    def move(self, rename: Callable[[], Path]) -> None:
+        with self._lock:
+            self._close_files()
+            self._logs_dir = Path(rename())
 
     def close(self) -> None:
         with self._lock:
