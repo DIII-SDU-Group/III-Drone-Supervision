@@ -19,7 +19,7 @@ from iii_drone_supervision.flight_data.controller import (
 )
 from iii_drone_supervision.flight_data.px4_link import Px4Telemetry
 from iii_drone_supervision.flight_data.record import FlightRecord, read_timeline
-from iii_drone_supervision.flight_data.recorder import RecorderEvent
+from iii_drone_supervision.flight_data.recorder import RecorderEvent, next_free_bag_dir
 from iii_drone_supervision.flight_data.ros_inputs import RosInputSnapshot
 from iii_drone_supervision.system_daemon import _handle_request
 
@@ -117,14 +117,21 @@ class FakeRecorder:
         self.active: Path | None = None
         self.pending: list[RecorderEvent] = []
 
+    @staticmethod
+    def _record_into(bag_dir):
+        bag_dir.mkdir(parents=True, exist_ok=True)
+        (bag_dir / f"{bag_dir.name}_0.mcap").write_bytes(b"\0" * 1234)
+
     def start(self, bag_dir, output_log):
         self.calls.append(("start", Path(bag_dir), Path(output_log)))
-        self.active = Path(bag_dir)
-        return [RecorderEvent("recording_started", Path(bag_dir), {"bag": Path(bag_dir).name})]
+        self.active = next_free_bag_dir(Path(bag_dir))  # as BagRecorder
+        self._record_into(self.active)
+        return [RecorderEvent("recording_started", self.active, {"bag": self.active.name})]
 
     def handover(self, bag_dir, output_log, *, wait=True):
         self.calls.append(("handover", Path(bag_dir), Path(output_log), wait))
         old, self.active = self.active, Path(bag_dir)
+        self._record_into(self.active)
         events = [RecorderEvent("recording_started", Path(bag_dir), {"bag": Path(bag_dir).name})]
         stopped = RecorderEvent("recording_stopped", old, {"bag": old.name})
         if wait:
@@ -303,7 +310,7 @@ def test_boot_opens_a_recorded_flight_with_routed_node_logs(tmp_path):
     assert harness.recorder.calls[0] == (
         "start", record.path / "rosbag", record.path / "logs" / "ros2_bag" / "output.log"
     )
-    assert data["rosbag"] == {"directory": "rosbag", "size_bytes": 0, "topic_count": 0, "manifest": "real"}
+    assert data["rosbag"] == {"directories": [], "size_bytes": 0, "topic_count": 0, "manifest": "real"}
 
     harness.controller.write_log("mission_executor", b"hello\n")
     harness.controller.router.sync()
@@ -371,7 +378,7 @@ def test_a_flight_cut_hands_everything_over_to_the_next_flight(tmp_path):
     assert old["end_reason"] == "cut" and old["next"] == second.id and old["flown"] is True
     assert old["takeoffs"] == 1 and old["airborne_seconds"] == pytest.approx(30.0)
     assert new["start_reason"] == "cut" and new["previous"] == first.id
-    assert old["rosbag"]["size_bytes"] == 1234 and old["rosbag"]["topic_count"] == 7
+    assert old["rosbag"] == {"directories": ["rosbag"], "size_bytes": 1234, "topic_count": 7, "manifest": "real"}
     assert events(first.path)[:7] == [
         "flight_opened", "recording_started", "armed", "takeoff", "landed", "disarmed", "flight_closed",
     ]
@@ -803,10 +810,39 @@ def test_flights_opened_before_the_clock_synchronized_are_re_dated(tmp_path):
     )
     assert harness.controller._gate() is True
     assert harness.controller.status()["flight"]["clock_synchronized"] is True
+    # Nothing ran in the open flight before the step: its stale-stamped bag
+    # is dropped and the restarted recording takes ``rosbag``.
+    dropped = [e for e in read_timeline(record.timeline_path) if e["event"] == "recording_dropped"]
+    assert [e["bag"] for e in dropped] == ["rosbag"]
+    assert sorted(p.name for p in record.path.iterdir() if p.name.startswith("rosbag")) == ["rosbag"]
+    # The flown first flight keeps its bag.
+    assert (profile / "2026-12-02" / ids[0] / "rosbag").is_dir()
+    assert first_data["rosbag"]["directories"] == ["rosbag"]
     # Nothing queued earlier may recreate the old folder.
     harness.controller.housekeeping()
     harness.controller.write_log("new_node", b"x\n")
     assert not (profile / "2026-10-12").exists()
+
+
+def test_a_bag_from_before_the_clock_step_is_kept_once_something_ran(tmp_path):
+    harness = Harness(tmp_path, clock_settled=False)
+    harness.clock.now = datetime(2026, 10, 12, 7, 37, 28, tzinfo=timezone.utc)
+    harness.controller.start()
+    harness.controller.on_boot("real")
+    harness.controller.event("node_started", node="tf", reason="system start")
+    harness.step(5)
+    harness.clock.now = datetime(2026, 12, 2, 11, 13, 0, tzinfo=timezone.utc)
+    harness.clock_settled = True
+    harness.step(0.2)
+
+    record = harness.record()
+    assert record.id.startswith("2026-12-02")
+    assert "recording_dropped" not in [e["event"] for e in read_timeline(record.timeline_path)]
+    assert (record.path / "rosbag" / "rosbag_0.mcap").stat().st_size == 1234
+    # The flight's summary covers both bags.
+    harness.controller.close("daemon_stop")
+    rosbag = flight_yaml(record.path)["rosbag"]
+    assert rosbag["directories"] == ["rosbag", "rosbag_2"] and rosbag["size_bytes"] == 2 * 1234
 
 
 def test_a_synchronized_clock_leaves_flights_alone(tmp_path):

@@ -70,7 +70,9 @@ from .record import CUT_OFF_REASON, FlightRecord, close_stale_open_flights
 from .recorder import (
     BagRecorder,
     RecorderEvent,
+    bag_directories,
     bags_needing_reindex,
+    bags_size,
     load_manifest_or_fallback,
     reindex_bag,
 )
@@ -95,6 +97,12 @@ TICK_S = 0.2
 CLOCK_STEP_S = 1.0
 CLOCK_UNTRUSTED_DETAIL = "waiting for the onboard clock to synchronize"
 CLOCK_REFERENCE = "clock_reference"
+# Timeline events of a flight in which nothing ran yet (no node, no arm):
+# its bag from before a clock step is dropped.
+QUIET_EVENTS = frozenset({
+    "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
+    "clock_unsynchronized", "clock_synchronized", "px4_clock_set",
+})
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 # <profile>/current: a link to the open flight, for followers across cuts.
 CURRENT_LINK = "current"
@@ -423,8 +431,11 @@ class FlightDataController:
             if record is None:
                 continue
             self._guard(f"writing {event.name} into {record.id}", record.event, event.name, at=self._now(), **event.fields)
-            if event.name == "recording_stopped" and event.fields.get("error"):
-                self._last_error = str(event.fields["error"])
+            if event.name == "recording_stopped":
+                # The bag is finalized: its final size.
+                self._guard("noting the rosbag", self._note_rosbag, record)
+                if event.fields.get("error"):
+                    self._last_error = str(event.fields["error"])
 
     def event(self, name: str, **fields: Any) -> None:
         """A timeline event in the open flight (node starts and stops, ...)."""
@@ -639,18 +650,23 @@ class FlightDataController:
     def _start_recording(self, record: FlightRecord) -> None:
         try:
             recorder = self._ensure_recorder()
-            record.set_rosbag(directory=layout.ROSBAG_DIRECTORY, size_bytes=0, topic_count=0, manifest=self._profile)
+            record.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
             self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
         except Exception as exc:
             self._error(f"cannot start recording flight {record.id}: {exc}")
 
     def _note_rosbag(self, record: FlightRecord) -> None:
+        """Every bag folder of the flight (a recorder restart adds ``rosbag_2``, ...)."""
+        info: dict[str, Any] = {
+            "directories": [bag.name for bag in bag_directories(record.path)],
+            "size_bytes": bags_size(record.path),
+        }
         recorder = self._recorder
-        if recorder is None:
-            return
-        status = recorder.status()
+        status = recorder.status() if recorder is not None else {}
         if status.get("bag_dir") and Path(status["bag_dir"]).parent == record.path:
-            record.set_rosbag(size_bytes=int(status.get("size_bytes") or 0), topic_count=int(status.get("topic_count") or 0))
+            noted = int((record.data.get("rosbag") or {}).get("topic_count") or 0)
+            info["topic_count"] = max(noted, int(status.get("topic_count") or 0))
+        record.set_rosbag(**info)
 
     def _close_flight(self, reason: str) -> None:
         record = self._record
@@ -698,7 +714,7 @@ class FlightDataController:
             self._note_clock(new)
             try:
                 recorder = self._ensure_recorder()
-                new.set_rosbag(directory=layout.ROSBAG_DIRECTORY, size_bytes=0, topic_count=0, manifest=self._profile)
+                new.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
                 self._write_recorder_events(recorder.handover(new.rosbag_dir, self._output_log(new), wait=False))
             except Exception as exc:
                 self._error(f"cannot hand the recording over to flight {new.id}: {exc}")
@@ -989,10 +1005,28 @@ class FlightDataController:
         record = self._record
         if record is not None and record in moving:
             self._guard("pointing current at the flight", self._point_current, record)
+            self._guard("dropping the bag from before the clock step", self._drop_presync_bags, record)
         if recorder is not None and record is not None:
             self._write_recorder_events(
                 self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
             )
+
+    def _drop_presync_bags(self, record: FlightRecord) -> None:
+        """The bag recorded before the clock step, while nothing ran yet.
+
+        It holds only a few seconds of the daemon's own messages, stamped
+        with the stale clock; the restarted recording takes ``rosbag``
+        instead of leaving a near-empty ``rosbag`` beside ``rosbag_2``.
+        Once anything ran (a node started, armed, ...) the bag is kept.
+        """
+        if any(entry.get("event") not in QUIET_EVENTS for entry in record.timeline()):
+            return
+        for bag in bag_directories(record.path):
+            shutil.rmtree(bag)
+            layout.fsync_directory(record.path)
+            record.event("recording_dropped", at=self._now(), bag=bag.name,
+                         reason="recorded before the clock step, while nothing ran")
+        self._note_rosbag(record)
 
     def _rename_flight(self, record: FlightRecord) -> str:
         old_path, old_id = record.path, record.id

@@ -45,6 +45,7 @@ API:
 - ``topic_selection_arguments(manifest)``, ``qos_overrides_yaml(manifest)``,
   ``build_record_command(manifest, bag_dir, qos_overrides_path=None) -> list[str]``.
 - ``restart_backoff_s(failures) -> float``.
+- ``bag_directories(flight_dir)``, ``bags_size(flight_dir) -> int``.
 - ``reindex_bag(bag_dir, *, run=subprocess.run) -> bool``,
   ``bags_needing_reindex(flight_dir) -> list[Path]`` (recorded data but no
   usable ``metadata.yaml``), ``sync_bag(bag_dir)``.
@@ -358,6 +359,11 @@ def bag_directories(flight_dir: Path) -> list[Path]:
         if entry.is_dir() and (entry.name == base or re.fullmatch(rf"{base}_\d+", entry.name)):
             found.append(entry)
     return sorted(found, key=lambda entry: int(entry.name.rpartition("_")[2]) if "_" in entry.name else 1)
+
+
+def bags_size(flight_dir: Path) -> int:
+    """Bytes in every bag folder of the flight."""
+    return sum(_directory_size(bag) for bag in bag_directories(flight_dir))
 
 
 def bags_needing_reindex(flight_dir: Path) -> list[Path]:
