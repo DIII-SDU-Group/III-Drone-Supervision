@@ -333,7 +333,9 @@ def legacy_named_logs(profile_root: Path) -> list[tuple[Path, dict]]:
                 continue
             if key in rows and key not in renamed:
                 found.append((path, rows[key]))
-    return found
+    # Oldest name first: a log's creation name is earlier than its listed
+    # name and may be another legacy log's listed name, freed first.
+    return sorted(found, key=lambda item: str(item[0]))
 
 
 def _fsync_file(path: Path) -> None:

@@ -435,22 +435,31 @@ def test_logs_staged_under_the_listed_name_get_their_creation_name(rig):
     legacy = px4 / "2026-12-02_10-20-00Z.ulg"  # PX4's listed (last-written) time
     _ulog(legacy, 1_000_000, [1_500_000, 30_000_000, 61_000_000], sync_at=1)  # runs 60.5 s
     size = legacy.stat().st_size
+    # Another legacy log listed at the first one's creation name: renamed first.
+    earlier = px4 / "2026-12-02_10-18-59Z.ulg"
+    _ulog(earlier, 1_000_000, [1_500_000, 30_000_000, 61_000_000], sync_at=1)
     undated = rig.root / "unknown" / "px4" / "undated"
     undated.mkdir(parents=True)
     (undated / "log_id4_3000.ulg").write_bytes(b"\0" * 3000)
     (rig.root / LEDGER_FILE).write_text(
         json.dumps({"file": "2026-12-02_10-20-00Z.ulg", "size": size}) + "\n"
+        + json.dumps({"file": "2026-12-02_10-18-59Z.ulg", "size": size}) + "\n"
         + json.dumps({"file": "undated/log_id4_3000.ulg", "size": 3000}) + "\n")
     rig.vehicle.add_entry(3, "2026-12-02T10:20:00Z", size)
+    rig.vehicle.add_entry(2, "2026-12-02T10:18:59Z", size)
 
     rig.start()
-    assert wait_until(lambda: rig.status()["state"] == "idle" and rig.events, 5)
+    assert wait_until(lambda: rig.status()["state"] == "idle" and len(rig.events) == 2, 5)
     time.sleep(0.2)
 
-    assert not legacy.exists() and (px4 / "2026-12-02_10-18-59Z.ulg").stat().st_size == size
+    assert sorted(p.name for p in px4.iterdir()) == ["2026-12-02_10-17-58Z.ulg", "2026-12-02_10-18-59Z.ulg"]
     assert (undated / "log_id4_3000.ulg").exists()
-    assert rig.events == [("px4_log_renamed", f1.id, {"file": "2026-12-02_10-18-59Z.ulg", "size": size,
-                                                      "renamed_from": "2026-12-02_10-20-00Z.ulg"})]
+    assert rig.events == [
+        ("px4_log_renamed", f1.id, {"file": "2026-12-02_10-17-58Z.ulg", "size": size,
+                                    "renamed_from": "2026-12-02_10-18-59Z.ulg"}),
+        ("px4_log_renamed", f1.id, {"file": "2026-12-02_10-18-59Z.ulg", "size": size,
+                                    "renamed_from": "2026-12-02_10-20-00Z.ulg"}),
+    ]
     assert rig.downloaded_ids() == []  # still staged: the ledger knows the new name
     ledger = [json.loads(line) for line in (rig.root / LEDGER_FILE).read_text().splitlines()]
     assert ledger[-1]["staged_as"] == "2026-12-02_10-18-59Z.ulg" and ledger[-1]["flight_id"] == f1.id
