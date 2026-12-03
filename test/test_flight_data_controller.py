@@ -25,11 +25,6 @@ from iii_drone_supervision.system_daemon import _handle_request
 
 
 START = datetime(2026, 12, 2, 14, 2, 10, tzinfo=timezone.utc)
-KEEP = {
-    "real": ["configuration_server", "tf", "charger_gripper", "pl_mapper"],
-    "opti_track": ["configuration_server", "tf"],
-    "sim": ["configuration_server", "tf"],
-}
 
 
 class Clock:
@@ -65,12 +60,14 @@ class FakeLink:
 
 
 class FakeDownloader:
-    def __init__(self, link, *, profile_root, flights, on_event, gate):
+    def __init__(self, link, *, profile_root, flights, on_event, gate, vehicle_refusal, arming_lock):
         self.link = link
         self.profile_root = profile_root
         self.flights = flights
         self.on_event = on_event
         self.gate = gate
+        self.vehicle_refusal = vehicle_refusal
+        self.arming_lock = arming_lock
         self.calls = []
         self.state = {"state": "idle", "blocking": False, "file": None, "progress": None,
                       "size_bytes": None, "eta_seconds": None, "detail": "idle"}
@@ -84,17 +81,15 @@ class FakeDownloader:
     def status(self):
         return dict(self.state)
 
-    def request_after_cut(self, flight_id):
-        self.calls.append(("request_after_cut", flight_id))
+    def request_listing(self, reason="cut"):
+        self.calls.append(("request_listing", reason))
+
+    def request_download(self, flight_ids):
+        self.calls.append(("request_download", list(flight_ids)))
+        return {"ok": True, "request": {"id": "1", "flights": list(flight_ids), "state": "queued"}}
 
     def cancel(self, reason="armed"):
         self.calls.append(("cancel", reason))
-
-    def pause_backfill(self, reason):
-        self.calls.append(("pause_backfill", reason))
-
-    def resume_backfill(self):
-        self.calls.append(("resume_backfill",))
 
 
 class FakeKeeper:
@@ -188,24 +183,19 @@ class FakeJournal:
 
 
 class Harness:
-    def __init__(self, tmp_path, *, profile="real", auto_stop="1", download_when=None, recorder_factory=None,
-                 clock_settled=True, boot_id="boot-1"):
+    def __init__(self, tmp_path, *, profile="real", recorder_factory=None, clock_settled=True, boot_id="boot-1"):
         self.clock = Clock()
         self.clock_settled = clock_settled
         self.boot_id = boot_id
         self.link = FakeLink()
         self.inputs = FakeInputs()
         self.journal = FakeJournal()
-        self.submitted = []
-        self.running = set()
         self.recorders = []
         self.downloaders = []
         self.reindexed = []
-        environ = {"III_AUTO_STOP_AFTER_FLIGHT": auto_stop}
+        environ = {}
         if profile:
             environ["III_SYSTEM_PROFILE"] = profile
-        if download_when:
-            environ["III_PX4_LOG_DOWNLOAD_WHEN"] = download_when
 
         def make_recorder(manifest):
             recorder = FakeRecorder(manifest)
@@ -217,20 +207,10 @@ class Harness:
             self.downloaders.append(downloader)
             return downloader
 
-        def submit(request):
-            self.submitted.append(request)
-            stopped = sorted(entity for entity in self.running if entity not in request["keep_running"])
-            kept = sorted(entity for entity in self.running if entity in request["keep_running"])
-            self.running -= set(stopped)
-            return {"ok": True, "result": {"success": True, "stopped": stopped, "kept": kept}}
-
         self.root = tmp_path / "flight-data"
         self.controller = FlightDataController(
             root=self.root,
             environ=environ,
-            running_entities=lambda: set(self.running),
-            keep_running=lambda name: KEEP[name],
-            submit=submit,
             link=self.link,
             clock_keeper_factory=FakeKeeper,
             downloader_factory=make_downloader,
@@ -333,7 +313,7 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
 
     status = harness.controller.status()
 
-    assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log", "auto_stop",
+    assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log",
                            "storage", "error"}
     assert status["root"] == str(harness.root) and status["profile"] == "real"
     assert set(status["flight"]) == {
@@ -348,7 +328,6 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     assert status["recording"]["active"] is True
     assert set(status["px4_link"]) == {"connected", "armed", "in_air", "landed_state", "error"}
     assert status["px4_log"]["state"] == "idle"
-    assert status["auto_stop"] == {"enabled": True, "keep_running": KEEP["real"], "last": None}
     assert set(status["storage"]) == {"used_bytes", "budget_bytes", "min_free_bytes", "free_bytes"}
     assert status["storage"]["free_bytes"] == 100_000_000_000
 
@@ -363,7 +342,6 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
 
 def test_a_flight_cut_hands_everything_over_to_the_next_flight(tmp_path):
     harness = booted(tmp_path)
-    harness.running = {"mission_executor", "maneuver_controller", "micro_ros_agent", "pl_mapper", "tf"}
     first = harness.record()
     harness.step()  # disarmed on the ground: nothing happens
     harness.step(armed=True)
@@ -396,16 +374,10 @@ def test_a_flight_cut_hands_everything_over_to_the_next_flight(tmp_path):
     harness.controller.router.sync()
     assert (second.path / "logs" / "pl_mapper" / "output.log").read_text() == "after the cut\n"
 
-    # The newest PX4 log first, then the auto stop of everything but the keep list.
-    assert ("request_after_cut", first.id) in harness.downloader.calls
-    assert harness.submitted == [
-        {"command": "auto_stop", "keep_running": KEEP["real"], "reason": "auto stop after flight"}
-    ]
-    auto_stop = [e for e in read_timeline(first.path / layout.TIMELINE_FILE) if e["event"] == "auto_stop"]
-    assert auto_stop[0]["stopped"] == ["maneuver_controller", "micro_ros_agent", "mission_executor"]
-    assert auto_stop[0]["kept"] == ["pl_mapper", "tf"]
-    last = harness.controller.status()["auto_stop"]["last"]
-    assert last["result"] == "ok" and last["stopped"] == auto_stop[0]["stopped"]
+    # PX4's logs are only listed (no download) and III keeps running.
+    assert ("request_listing", f"flight {first.id} ended") in harness.downloader.calls
+    assert not [call for call in harness.downloader.calls if call[0] == "request_download"]
+    assert "auto_stop" not in events(first.path)
 
     # The journal is copied into the closed flight, then (every 30 s) into the new one.
     harness.controller.housekeeping()
@@ -415,14 +387,20 @@ def test_a_flight_cut_hands_everything_over_to_the_next_flight(tmp_path):
     assert harness.journal.copies[-1][0] == second.path / "logs"
 
 
-def test_auto_stop_is_off_unless_configured(tmp_path):
-    harness = booted(tmp_path, profile="sim", auto_stop="0")
-    harness.step(armed=True)
-    harness.step(armed=False)
-
-    assert harness.submitted == []
-    assert harness.controller.status()["auto_stop"]["enabled"] is False
-    assert "auto_stop" not in events(harness.flights("sim")[0].path)
+def test_two_flights_in_a_row_without_restarting_iii(tmp_path):
+    harness = booted(tmp_path, profile="sim")
+    first = harness.record()
+    for _ in range(2):
+        harness.step(armed=True)
+        harness.step(in_air=True)
+        harness.step(10.0, in_air=False)
+        harness.step(armed=False)
+    flights = harness.flights("sim")
+    assert len(flights) == 3 and flights[0].id == first.id
+    assert [flight_yaml(f.path)["end_reason"] for f in flights[:2]] == ["cut", "cut"]
+    assert [call for call in harness.downloader.calls if call[0] == "request_listing"] == [
+        ("request_listing", f"flight {flights[0].id} ended"), ("request_listing", f"flight {flights[1].id} ended"),
+    ]
 
 
 def test_a_disarm_during_a_mission_is_held_until_the_mission_ends(tmp_path):
@@ -436,14 +414,14 @@ def test_a_disarm_during_a_mission_is_held_until_the_mission_ends(tmp_path):
     assert events(first.path)[-1] == "cut_held"
     assert read_timeline(first.path / layout.TIMELINE_FILE)[-1]["reason"] == "mission"
     assert harness.controller.status()["flight"]["cut_hold"] == "mission"
-    assert harness.submitted == []
+    assert not [call for call in harness.downloader.calls if call[0] == "request_listing"]
 
     harness.inputs.set(mission_active=False, mission_id="")
     harness.step()
     assert harness.record() is not first
     assert flight_yaml(first.path)["end_reason"] == "cut"
     assert "mission_ended" in events(first.path)
-    assert len(harness.submitted) == 1
+    assert len([call for call in harness.downloader.calls if call[0] == "request_listing"]) == 1
 
 
 def test_perched_on_the_cable_holds_the_flight_until_the_gripper_opens(tmp_path):
@@ -477,33 +455,51 @@ def test_a_custom_operation_without_a_gripper_cuts_at_the_disarm(tmp_path):
 # -- PX4 logs ----------------------------------------------------------------------
 
 
-def test_the_download_gate_waits_for_the_link_nodes_on_real(tmp_path):
+def test_the_gate_is_disarmed_and_a_download_needs_disarmed_and_landed(tmp_path):
     harness = booted(tmp_path)
-    gate = harness.downloader.gate
-    harness.running = {"mission_executor", "tf"}
+    gate, refusal = harness.downloader.gate, harness.downloader.vehicle_refusal
     harness.step()
-    assert gate() is False  # disarmed, but the mission graph runs
-
-    harness.running = {"tf", "configuration_server"}
-    harness.step()
-    assert gate() is True
+    assert gate() is True and refusal() is None
     harness.step(armed=True)
-    assert gate() is False
-    harness.link.connected = False
+    assert gate() is False and refusal() == "the aircraft is armed"
+    harness.step(in_air=True)
     harness.link.armed = False
-    assert gate() is False
+    assert refusal().startswith("the aircraft is not landed")
+    harness.link.in_air = False
+    harness.link.connected = False
+    assert gate() is False and refusal() == "the PX4 link is not connected"
 
 
-def test_the_download_gate_is_only_disarmed_on_sim(tmp_path):
-    harness = booted(tmp_path, profile="sim", auto_stop="0")
-    harness.running = {"mission_executor"}
-    harness.step()
+def test_a_download_request_names_the_closed_flights_with_logs_on_px4(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    second = harness.record()
+    first_record = FlightRecord.attach(first.path)
+    first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4", listed="2026-12-02T14:02:12Z")
 
-    assert harness.controller.download_when() == "disarmed"
-    assert harness.downloader.gate() is True
+    assert harness.controller.request_px4_download([first.id])["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [first.id])
+    # --all: every flight with a log still on PX4, never the open one.
+    FlightRecord.attach(second.path).set_px4_log("2026-12-02_14-03-00Z.ulg", 5, "on_px4")
+    assert harness.controller.request_px4_download(all_flights=True)["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [first.id])
+    # Nothing on PX4: nothing to do.
+    first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "pulled")
+    reply = harness.controller.request_px4_download([first.id])
+    assert reply["ok"] is True and reply["request"] is None
+    refused = harness.controller.request_px4_download(["2020-01-01_00-00-00Z"])
+    assert refused["ok"] is False and "no flight" in refused["error"]
+
+    # The daemon command answers at once.
+    from iii_drone_supervision.system_daemon import _px4_download
+    first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4")
+    response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "flights": [first.id]})
+    assert response["ok"] is True and response["result"]["request"]["flights"] == [first.id]
 
 
-def test_commands_are_refused_while_the_newest_px4_log_downloads(tmp_path):
+def test_commands_are_refused_while_a_px4_log_downloads(tmp_path):
     harness = booted(tmp_path)
     harness.downloader.state.update(
         state="downloading", blocking=True, file="2026-12-02_14-03-01Z.ulg",
@@ -534,41 +530,42 @@ def test_commands_are_refused_while_the_newest_px4_log_downloads(tmp_path):
     assert response == {"ok": True, "result": {"booted": True}}
 
 
-def test_a_command_pauses_the_backfill_and_it_resumes_once_stopped_again(tmp_path):
-    harness = booted(tmp_path)
-    harness.downloader.state.update(state="backfilling", blocking=False, file="old.ulg")
-
-    assert harness.controller.command_gate("start") is None
-    assert ("pause_backfill", "'start' requested") in harness.downloader.calls
-
-    harness.running = {"mission_executor"}
-    harness.step(60.0)
-    assert ("resume_backfill",) not in harness.downloader.calls
-    harness.running = {"tf"}
-    harness.step(1.0)
-    assert ("resume_backfill",) in harness.downloader.calls
-
-
 def test_px4_log_events_land_in_their_flight(tmp_path):
     harness = booted(tmp_path)
     flight = harness.record()
     on_event = harness.downloader.on_event
     early = "2026-12-02_13-55-00Z.ulg"  # PX4 booted before III
 
-    on_event("px4_log_download_started", flight.id, {"file": early, "size": 100, "first": True})
-    assert flight_yaml(flight.path)["px4_logs"] == [{"file": early, "size": 100, "state": "downloading"}]
-    on_event("px4_log_staged", flight.id, {"file": early, "size": 100, "seconds": 1.0})
-    assert flight_yaml(flight.path)["px4_logs"] == [{"file": early, "size": 100, "state": "staged"}]
+    listed = "2026-12-02_14-02-40Z.ulg"  # PX4's listed (last-written) name
+
+    on_event("px4_log_listed", flight.id, {"file": listed, "size": 100, "listed": "2026-12-02T14:02:40Z"})
+    assert flight_yaml(flight.path)["px4_logs"] == [
+        {"file": listed, "size": 100, "state": "on_px4", "listed": "2026-12-02T14:02:40Z"}
+    ]
+    on_event("px4_log_download_started", flight.id, {"file": listed, "size": 100})
+    assert flight_yaml(flight.path)["px4_logs"][0]["state"] == "downloading"
+    on_event("px4_log_pulled", flight.id, {"file": early, "size": 100, "seconds": 1.0, "downloaded_as": listed})
+    assert flight_yaml(flight.path)["px4_logs"] == [
+        {"file": early, "size": 100, "state": "pulled", "listed": "2026-12-02T14:02:40Z"}
+    ]
     timeline = read_timeline(flight.path / layout.TIMELINE_FILE)
-    assert [e["event"] for e in timeline][-3:] == [
-        "px4_log_download_started", "px4_log_staged", "px4_log_started_before_flight",
+    assert [e["event"] for e in timeline][-4:] == [
+        "px4_log_listed", "px4_log_download_started", "px4_log_pulled", "px4_log_started_before_flight",
     ]
     assert timeline[-1]["log_start"] == "2026-12-02T13:55:00Z"
 
+    on_event("px4_log_listed", flight.id, {"file": "x.ulg", "size": 5})
     on_event("px4_log_download_failed", flight.id, {"file": "x.ulg", "size": 5, "error": "cancelled: armed", "cancelled": True})
-    assert {"file": "x.ulg", "size": 5, "state": "pending"} in flight_yaml(flight.path)["px4_logs"]
+    assert {"file": "x.ulg", "size": 5, "state": "on_px4"} in flight_yaml(flight.path)["px4_logs"]
+    on_event("px4_log_missing", flight.id, {"file": "x.ulg", "size": 5})
+    assert {"file": "x.ulg", "size": 5, "state": "missing"} in flight_yaml(flight.path)["px4_logs"]
+    # A pulled log torn by a power loss is on PX4 again under its listed name.
+    on_event("px4_log_torn", flight.id, {"file": early, "size": 100, "found_size": 0, "listed_as": listed,
+                                         "listed": "2026-12-02T14:02:40Z"})
+    assert {"file": listed, "size": 100, "state": "on_px4", "listed": "2026-12-02T14:02:40Z"} in \
+        flight_yaml(flight.path)["px4_logs"]
     # A log no flight claims has no record to write.
-    on_event("px4_log_staged", None, {"file": "y.ulg", "size": 1})
+    on_event("px4_log_pulled", None, {"file": "y.ulg", "size": 1})
 
 
 def test_px4_clock_events_go_into_the_open_flight(tmp_path):
@@ -763,7 +760,7 @@ def test_retention_runs_at_each_open_and_never_takes_the_open_flight(tmp_path, m
 def test_px4_log_download_message_names_file_progress_and_time_left():
     assert px4_log_download_message(
         {"file": "a.ulg", "progress": 0.5, "size_bytes": 2_000_000, "eta_seconds": 9.6}
-    ) == "PX4 log still downloading: a.ulg, 50 % of 2.0 MB, about 10 s left; try again once it is staged"
+    ) == "PX4 log still downloading: a.ulg, 50 % of 2.0 MB, about 10 s left; try again once it is done ('iii flight-data status')"
 
 
 def test_current_points_at_the_open_flight_across_cuts(tmp_path):

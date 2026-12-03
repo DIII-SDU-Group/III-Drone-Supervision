@@ -520,30 +520,6 @@ def test_wrapped_ros2_run_commands_disable_ros_file_logging():
         assert command.startswith("ros2 run ") and "--disable-external-lib-logs" in command
 
 
-_KEEP_RUNNING = {
-    "sim": ["configuration_server", "tf", "charger_gripper", "hough_transformer", "pl_dir_computer",
-            "pl_mapper", "powerline_overview_provider", "pylon_overview_provider"],
-    "real": ["configuration_server", "tf", "charger_gripper", "hough_transformer", "pl_dir_computer",
-             "pl_mapper", "powerline_overview_provider", "pylon_overview_provider", "cable_camera", "mmwave"],
-    "hil": ["configuration_server", "tf", "hough_transformer", "pl_dir_computer", "pl_mapper",
-            "powerline_overview_provider", "pylon_overview_provider"],
-    "opti_track": ["configuration_server", "tf"],
-}
-
-
-@pytest.mark.parametrize("profile_name", _PROFILES)
-def test_keep_running_on_auto_stop_lists_only_what_the_profile_runs(profile_name):
-    profile = get_system_profile(profile_name)
-    keep = list(profile.keep_running_on_auto_stop)
-
-    assert keep == _KEEP_RUNNING[profile_name]
-    present = set(profile.entity_map()) | set(profile.service_map())
-    assert set(keep) <= present
-    # The PX4 link users always stop: the mission graph and the agent.
-    assert {"mission_executor", "maneuver_controller", "trajectory_generator",
-            "custom_operation", "micro_ros_agent", "opti_track_pose_relay"}.isdisjoint(keep)
-
-
 @pytest.mark.parametrize("profile_name", _PROFILES)
 def test_the_retired_rosbag_recorder_is_gone(profile_name):
     profile = get_system_profile(profile_name)

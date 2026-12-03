@@ -2,17 +2,24 @@
 
 It also owns flight data (``flight_data.controller``, docs/flight-data.md):
 ``{"command": "flight_data_status"}`` and ``flight_data`` in the ``status``
-reply carry the open flight, recording, PX4 link, PX4 log download, auto stop
-and storage. While the PX4 log closed at the last cut downloads, ``boot``,
-``start``, ``restart``, ``shutdown`` and ``kill_session`` are refused::
+reply carry the open flight, recording, PX4 link, PX4 logs and storage.
+``{"command": "flight_data_px4_download", "flights": [<id>, ...]}`` (or
+``"all": true``) asks the daemon to download those flights' PX4 logs still on
+PX4 (``iii flight-data pull``); it answers at once, refused unless the
+aircraft is disarmed and landed::
+
+    {"ok": true, "result": {"request": {"id": ..., "state": "queued", ...}}}
+    {"ok": false, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
+
+While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
+``kill_session`` are refused::
 
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS",
      "error": "PX4 log still downloading: <file>, 40 % of 16.0 MB, about 42 s left; ...",
      "px4_log": {...}}
 
 ``kill_session`` does nothing else: the CLI asks before it kills the tmux
-session. ``auto_stop`` is the flight data module's own request (the auto stop
-after a flight, queued like every lifecycle command).
+session.
 """
 
 from __future__ import annotations
@@ -101,8 +108,24 @@ def _kill_session(flight_data) -> dict:
     return {"ok": True, "result": {"allowed": True}}
 
 
+def _px4_download(flight_data, request: dict) -> dict:
+    """``flight_data_px4_download``: answered at once, not behind a lifecycle command."""
+    if flight_data is None:
+        return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "flight data is not running in this daemon"}
+    flights = request.get("flights") or []
+    if not isinstance(flights, list):
+        return {"ok": False, "error": "flights must be a list of flight ids"}
+    try:
+        reply = flight_data.request_px4_download([str(f) for f in flights], all_flights=bool(request.get("all")))
+    except Exception as exc:  # never fail the daemon
+        return {"ok": False, "error": f"the PX4 log download request failed: {exc}"}
+    if not reply.get("ok"):
+        return {key: value for key, value in reply.items() if key in ("ok", "code", "error", "request")}
+    return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
+
+
 def _gate(flight_data, command: str) -> dict | None:
-    """The refusal of a command while the newest PX4 log downloads."""
+    """The refusal of a command while a PX4 log downloads."""
     if flight_data is None:
         return None
     try:
@@ -128,6 +151,8 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = {"ok": True, "result": {"flight_data": _flight_data_status(self.server.flight_data)}}  # type: ignore[attr-defined]
         elif command == "kill_session":
             response = _kill_session(self.server.flight_data)  # type: ignore[attr-defined]
+        elif command == "flight_data_px4_download":
+            response = _px4_download(self.server.flight_data, request)  # type: ignore[attr-defined]
         else:
             response = self.server.dispatch(request)  # type: ignore[attr-defined]
         try:
@@ -196,7 +221,7 @@ async def _maybe_await(result):
 
 
 def _reason(request: dict) -> str | None:
-    """The optional ``reason`` of a stop or shutdown (e.g. "auto stop after flight")."""
+    """The optional ``reason`` of a stop or shutdown."""
     reason = request.get("reason")
     if isinstance(reason, str) and reason.strip():
         return reason.strip()
@@ -267,15 +292,8 @@ async def _handle_request(manager: SystemManager, request: dict, flight_data=Non
             return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
         if command == "kill_session":
             return {"ok": True, "result": {"allowed": True}}
-        if command == "auto_stop":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.auto_stop,
-                    keep_running=list(request.get("keep_running") or []),
-                    reason=_reason(request) or "auto stop after flight",
-                ),
-            }
+        if command == "flight_data_px4_download":
+            return _px4_download(flight_data, request)
         if command == "runtime_status":
             return {"ok": True, "result": manager.runtime_snapshot()}
         if command == "list_nodes":
@@ -326,10 +344,7 @@ def serve(socket_path: Path) -> None:
         runtime = _DaemonRuntime(manager)
         flight_data = None
         try:
-            flight_data = FlightDataController(
-                running_entities=manager.running_entities,
-                submit=runtime.dispatch,
-            )
+            flight_data = FlightDataController()
             manager.set_flight_data(flight_data)
             runtime.flight_data = flight_data
             flight_data.start()

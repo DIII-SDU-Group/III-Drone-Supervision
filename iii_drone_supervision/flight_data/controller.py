@@ -12,20 +12,19 @@ system daemon:
 - at a cut: the journal copied into the closing flight, the old flight closed,
   the next one opened (``previous``/``next`` linked), the recording handed
   over (``BagRecorder.handover``: the new bag starts before the old one
-  stops), the node logs switched (``FlightLogRouter.switch``), the auto stop
-  (``III_AUTO_STOP_AFTER_FLIGHT``) and the PX4 log PX4 closed at the cut
-  requested first (``Px4LogDownloader.request_after_cut``);
-- the PX4 link (``Px4Link``), clock (``Px4ClockKeeper``) and log downloads
-  (``Px4LogDownloader``) for the daemon's whole life; arming cancels a
-  download; the download gate is: disarmed, and with
-  ``III_PX4_LOG_DOWNLOAD_WHEN=link_nodes_stopped`` (default on ``real`` and
-  ``opti_track``) every node and service outside the profile's
-  ``keep_running_on_auto_stop`` stopped;
-- refusals (``command_gate``): while the newest PX4 log downloads, ``boot``,
-  ``start``, ``restart``, ``shutdown`` and ``kill_session`` are refused
-  (``PX4_LOG_DOWNLOAD_IN_PROGRESS``); a running back-fill is paused instead
-  and resumed once the aircraft is disarmed and the link nodes stopped again
-  (at least ``backfill_resume_after_s`` later) or at the next cut;
+  stops), the node logs switched (``FlightLogRouter.switch``) and PX4's logs
+  listed (``Px4LogDownloader.request_listing``): the flight that ended notes
+  its PX4 log(s) as ``on_px4``. III keeps running;
+- the PX4 link (``Px4Link``), clock (``Px4ClockKeeper``) and PX4 logs
+  (``Px4LogDownloader``) for the daemon's whole life. PX4 logs are downloaded
+  only on request (``request_px4_download``, ``iii flight-data pull``):
+  refused unless the aircraft is disarmed and landed, the onboard clock is
+  trusted and III's PX4 arming check confirms it refuses arming
+  (``DownloadArmingLock``); arming cancels a download all the same;
+- refusals (``command_gate``): while a PX4 log downloads (or PX4 still sends
+  a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
+  ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
+  stop the arming check that keeps the aircraft on the ground meanwhile;
 - the onboard clock: a flight opened while chrony has not synchronized the
   clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
   is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
@@ -64,6 +63,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import layout, retention
 from .cut_policy import CutInputs, CutPolicy
+from .arming_lock import DownloadArmingLock
 from .journal import COPY_PERIOD_S, JournalCopier
 from .node_logs import FlightLogRouter
 from .record import CUT_OFF_REASON, FlightRecord, close_stale_open_flights
@@ -80,17 +80,11 @@ from ..log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes
 
 
 PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
-# Daemon commands refused while the newest PX4 log downloads.
+PX4_LOG_DOWNLOAD_REFUSED = "PX4_LOG_DOWNLOAD_REFUSED"
+# Daemon commands refused while a PX4 log downloads.
 GATED_COMMANDS = ("boot", "start", "restart", "shutdown", "kill_session")
-AUTO_STOP_REASON = "auto stop after flight"
 
-AUTO_STOP_ENVIRONMENT = "III_AUTO_STOP_AFTER_FLIGHT"
-DOWNLOAD_WHEN_ENVIRONMENT = "III_PX4_LOG_DOWNLOAD_WHEN"
 PROFILE_ENVIRONMENT = "III_SYSTEM_PROFILE"
-DOWNLOAD_WHEN_DISARMED = "disarmed"
-DOWNLOAD_WHEN_LINK_NODES_STOPPED = "link_nodes_stopped"
-# Profiles on which PX4 logs wait for the link nodes by default.
-LINK_NODES_STOPPED_PROFILES = ("real", "opti_track")
 
 TICK_S = 0.2
 # A change of the wall clock against the monotonic clock this large is a step.
@@ -111,14 +105,9 @@ LOG_SYNC_S = 1.0
 RETENTION_PERIOD_S = 300.0
 STORAGE_PERIOD_S = 60.0
 ROSBAG_INFO_PERIOD_S = 60.0
-BACKFILL_RESUME_AFTER_S = 30.0
 # The same error is written to the timeline at most this often.
 ERROR_REPEAT_S = 60.0
 RECORD_CACHE_SIZE = 16
-
-
-def _truthy(value: str | None) -> bool:
-    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def read_boot_id() -> str:
@@ -127,12 +116,6 @@ def read_boot_id() -> str:
         return BOOT_ID_PATH.read_text(encoding="ascii").strip()
     except OSError:
         return ""
-
-
-def default_keep_running(profile: str) -> list[str]:
-    from ..system_spec import get_system_profile
-
-    return list(get_system_profile(profile).keep_running_on_auto_stop)
 
 
 def workspace_source() -> str:
@@ -200,7 +183,7 @@ def px4_log_download_message(px4_log: Mapping[str, Any]) -> str:
     detail = "PX4 log still downloading"
     if parts:
         detail += ": " + ", ".join(parts)
-    return detail + "; try again once it is staged"
+    return detail + "; try again once it is done ('iii flight-data status')"
 
 
 class FlightDataController:
@@ -209,9 +192,6 @@ class FlightDataController:
         *,
         root: Path | None = None,
         environ: Mapping[str, str] | None = None,
-        running_entities: Callable[[], Iterable[str]] = lambda: (),
-        keep_running: Callable[[str], Sequence[str]] = default_keep_running,
-        submit: Callable[[dict], dict] | None = None,
         link: Any = None,
         link_factory: Callable[[], Any] | None = None,
         clock_keeper_factory: Callable[..., Any] | None = None,
@@ -229,16 +209,12 @@ class FlightDataController:
         disk_usage: Callable[[str], Any] = shutil.disk_usage,
         threads: bool = True,
         tick_s: float = TICK_S,
-        backfill_resume_after_s: float = BACKFILL_RESUME_AFTER_S,
         spawn: Callable[..., None] | None = None,
         clock_state: Callable[[], Any] | None = None,
         boot_id: Callable[[], str] = read_boot_id,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
-        self._running_entities = running_entities
-        self._keep_running_for = keep_running
-        self._submit = submit
         self._link = link
         self._link_factory = link_factory
         self._clock_keeper_factory = clock_keeper_factory
@@ -256,7 +232,6 @@ class FlightDataController:
         self._disk_usage = disk_usage
         self._threads_enabled = threads
         self._tick_s = tick_s
-        self._backfill_resume_after_s = backfill_resume_after_s
         self._spawn = spawn or (lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start())
         if clock_state is None:
             from .px4_clock import ChronyClockMonitor
@@ -292,9 +267,7 @@ class FlightDataController:
         self._downloader: Any = None
 
         self._last_armed: bool | None = None
-        self._link_nodes_stopped = True
-        self._backfill_paused_at: float | None = None
-        self._auto_stop_last: dict | None = None
+        self.arming_lock = DownloadArmingLock(lambda: self._ros_inputs)
         self._last_error: str | None = None
         self._error_times: dict[str, float] = {}
         self._storage_used: int | None = None
@@ -324,29 +297,6 @@ class FlightDataController:
     @property
     def profile(self) -> str | None:
         return self._profile
-
-    @property
-    def auto_stop_enabled(self) -> bool:
-        return _truthy(self._environ.get(AUTO_STOP_ENVIRONMENT))
-
-    def download_when(self) -> str:
-        configured = (self._environ.get(DOWNLOAD_WHEN_ENVIRONMENT) or "").strip().lower()
-        if configured in (DOWNLOAD_WHEN_DISARMED, DOWNLOAD_WHEN_LINK_NODES_STOPPED):
-            return configured
-        return (
-            DOWNLOAD_WHEN_LINK_NODES_STOPPED
-            if self._profile in LINK_NODES_STOPPED_PROFILES
-            else DOWNLOAD_WHEN_DISARMED
-        )
-
-    def keep_running(self) -> list[str]:
-        if not self._profile:
-            return []
-        try:
-            return list(self._keep_running_for(self._profile))
-        except Exception as exc:
-            self._error(f"cannot read the keep-running list of profile {self._profile}: {exc}")
-            return []
 
     def profile_root(self) -> Path:
         return layout.profile_root(self._profile or "", self.root)
@@ -755,41 +705,8 @@ class FlightDataController:
         )
         downloader = self._downloader
         if downloader is not None:
-            self._backfill_paused_at = None
-            self._guard("requesting the PX4 log", downloader.request_after_cut, old.id)
-        if self.auto_stop_enabled:
-            keep = self.keep_running()
-            self._spawn(self._auto_stop, old.id, keep)
-
-    def _auto_stop(self, flight_id: str, keep: list[str]) -> None:
-        at = layout.iso8601(self._now())
-        if self._submit is None:
-            result = {"ok": False, "error": "no system to stop"}
-        else:
-            try:
-                result = self._submit({"command": "auto_stop", "keep_running": keep, "reason": AUTO_STOP_REASON})
-            except Exception as exc:
-                result = {"ok": False, "error": str(exc)}
-        payload = result.get("result") if isinstance(result.get("result"), dict) else {}
-        ok = bool(result.get("ok")) and bool(payload.get("success", True))
-        stopped = list(payload.get("stopped") or [])
-        kept = list(payload.get("kept") or [])
-        detail = result.get("error") or payload.get("error") or payload.get("detail") or ""
-        self._auto_stop_last = {
-            "at": at,
-            "stopped": stopped,
-            "kept": kept,
-            "result": "ok" if ok else "failed",
-            "detail": detail or None,
-        }
-        record = self._record_by_id(flight_id)
-        if record is not None:
-            fields: dict[str, Any] = {"stopped": stopped, "kept": kept}
-            if not ok:
-                fields["error"] = detail or "auto stop failed"
-            self._guard("writing auto_stop", record.event, "auto_stop", at=self._now(), **fields)
-        if not ok:
-            self._error(f"auto stop after flight {flight_id} failed: {detail or 'unknown error'}")
+            # Only a listing: the flight notes its PX4 log(s) as on PX4.
+            self._guard("listing PX4's logs", downloader.request_listing, f"flight {old.id} ended")
 
     # -- PX4 -------------------------------------------------------------------------------
 
@@ -798,24 +715,20 @@ class FlightDataController:
         if link is None or not self._profile:
             return
         if self._downloader is None:
+            options = dict(
+                profile_root=self.profile_root,
+                flights=self._flights,
+                on_event=self._on_px4_log_event,
+                gate=self._gate,
+                vehicle_refusal=self.vehicle_refusal,
+                arming_lock=self.arming_lock,
+            )
             if self._downloader_factory is not None:
-                downloader = self._downloader_factory(
-                    link,
-                    profile_root=self.profile_root,
-                    flights=self._flights,
-                    on_event=self._on_px4_log_event,
-                    gate=self._gate,
-                )
+                downloader = self._downloader_factory(link, **options)
             else:
                 from .px4_logs import Px4LogDownloader
 
-                downloader = Px4LogDownloader(
-                    link,
-                    profile_root=self.profile_root,
-                    flights=self._flights,
-                    on_event=self._on_px4_log_event,
-                    gate=self._gate,
-                )
+                downloader = Px4LogDownloader(link, **options)
             self._downloader = downloader
             downloader.start()
         if self._keeper is None or self._keeper_profile != self._profile:
@@ -832,7 +745,7 @@ class FlightDataController:
             keeper.start()
 
     def _gate(self) -> bool | str:
-        """PX4 log downloads may run (called on the downloader's thread)."""
+        """PX4's logs may be listed and downloaded (called on the downloader's thread)."""
         link = self._link
         if link is None:
             return False
@@ -842,11 +755,51 @@ class FlightDataController:
             # Flights and PX4 logs are matched by time: wait for a true clock.
             return f"{CLOCK_UNTRUSTED_DETAIL} ({self._clock_detail})" if self._clock_detail else CLOCK_UNTRUSTED_DETAIL
         telemetry = link.telemetry()
-        if not telemetry.connected or telemetry.armed is not False:
-            return False
-        if self.download_when() == DOWNLOAD_WHEN_DISARMED:
-            return True
-        return self._link_nodes_stopped
+        return bool(telemetry.connected and telemetry.armed is False)
+
+    def vehicle_refusal(self) -> str | None:
+        """Why no PX4 log may be downloaded now: the aircraft must be disarmed and landed."""
+        link = self._link
+        if link is None:
+            return "the system daemon has no PX4 link"
+        telemetry = link.telemetry()
+        if not telemetry.connected:
+            return "the PX4 link is not connected"
+        if telemetry.armed is not False:
+            return "the aircraft is armed" if telemetry.armed else "the aircraft's arming state is unknown"
+        landed = str(getattr(telemetry, "landed_state", "") or "UNKNOWN").upper()
+        if telemetry.in_air is not False or landed not in ("ON_GROUND", "UNKNOWN"):
+            return f"the aircraft is not landed ({landed.lower().replace('_', ' ')})"
+        return None
+
+    def request_px4_download(self, flights: Sequence[str] | None = None, *, all_flights: bool = False) -> dict:
+        """Download the PX4 logs still on PX4 of ``flights`` (or of every flight).
+
+        The daemon's ``flight_data_px4_download`` command. The reply comes at
+        once; ``status()['px4_log']['request']`` follows the download.
+        """
+        downloader = self._downloader
+        if downloader is None:
+            return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
+                    "error": "PX4 log downloads are not running (no runtime profile or no PX4 link)"}
+        known = {span.id: span for span in layout.list_flights(self.profile_root())}
+        if all_flights:
+            wanted = [span.id for span in known.values()]
+        else:
+            wanted, unknown = [], []
+            for flight_id in flights or []:
+                (wanted if flight_id in known else unknown).append(flight_id)
+            if unknown:
+                return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
+                        "error": f"no flight {', '.join(unknown)} on this host"}
+        from .px4_logs import waiting_logs
+
+        open_id = self._record.id if self._record is not None else None
+        chosen = [flight_id for flight_id in wanted
+                  if flight_id != open_id and waiting_logs(known[flight_id].path)]
+        if not chosen:
+            return {"ok": True, "request": None, "detail": "no PX4 log of these flights is still on PX4"}
+        return downloader.request_download(chosen)
 
     def _flights(self) -> list[Any]:
         """The profile's flights for the downloader; a cut-off flight ends at its last event."""
@@ -874,16 +827,22 @@ class FlightDataController:
         size = int(fields.get("size") or 0)
         self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
         state = {
+            "px4_log_listed": "on_px4",
+            "px4_log_missing": "missing",
             "px4_log_download_started": "downloading",
-            "px4_log_staged": "staged",
-            "px4_log_download_failed": "pending",
-            "px4_log_torn": "pending",
-            "px4_log_renamed": "staged",
+            "px4_log_pulled": "pulled",
+            "px4_log_download_failed": "on_px4",
+            "px4_log_renamed": "pulled",
         }.get(name)
-        if state and file:
+        if name == "px4_log_torn" and file:
+            # Deleted after a power loss tore it: on PX4 again under its listed name.
+            self._guard("noting the PX4 log", record.set_px4_log, str(fields.get("listed_as") or file), size,
+                        "on_px4", replaces=file, **({"listed": fields["listed"]} if fields.get("listed") else {}))
+        elif state and file:
+            extra = {"listed": fields["listed"]} if fields.get("listed") else {}
             self._guard("noting the PX4 log", record.set_px4_log, file, size, state,
-                        replaces=fields.get("downloaded_as") or fields.get("renamed_from"))
-        if name == "px4_log_staged" and file:
+                        replaces=fields.get("downloaded_as") or fields.get("renamed_from"), **extra)
+        if name == "px4_log_pulled" and file:
             log_start = layout.flight_id_start(Path(file).name.split(".", 1)[0])
             started = record.started_at
             if log_start is not None and started is not None and log_start < started:
@@ -1091,7 +1050,7 @@ class FlightDataController:
     # -- refusals -----------------------------------------------------------------------
 
     def command_gate(self, command: str) -> dict | None:
-        """A refusal while the newest PX4 log downloads; a back-fill is paused instead."""
+        """A refusal while a PX4 log downloads (III's arming check must keep running)."""
         if command not in GATED_COMMANDS:
             return None
         downloader = self._downloader
@@ -1109,9 +1068,6 @@ class FlightDataController:
                 "error": px4_log_download_message(status),
                 "px4_log": status,
             }
-        if status.get("state") == "backfilling":
-            self._guard("pausing the PX4 log back-fill", downloader.pause_backfill, f"'{command}' requested")
-            self._backfill_paused_at = self._monotonic()
         return None
 
     # -- the tick -----------------------------------------------------------------------
@@ -1124,14 +1080,8 @@ class FlightDataController:
             return Px4Telemetry()
         return link.telemetry()
 
-    def _compute_link_nodes_stopped(self) -> bool:
-        running = set(self._running_entities() or ())
-        if not running:
-            return True
-        return not (running - set(self.keep_running()))
-
     def tick(self) -> None:
-        """One step: clock, cut decisions, arming, recorder, node logs, back-fill resume."""
+        """One step: clock, cut decisions, arming, recorder, node logs."""
         self._follow_clock()
         now = self._now()
         telemetry = self._guard("reading the PX4 link", self._telemetry)
@@ -1141,9 +1091,6 @@ class FlightDataController:
         if armed is True and self._last_armed is not True and self._downloader is not None:
             self._guard("cancelling the PX4 log download", self._downloader.cancel, "armed")
         self._last_armed = armed
-        stopped = self._guard("reading the running nodes", self._compute_link_nodes_stopped)
-        if stopped is not None:
-            self._link_nodes_stopped = bool(stopped)
 
         inputs = self._ros_inputs
         snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
@@ -1178,15 +1125,6 @@ class FlightDataController:
         if monotonic >= self._next_log_sync:
             self._next_log_sync = monotonic + LOG_SYNC_S
             self._guard("syncing the node logs", self.router.sync)
-        if (
-            self._backfill_paused_at is not None
-            and self._downloader is not None
-            and armed is False
-            and self._link_nodes_stopped
-            and monotonic - self._backfill_paused_at >= self._backfill_resume_after_s
-        ):
-            self._backfill_paused_at = None
-            self._guard("resuming the PX4 log back-fill", self._downloader.resume_backfill)
 
     def _tick_loop(self) -> None:
         while not self._stop.wait(self._tick_s):
@@ -1332,7 +1270,15 @@ class FlightDataController:
                 "progress": None,
                 "eta_seconds": None,
                 "pending_count": None,
-                "last_staged": None,
+                "pending_bytes": None,
+                "missing_count": None,
+                "unattributed_count": None,
+                "request": None,
+                "sd_card": None,
+                "at_risk": [],
+                "warning": None,
+                "last_listed_at": None,
+                "last_pulled": None,
                 "last_error": None,
                 "detail": "no runtime profile yet" if not self._profile else "PX4 log downloads are not running",
             }
@@ -1371,11 +1317,6 @@ class FlightDataController:
             "recording": part("recording status", self._recording_status, {"active": False, "error": "unavailable"}),
             "px4_link": part("PX4 link status", self._px4_link_status, {"connected": False}),
             "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),
-            "auto_stop": {
-                "enabled": self.auto_stop_enabled,
-                "keep_running": part("keep-running list", self.keep_running, []),
-                "last": dict(self._auto_stop_last) if self._auto_stop_last else None,
-            },
             "storage": part("storage status", self._storage_status, {}),
             "error": self._last_error,
         }

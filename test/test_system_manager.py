@@ -1055,68 +1055,6 @@ def test_respawn_recovery_keeps_the_dependents_of_the_respawned_node_active(tmp_
 
 
 
-def test_auto_stop_stops_everything_outside_the_keep_list_through_the_stop_path():
-    manager = SystemManager.__new__(SystemManager)
-    manager._booted = True
-    manager._lock = Lock()
-    manager._flight_data = _FlightData()
-    manager._entity_states = {
-        "tf": EntityRuntimeState(entity_id="tf", alive=True, desired_active=True),
-        "mission_executor": EntityRuntimeState(entity_id="mission_executor", alive=True, desired_active=True),
-        "maneuver_controller": EntityRuntimeState(entity_id="maneuver_controller", alive=True, desired_active=False),
-    }
-
-    class _Service:
-        def __init__(self, alive):
-            self.alive = alive
-            self.stops = 0
-
-        def stop(self):
-            self.stops += 1
-            was_alive, self.alive = self.alive, False
-            return {"success": True, "already_stopped": not was_alive}
-
-    agent = _Service(True)
-    manager._service_runtimes = {"micro_ros_agent": agent}
-    stop_calls = []
-
-    def stop(**kwargs):
-        stop_calls.append(kwargs)
-        return {"success": True, "managed_nodes": [{"key": "mission_executor", "transition": "active"}]}
-
-    manager._supervisor = object()
-    manager.stop = stop
-    manager.managed_node_ids = lambda: ["tf", "mission_executor", "maneuver_controller"]
-    manager.service_ids = lambda: ["micro_ros_agent"]
-    manager.publish_health_status = lambda: None
-
-    assert manager.running_entities() == {"tf", "mission_executor", "micro_ros_agent"}
-    result = manager.auto_stop(keep_running=["tf", "configuration_server"], reason="auto stop after flight")
-
-    assert stop_calls == [{
-        "cleanup": False,
-        "select_nodes": ["mission_executor", "maneuver_controller"],
-        "include_dependencies": False,
-        "reason": "auto stop after flight",
-    }]
-    assert agent.stops == 1
-    assert result["success"] is True
-    assert result["stopped"] == ["micro_ros_agent", "mission_executor"]
-    assert result["kept"] == ["tf"]
-    assert ("node_stopped", {"node": "micro_ros_agent", "reason": "auto stop after flight"}) in manager._flight_data.events
-
-
-def test_auto_stop_does_nothing_when_not_booted():
-    manager = SystemManager.__new__(SystemManager)
-    manager._booted = False
-    manager._lock = Lock()
-    manager._supervisor = None
-
-    assert manager.auto_stop(keep_running=[], reason="x") == {
-        "success": True, "stopped": [], "kept": [], "detail": "the system is not booted",
-    }
-
-
 def test_stop_and_start_write_node_events_into_the_open_flight():
     manager = SystemManager.__new__(SystemManager)
     manager._flight_data = _FlightData()

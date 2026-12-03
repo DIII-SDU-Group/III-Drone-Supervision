@@ -202,7 +202,7 @@ class SystemManager:
     # -- flight data -------------------------------------------------------------
 
     def set_flight_data(self, flight_data) -> None:
-        """The flight data module: node logs, timeline events, auto stop."""
+        """The flight data module: node logs and timeline events."""
         self._flight_data = flight_data
 
     def _flight_call(self, method: str, *args, **kwargs):
@@ -248,52 +248,6 @@ class SystemManager:
             except Exception:
                 running.add(service_id)
         return running
-
-    def auto_stop(self, *, keep_running: list[str], reason: str) -> dict:
-        """Stop every managed node and service outside ``keep_running``.
-
-        The ordinary stop path (lifecycle deactivation, service stop);
-        ``iii system start`` brings them back.
-        """
-        if not self._booted or self._supervisor is None:
-            return {"success": True, "stopped": [], "kept": [], "detail": "the system is not booted"}
-        keep = set(keep_running)
-        running = self.running_entities()
-        node_ids = [node_id for node_id in self.managed_node_ids() if node_id not in keep]
-        service_ids = [service_id for service_id in self.service_ids() if service_id not in keep]
-        kept = sorted(entity_id for entity_id in running if entity_id in keep)
-        stopped = sorted(entity_id for entity_id in running if entity_id not in keep)
-        result: dict = {"success": True, "stopped": stopped, "kept": kept}
-        errors = []
-        if node_ids:
-            node_result = self.stop(
-                cleanup=False,
-                select_nodes=node_ids,
-                include_dependencies=False,
-                reason=reason,
-            )
-            result["managed_nodes"] = node_result.get("managed_nodes", [])
-            if not node_result.get("success"):
-                errors.append(node_result.get("error") or "stopping the nodes failed")
-        services = {}
-        for service_id in service_ids:
-            runtime = getattr(self, "_service_runtimes", {}).get(service_id)
-            if runtime is None:
-                continue
-            try:
-                was_alive = runtime.alive
-                services[service_id] = runtime.stop()
-            except Exception as exc:
-                errors.append(f"{service_id}: {exc}")
-                continue
-            if was_alive:
-                self._flight_event("node_stopped", node=service_id, reason=reason)
-        result["services"] = services
-        if errors:
-            result["success"] = False
-            result["error"] = "; ".join(errors)
-        self.publish_health_status()
-        return result
 
     @staticmethod
     def _run_separator(kind: str, *, entity_id: str, generation: int, pid: int, returncode: int | None = None) -> str:

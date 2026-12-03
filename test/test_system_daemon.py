@@ -148,7 +148,7 @@ def test_daemon_refuses_gated_commands_while_the_newest_px4_log_downloads():
     response = asyncio.run(_handle_request(manager, {"command": "boot", "profile": "sim"}, flight_data))
     assert response["ok"] is False and response["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
     assert _kill_session(flight_data)["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
-    # Stops are never refused (the auto stop opens the download gate).
+    # Stops are never refused.
     stop = {"command": "stop", "cleanup": False, "select_nodes": [], "include_dependencies": False}
     assert asyncio.run(_handle_request(manager, stop, flight_data))["ok"] is True
 
@@ -156,12 +156,20 @@ def test_daemon_refuses_gated_commands_while_the_newest_px4_log_downloads():
     assert _kill_session(flight_data) == {"ok": True, "result": {"allowed": True}}
 
 
-def test_daemon_routes_the_auto_stop_to_the_manager():
-    class _Manager(_FakeManager):
-        def auto_stop(self, *, keep_running, reason):
-            return {"success": True, "keep": keep_running, "reason": reason}
+def test_daemon_answers_a_px4_log_download_request_at_once():
+    class _FlightData:
+        def request_px4_download(self, flights, *, all_flights=False):
+            if all_flights:
+                return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
+            return {"ok": True, "request": {"id": "1", "flights": flights, "state": "queued"}}
 
-    response = asyncio.run(
-        _handle_request(_Manager(), {"command": "auto_stop", "keep_running": ["tf"], "reason": "auto stop after flight"})
-    )
-    assert response == {"ok": True, "result": {"success": True, "keep": ["tf"], "reason": "auto stop after flight"}}
+        def command_gate(self, command):
+            return None
+
+    request = {"command": "flight_data_px4_download", "flights": ["2026-12-02_14-02-10Z"]}
+    response = asyncio.run(_handle_request(_FakeManager(), request, _FlightData()))
+    assert response == {"ok": True, "result": {"request": {"id": "1", "flights": ["2026-12-02_14-02-10Z"],
+                                                           "state": "queued"}}}
+    refused = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download", "all": True},
+                                          _FlightData()))
+    assert refused == {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}

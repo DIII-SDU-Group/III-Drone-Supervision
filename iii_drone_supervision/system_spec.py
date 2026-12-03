@@ -24,22 +24,6 @@ ServiceCommandFactory = Callable[[str], str]
 # the cable profiles. The payload may still be mounted; its drivers never start.
 _CABLE_PROFILES = ("sim", "real", "hil")
 
-# What keeps running when the flight data module stops the system after a
-# flight (docs/flight-data.md "Auto stop"): configuration, transforms, the
-# payload, perception and its sensors. Only the ones a profile runs apply.
-DEFAULT_KEEP_RUNNING_ON_AUTO_STOP = (
-    "configuration_server",
-    "tf",
-    "charger_gripper",
-    "hough_transformer",
-    "pl_dir_computer",
-    "pl_mapper",
-    "powerline_overview_provider",
-    "pylon_overview_provider",
-    "cable_camera",
-    "mmwave",
-)
-
 # ROS's own log files are disabled: the daemon captures each node's output
 # into the open flight's logs/<node>/output.log (docs/flight-data.md).
 DISABLE_ROS_FILE_LOGGING = "--disable-external-lib-logs"
@@ -122,8 +106,6 @@ class SystemProfileSpec:
     name: str
     entities: tuple[SystemEntitySpec, ...]
     services: tuple[SystemServiceSpec, ...] = ()
-    # Entities and services the auto stop after a flight leaves running.
-    keep_running_on_auto_stop: tuple[str, ...] = ()
     monitor_period_ms: int = 1000
     request_state_timeout_ms: int = 30000
     max_threads: int = 10
@@ -761,14 +743,10 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
         if normalized in service.profiles
     )
 
-    present = {entity.entity_id for entity in adjusted_entities} | {service.service_id for service in services}
     profile = SystemProfileSpec(
         name=normalized,
         entities=tuple(adjusted_entities),
         services=services,
-        keep_running_on_auto_stop=tuple(
-            entity_id for entity_id in DEFAULT_KEEP_RUNNING_ON_AUTO_STOP if entity_id in present
-        ),
     )
     _validate_profile(profile)
     return profile

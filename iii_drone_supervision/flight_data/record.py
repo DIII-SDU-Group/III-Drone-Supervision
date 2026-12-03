@@ -29,8 +29,10 @@ API:
 - ``.note_takeoff(now)``, ``.note_landing(now)``: ``takeoffs``,
   ``airborne_seconds``, ``flown``; ``.note_mission(mission_id)``;
   ``.note_custom_operation()``. These do not write timeline events.
-- ``.set_px4_log(file, size, state)``: add or update a ``px4_logs`` entry
-  (``pending``, ``downloading``, ``staged``).
+- ``.set_px4_log(file, size, state, *, replaces=None, **extra)``: add or
+  update a ``px4_logs`` entry (``on_px4``, ``downloading``, ``pulled``,
+  ``missing``; ``extra``: ``listed``, PX4's listed time). Older daemons wrote
+  ``pending`` (on PX4) and ``staged`` (pulled).
 - ``.set_rosbag(**info)``: merge into ``rosbag``.
 - ``.set_next(next_id)``.
 - ``.shift_times(shift)``: rewrite ``started_at``, ``ended_at`` and every
@@ -65,7 +67,7 @@ from .layout import utc
 START_REASONS = ("iii_boot", "cut", "daemon_start")
 END_REASONS = ("cut", "shutdown", "daemon_stop")
 CUT_OFF_REASON = "power_loss_or_crash"
-PX4_LOG_STATES = ("pending", "downloading", "staged")
+PX4_LOG_STATES = ("on_px4", "downloading", "pulled", "missing")
 
 # flight.yaml key order (docs/flight-data.md).
 _KEY_ORDER = (
@@ -327,19 +329,24 @@ class FlightRecord:
             self._data["custom_operations"] = int(self._data.get("custom_operations") or 0) + 1
             self._write()
 
-    def set_px4_log(self, file: str, size: int, state: str, *, replaces: str | None = None) -> None:
-        """Note a PX4 log; ``replaces`` is the name it had while downloading."""
+    def set_px4_log(self, file: str, size: int, state: str, *, replaces: str | None = None, **extra: Any) -> None:
+        """Note a PX4 log; ``replaces`` is the name it had while on PX4 (its listed name)."""
         self._require_writable()
         with self._lock:
-            logs = [dict(entry) for entry in (self._data.get("px4_logs") or [])
-                    if not (replaces and entry.get("file") == replaces)]
-            entry = {"file": file, "size": int(size), "state": state}
+            previous: dict = {}
+            logs = []
+            for existing in self._data.get("px4_logs") or []:
+                if replaces and replaces != file and existing.get("file") == replaces:
+                    previous = dict(existing)
+                    continue
+                logs.append(dict(existing))
             for index, existing in enumerate(logs):
                 if existing.get("file") == file:
-                    logs[index] = entry
+                    logs[index] = {**existing, **extra, "file": file, "size": int(size), "state": state}
                     break
             else:
-                logs.append(entry)
+                kept = {key: value for key, value in previous.items() if key not in ("file", "size", "state")}
+                logs.append({"file": file, "size": int(size), "state": state, **kept, **extra})
             self._data["px4_logs"] = sorted(logs, key=lambda item: str(item.get("file", "")))
             self._write()
 

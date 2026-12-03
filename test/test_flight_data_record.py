@@ -73,7 +73,7 @@ def test_flight_bookkeeping_and_close(tmp_path):
     record.note_takeoff(START + timedelta(seconds=200))
     record.note_takeoff(START + timedelta(seconds=205))  # already airborne: ignored
     record.set_px4_log("2026-12-02_14-03-01Z.ulg", 0, "downloading")
-    record.set_px4_log("2026-12-02_14-03-01Z.ulg", 16009415, "staged")
+    record.set_px4_log("2026-12-02_14-03-01Z.ulg", 16009415, "pulled")
     record.set_rosbag(directory="rosbag", size_bytes=0, topic_count=31, manifest="opti_track")
     record.set_rosbag(size_bytes=1234)
     record.set_next("2026-12-02_14-12-40Z")
@@ -87,7 +87,7 @@ def test_flight_bookkeeping_and_close(tmp_path):
     assert data["flown"] is True
     assert data["missions"] == ["opti-track-hover"]
     assert data["custom_operations"] == 1
-    assert data["px4_logs"] == [{"file": "2026-12-02_14-03-01Z.ulg", "size": 16009415, "state": "staged"}]
+    assert data["px4_logs"] == [{"file": "2026-12-02_14-03-01Z.ulg", "size": 16009415, "state": "pulled"}]
     assert data["rosbag"] == {"directory": "rosbag", "size_bytes": 1234, "topic_count": 31, "manifest": "opti_track"}
     assert data["next"] == "2026-12-02_14-12-40Z"
     assert data["ended_at"] == "2026-12-02T14:05:40Z"
@@ -118,8 +118,8 @@ def test_load_is_read_only_and_attach_writes(tmp_path):
         loaded.set_next("y")
 
     attached = FlightRecord.attach(record.path)
-    attached.set_px4_log("a.ulg", 10, "staged")
-    assert _read(record)["px4_logs"] == [{"file": "a.ulg", "size": 10, "state": "staged"}]
+    attached.set_px4_log("a.ulg", 10, "pulled")
+    assert _read(record)["px4_logs"] == [{"file": "a.ulg", "size": 10, "state": "pulled"}]
     assert _read(record)["start_reason"] == "iii_boot"  # the rest is kept
 
 
@@ -139,8 +139,8 @@ def test_timeline_survives_a_torn_last_line(tmp_path):
 
 def test_event_fields_are_json_serialized(tmp_path):
     record = _open(tmp_path)
-    entry = record.event("auto_stop", at=START, stopped=("a", "b"), kept=["c"], path=record.path)
-    assert entry["event"] == "auto_stop"
+    entry = record.event("node_stopped", at=START, stopped=("a", "b"), kept=["c"], path=record.path)
+    assert entry["event"] == "node_stopped"
     last = record.timeline()[-1]
     assert last["stopped"] == ["a", "b"] and last["path"] == str(record.path)
 
