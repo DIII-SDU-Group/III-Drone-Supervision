@@ -182,9 +182,10 @@ class FakeJournal:
 
 class Harness:
     def __init__(self, tmp_path, *, profile="real", auto_stop="1", download_when=None, recorder_factory=None,
-                 clock_settled=True):
+                 clock_settled=True, boot_id="boot-1"):
         self.clock = Clock()
         self.clock_settled = clock_settled
+        self.boot_id = boot_id
         self.link = FakeLink()
         self.inputs = FakeInputs()
         self.journal = FakeJournal()
@@ -243,6 +244,7 @@ class Harness:
                 applicable=True, settled=self.clock_settled,
                 detail="synchronized to ntp" if self.clock_settled else "chrony is not synchronized (Not synchronised)",
             ),
+            boot_id=lambda: self.boot_id,
         )
 
     @property
@@ -727,7 +729,6 @@ def test_flights_opened_before_the_clock_synchronized_are_re_dated(tmp_path):
     harness = Harness(tmp_path, clock_settled=False)
     # The Pi has no RTC: after a power cycle its clock is two months behind.
     harness.clock.now = datetime(2026, 10, 12, 7, 37, 28, tzinfo=timezone.utc)
-    harness.controller._clock_offset = harness.controller._wall_offset()
     harness.controller.start()
     harness.controller.on_boot("real")
     first = harness.record()
@@ -813,3 +814,60 @@ def test_status_shows_the_last_flight_after_a_cut(tmp_path):
     again = Harness(tmp_path)
     again.controller._profile = "real"
     assert again.controller.status()["last_flight"]["id"] == flown.id
+
+
+def _stale_boot(tmp_path, **kwargs) -> Harness:
+    harness = Harness(tmp_path, clock_settled=False, **kwargs)
+    harness.clock.now = datetime(2026, 10, 12, 7, 37, 38, tzinfo=timezone.utc)
+    harness.controller.start()
+    harness.controller.on_boot("real")
+    return harness
+
+
+def _restart(tmp_path, before: Harness, *, boot_id="boot-1") -> Harness:
+    """A new daemon in the same boot: same clocks, same tree."""
+    after = Harness(tmp_path, clock_settled=False, boot_id=boot_id)
+    after.clock = before.clock
+    after.clock.advance(3)
+    after.controller.start()
+    return after
+
+
+def test_a_daemon_restarted_before_the_clock_synchronized_re_dates_its_predecessors_flights(tmp_path):
+    first = _stale_boot(tmp_path)
+    left = first.record()
+    assert left.id == "2026-10-12_07-37-38Z"
+    # The daemon restarts (crash, deploy) before chrony synchronized: the
+    # flight is cut off and a daemon_start flight opens, both stale.
+    second = _restart(tmp_path, first)
+    opened = second.record()
+    assert opened.id == "2026-10-12_07-37-41Z" and flight_yaml(opened.path)["start_reason"] == "daemon_start"
+    assert flight_yaml(left.path)["cut_off"] is True
+    assert isinstance(second.controller._gate(), str)
+
+    second.clock.now = datetime(2026, 12, 3, 14, 12, 30, tzinfo=timezone.utc)
+    second.clock_settled = True
+    second.step(0.2)
+
+    profile = second.root / "real"
+    assert not (profile / "2026-10-12").exists()
+    # True starts: 14:12:30.2 minus the monotonic time since each open.
+    assert [span.id for span in second.flights()] == ["2026-12-03_14-12-27Z", "2026-12-03_14-12-30Z"]
+    cut_off = flight_yaml(profile / "2026-12-03" / "2026-12-03_14-12-27Z")
+    assert cut_off["clock_synchronized"] is True and cut_off["next"] == "2026-12-03_14-12-30Z"
+    assert all(event["t"].startswith("2026-12-03")
+               for event in read_timeline(profile / "2026-12-03" / "2026-12-03_14-12-27Z" / layout.TIMELINE_FILE))
+    assert flight_yaml(profile / "2026-12-03" / "2026-12-03_14-12-30Z")["previous"] == "2026-12-03_14-12-27Z"
+    assert second.record().id == "2026-12-03_14-12-30Z" and second.controller._gate() is True
+
+
+def test_flights_of_an_earlier_boot_cannot_be_re_dated(tmp_path):
+    first = _stale_boot(tmp_path)
+    second = _restart(tmp_path, first, boot_id="boot-2")  # a power cycle
+    second.clock.now = datetime(2026, 12, 3, 14, 12, 30, tzinfo=timezone.utc)
+    second.clock_settled = True
+    second.step(0.2)
+    ids = [span.id for span in second.flights()]
+    assert ids[0] == "2026-10-12_07-37-38Z"  # its monotonic reference is gone
+    assert flight_yaml(second.flights()[0].path)["clock_synchronized"] is False
+    assert second.record().id == "2026-12-03_14-12-30Z"

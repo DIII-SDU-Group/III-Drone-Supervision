@@ -28,10 +28,13 @@ system daemon:
   (at least ``backfill_resume_after_s`` later) or at the next cut;
 - the onboard clock: a flight opened while chrony has not synchronized the
   clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
-  is marked ``clock_synchronized: false``; when the clock steps, every such
+  is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
+  boot id and wall minus monotonic time); when the clock steps, every such
   flight's times are shifted by the step and its folder renamed to its true
-  start (``_redate``); PX4 log downloads wait until the clock is trusted and
-  no flight is left to re-date, so no log is assigned by a wrong time;
+  start (``_redate``). The reference is on disk, so a daemon restarted in the
+  same boot re-dates the flights its predecessor left; PX4 log downloads wait
+  until the clock is trusted and no flight is left to re-date, so no log is
+  assigned by a wrong time;
 - the journal copy (every 30 s and at cuts), retention (at each flight open
   and every few minutes), the storage figures and recovery at daemon start
   (flights left open closed as cut off, their bags reindexed);
@@ -90,6 +93,8 @@ TICK_S = 0.2
 # A change of the wall clock against the monotonic clock this large is a step.
 CLOCK_STEP_S = 1.0
 CLOCK_UNTRUSTED_DETAIL = "waiting for the onboard clock to synchronize"
+CLOCK_REFERENCE = "clock_reference"
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 # <profile>/current: a link to the open flight, for followers across cuts.
 CURRENT_LINK = "current"
 RECORDER_POLL_S = 1.0
@@ -105,6 +110,14 @@ RECORD_CACHE_SIZE = 16
 
 def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def read_boot_id() -> str:
+    """This boot's id: the monotonic clock is only comparable within one boot."""
+    try:
+        return BOOT_ID_PATH.read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
 
 
 def default_keep_running(profile: str) -> list[str]:
@@ -210,6 +223,7 @@ class FlightDataController:
         backfill_resume_after_s: float = BACKFILL_RESUME_AFTER_S,
         spawn: Callable[..., None] | None = None,
         clock_state: Callable[[], Any] | None = None,
+        boot_id: Callable[[], str] = read_boot_id,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -240,6 +254,7 @@ class FlightDataController:
 
             clock_state = ChronyClockMonitor(missing_chrony_settled=True)
         self._clock_state = clock_state
+        self._boot_id = boot_id
 
         if fallback_logs_dir is None:
             from ..system_spec import resolve_runtime_dir
@@ -278,9 +293,8 @@ class FlightDataController:
         self._last_closed: FlightRecord | None = None
         self._last_closed_read = False
 
-        # The onboard clock: wall minus monotonic at the last look, chrony's
-        # verdict, and the flights opened while it was not trusted.
-        self._clock_offset = self._wall_offset()
+        # The onboard clock: chrony's verdict and the flights opened while it
+        # was not trusted (by this daemon or an earlier one in this boot).
         self._clock_trusted: bool | None = None
         self._clock_detail = ""
         self._untrusted: list[FlightRecord] = []
@@ -536,6 +550,8 @@ class FlightDataController:
                     continue
                 for bag in bags_needing_reindex(path):
                     self._spawn(self._reindex_job, bag)
+        if self._profile:
+            self._adopt_unsynchronized()
         if booted_before is not None:
             with self._lock:
                 self._open_flight("daemon_start", previous_id=previous_id)
@@ -868,31 +884,58 @@ class FlightDataController:
         """Mark a flight opened before the clock is trusted, to re-date it later."""
         if self._guard("reading the onboard clock", self._read_clock) is not False:
             return
-        self._guard("marking the clock", record.update, clock_synchronized=False)
+        reference = {"boot_id": self._boot_id(), "offset": round(self._wall_offset(), 3)}
+        self._guard("marking the clock", record.update, clock_synchronized=False, **{CLOCK_REFERENCE: reference})
         self._guard("writing clock_unsynchronized", record.event, "clock_unsynchronized",
                     at=self._now(), detail=self._clock_detail)
         self._untrusted.append(record)
         print(f"[flight_data] flight {record.id} opened before the clock is synchronized "
               f"({self._clock_detail}); it is re-dated once it is", flush=True)
 
+    def _adopt_unsynchronized(self) -> None:
+        """Daemon start: take over the flights an earlier daemon of this boot left to re-date.
+
+        Flights of an earlier boot keep ``clock_synchronized: false``: the
+        monotonic clock they were referenced to is gone.
+        """
+        boot = self._boot_id()
+        for span in layout.list_flights(self.profile_root()):
+            data = layout.read_flight_yaml(span.path)
+            if data.get("clock_synchronized") is not False:
+                continue
+            reference = data.get(CLOCK_REFERENCE) or {}
+            if not boot or not isinstance(reference, dict) or reference.get("boot_id") != boot:
+                continue
+            record = self._record_by_path(span.path)
+            if record is not None and record not in self._untrusted:
+                self._untrusted.append(record)
+                print(f"[flight_data] flight {record.id} is re-dated once the clock is synchronized", flush=True)
+
     def _follow_clock(self) -> None:
         """Re-date flights at a clock step; release them once chrony trusts the clock."""
-        offset = self._wall_offset()
-        step = offset - self._clock_offset
-        self._clock_offset = offset
         if self._clock_trusted is True and not self._untrusted:
             return
         trusted = self._guard("reading the onboard clock", self._read_clock)
         if not self._untrusted:
             return
+        offset = self._wall_offset()
         with self._lock:
-            if abs(step) >= CLOCK_STEP_S:
-                self._guard("re-dating the flights", self._redate, step)
+            steps = []
+            for record in self._untrusted:
+                reference = record.data.get(CLOCK_REFERENCE) or {}
+                try:
+                    step = offset - float(reference.get("offset"))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if abs(step) >= CLOCK_STEP_S:
+                    steps.append((record, step))
+            if steps:
+                self._guard("re-dating the flights", self._redate, steps, offset)
             if trusted:
                 self._clock_settled()
 
-    def _redate(self, step: float) -> None:
-        """The clock stepped by ``step`` s: correct the flights opened before.
+    def _redate(self, steps: Sequence[tuple[FlightRecord, float]], offset: float) -> None:
+        """The clock stepped since each flight's reference: correct the flights.
 
         A time is moved when it is closer to the old clock than to the new one,
         so events written after the step keep their time. A flight whose start
@@ -900,43 +943,46 @@ class FlightDataController:
         restarted around the renames (``ros2 bag record`` writes by path).
         """
         new_now = self._now()
-        old_now = new_now - timedelta(seconds=step)
-        delta = timedelta(seconds=step)
+        for record, step in steps:
+            delta = timedelta(seconds=step)
+            old_now = new_now - delta
 
-        def shift(moment: datetime) -> datetime:
-            return moment + delta if abs(moment - old_now) < abs(moment - new_now) else moment
+            def shift(moment: datetime, delta: timedelta = delta, old_now: datetime = old_now) -> datetime:
+                return moment + delta if abs(moment - old_now) < abs(moment - new_now) else moment
 
-        for record in self._untrusted:
             record.shift_times(shift)
-            record.update(clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3))
+            reference = dict(record.data.get(CLOCK_REFERENCE) or {})
+            reference["offset"] = round(offset, 3)
+            record.update(
+                clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3),
+                **{CLOCK_REFERENCE: reference},
+            )
+            print(f"[flight_data] the clock stepped by {step:+.1f} s; corrected {record.id}", flush=True)
         moving = [
-            record for record in self._untrusted
+            record for record, _ in steps
             if record.started_at is not None and layout.flight_id_at(record.started_at) != record.id.split("Z")[0] + "Z"
         ]
-        if moving:
-            recorder = self._recorder
-            restart = recorder is not None
-            if restart:
-                # Also waits for a cut's background stop into an older flight,
-                # and forgets a pending restart into the old path.
-                self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
-            renamed: dict[str, str] = {}
-            for record in moving:
-                old_id = record.id
-                if self._guard(f"renaming flight {old_id}", self._rename_flight, record) is not None:
-                    renamed[old_id] = record.id
-            self._relink(renamed)
-            record = self._record
-            if record is not None and record in moving:
-                self._guard("switching the node logs", self.router.switch, record.logs_dir)
-                self._guard("pointing current at the flight", self._point_current, record)
-            if restart and self._record is not None:
-                record = self._record
-                self._write_recorder_events(
-                    self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
-                )
-        print(f"[flight_data] the clock stepped by {step:+.1f} s; corrected "
-              + ", ".join(record.id for record in self._untrusted), flush=True)
+        if not moving:
+            return
+        recorder = self._recorder
+        if recorder is not None:
+            # Also waits for a cut's background stop into an older flight,
+            # and forgets a pending restart into the old path.
+            self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
+        renamed: dict[str, str] = {}
+        for record in moving:
+            old_id = record.id
+            if self._guard(f"renaming flight {old_id}", self._rename_flight, record) is not None:
+                renamed[old_id] = record.id
+        self._relink(renamed)
+        record = self._record
+        if record is not None and record in moving:
+            self._guard("switching the node logs", self.router.switch, record.logs_dir)
+            self._guard("pointing current at the flight", self._point_current, record)
+        if recorder is not None and record is not None:
+            self._write_recorder_events(
+                self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
+            )
 
     def _rename_flight(self, record: FlightRecord) -> str:
         old_path, old_id = record.path, record.id
