@@ -175,6 +175,33 @@ class ManagedProcess:
                 self._last_monitor_message_ok_times[topic_monitor_index] = self._parent_node.get_clock().now()
 
 
+    def reconfigure(
+        self,
+        process_management_configuration: ProcessManagementConfiguration
+    ) -> None:
+        """Use a freshly loaded configuration for the next start.
+
+        Only allowed while the process is stopped: a running process belongs to
+        the configuration it was started with (its stop timeout and monitor).
+        The monitor subscriptions are rebuilt only when the monitor changed.
+        """
+        if self._is_started:
+            raise RuntimeError("Cannot reconfigure a managed process while it is started.")
+
+        previous_monitor = self.process_management_configuration.process_monitor_command
+        self.process_management_configuration = process_management_configuration
+        if process_management_configuration.process_monitor_command == previous_monitor:
+            return
+
+        for subscription in self._monitor_topic_subscribers:
+            self._parent_node.destroy_subscription(subscription)
+        self._monitor_topic_configs = []
+        self._last_monitor_message_ok_times = []
+        self._last_monitor_message_ok_time_locks = []
+        self._monitor_topic_subscribers = []
+        self._topic_monitor_cnt = 0
+        self._init_process_monitoring()
+
     def _reset_monitor_health(self) -> None:
         for index, lock in enumerate(self._last_monitor_message_ok_time_locks):
             with lock:

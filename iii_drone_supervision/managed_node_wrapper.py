@@ -96,9 +96,67 @@ class ManagedNodeWrapper(Node):
         self.process_monitor_timer: Optional[Timer] = None
         self._process_monitor_active = False
         
-        self.get_logger().info(f"Managed node wrapper '{self.process_management_configuration.node_name}' initialized.")
+        self.get_logger().info(
+            f"Managed node wrapper '{self.process_management_configuration.node_name}' initialized "
+            f"from '{self.process_management_configuration.path}'."
+        )
 
         self._error = False
+
+    def reload_process_management_configuration(
+        self
+    ) -> bool:
+        """Re-read the node-management file before a start of the managed process.
+
+        Every activation (warm restart: deactivate -> activate; cold restart:
+        cleanup -> configure -> activate) starts the process from the file as
+        it is now, not as it was when the wrapper process was launched. ``${...}``
+        is expanded again in the wrapper's environment. A file that no longer
+        loads fails the start instead of silently running the previous command.
+        """
+        previous = self.process_management_configuration
+        path = previous.path
+
+        try:
+            current = ProcessManagementConfiguration(path)
+        except Exception as exc:
+            self.get_logger().error(
+                f"Cannot load process management configuration '{path}': {exc}"
+            )
+            return False
+
+        changed = current.changed_fields(previous)
+        if "node_name" in changed or "node_namespace" in changed:
+            self.get_logger().error(
+                f"Process management configuration '{path}' changes the wrapper's node identity "
+                f"from '{previous.node_namespace}/{previous.node_name}' to "
+                f"'{current.node_namespace}/{current.node_name}'; the supervisor addresses the "
+                "wrapper by the identity in system_spec.py, so this cannot take effect on a restart."
+            )
+            return False
+
+        self.get_logger().info(
+            f"Using process management configuration '{path}': command='{current.command}'"
+        )
+        if "command" in changed:
+            self.get_logger().info(
+                "Process management command changed since the previous load: "
+                f"previous='{previous.command}', current='{current.command}'"
+            )
+        other_changes = [field for field in changed if field != "command"]
+        if other_changes:
+            self.get_logger().info(
+                "Process management configuration fields changed since the previous load: "
+                + ", ".join(other_changes)
+            )
+
+        if "log_level" in changed:
+            self.get_logger().set_level(current.log_level)
+
+        self.managed_process.reconfigure(current)
+        self.process_management_configuration = current
+
+        return True
 
     def _destroy_process_monitor_timer(self) -> None:
         if self.process_monitor_timer:
@@ -170,6 +228,11 @@ class ManagedNodeWrapper(Node):
             return ret
         
         try:
+            if not self.managed_process.is_started:
+                if not self.reload_process_management_configuration():
+                    self.get_logger().error("Activate failed: process management configuration not loaded.")
+                    return TransitionCallbackReturn.FAILURE
+
             success = self.managed_process.start()
             if success:
                 self._process_monitor_active = True

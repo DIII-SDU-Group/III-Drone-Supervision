@@ -247,4 +247,12 @@ The package includes:
 
 These files define and run external processes or nested launch fragments that are represented as managed entities inside the system graph.
 
+The wrapper is launched with the installed copy of its file
+(`share/iii_drone_supervision/node_management_config/`, the one authoritative path; a symlink to
+the source in a `--symlink-install` build) and re-reads it before every start of the managed
+process. A warm restart (deactivate -> activate) and a cold restart (cleanup -> configure ->
+activate) therefore start the current command, logged with the file and, when it changed, the
+previous and current command. A file that no longer loads or that changes the node identity fails
+the activation instead of running the previous command.
+
 Daemon-managed services are declared in `system_spec.py` instead of `node_management_config/*.yaml`. Process wrappers remain for nested launch fragments that should present lifecycle semantics to the supervisor.

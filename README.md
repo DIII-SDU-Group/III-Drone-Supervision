@@ -116,6 +116,9 @@ That path launches the canonical process graph, but it does not provide the daem
 
 - `node_management_config/*.yaml`
   Command/monitor definitions for wrapped processes such as TF bringup and simulation sensors.
+  The wrapper reads the installed copy (`share/iii_drone_supervision/node_management_config/`)
+  and re-reads it before every start of the managed process, so a warm or cold restart of
+  the entity uses the current file (see the workspace `docs/supervision-and-process-management.md`).
 
 ### Operator View Definition
 

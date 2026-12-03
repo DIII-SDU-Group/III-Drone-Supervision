@@ -693,3 +693,26 @@ def test_profile_validation_rejects_a_required_entity_on_an_optional_one():
 
     with pytest.raises(ValueError, match="Required entity 'mission_executor' depends on optional entity 'pl_mapper'"):
         system_spec_module._validate_profile(profile)
+
+
+def test_node_management_config_is_always_the_installed_copy(tmp_path, monkeypatch):
+    # One authoritative path on every host: the installed share copy (a symlink
+    # to src/ in a --symlink-install build, a deployed copy on the Pi). Neither
+    # the source tree nor NODE_MANAGEMENT_CONFIG_DIR may shadow it.
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "cable_camera.yaml").write_text("node_name: shadow\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    (workspace / "src" / "III-Drone-Supervision" / "node_management_config").mkdir(parents=True)
+    (workspace / "src" / "III-Drone-Supervision" / "node_management_config" / "cable_camera.yaml").write_text(
+        "node_name: source\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("NODE_MANAGEMENT_CONFIG_DIR", str(override))
+    monkeypatch.setenv("WORKSPACE_DIR", str(workspace))
+    monkeypatch.setattr(
+        system_spec_module, "get_package_share_directory", lambda package: f"/install/share/{package}"
+    )
+
+    assert system_spec_module.resolve_node_management_config("cable_camera.yaml") == (
+        "/install/share/iii_drone_supervision/node_management_config/cable_camera.yaml"
+    )

@@ -215,18 +215,16 @@ def resolve_ros_params_file(profile_name: str) -> str:
 
 
 def resolve_node_management_config(filename: str) -> str:
-    config_dir = os.environ.get("NODE_MANAGEMENT_CONFIG_DIR")
-    if config_dir:
-        configured = Path(config_dir).expanduser() / filename
-        if configured.exists():
-            return str(configured)
+    """The installed copy of a node-management file: the one authoritative path.
 
-    workspace_root = _workspace_root_from_env()
-    if workspace_root is not None:
-        source_copy = workspace_root / "src" / "III-Drone-Supervision" / "node_management_config" / filename
-        if source_copy.exists():
-            return str(source_copy)
-
+    ``share/iii_drone_supervision/node_management_config/`` is what every host
+    runs from. On the Pi, ``iii deploy dev --build`` installs it (a copy); in a
+    ``--symlink-install`` development build it links to the source file, so an
+    edit in ``src/`` is live there too (a new file needs a build to be
+    installed). The source tree and ``NODE_MANAGEMENT_CONFIG_DIR`` are no longer
+    consulted: they made the workstation read ``src/`` while the Pi read
+    ``install/``. The wrapper re-reads this file on every start of its process.
+    """
     package_share = Path(get_package_share_directory("iii_drone_supervision"))
     return str(package_share / "node_management_config" / filename)
 

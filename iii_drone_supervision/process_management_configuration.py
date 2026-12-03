@@ -2,6 +2,10 @@
 
 This module turns YAML process-management files into strongly validated Python
 objects that supervision and managed-process wrappers can rely on at runtime.
+
+A configuration object is a snapshot of its file at load time. The managed node
+wrapper loads a fresh snapshot before every start of its managed process, so an
+edited file takes effect on the next warm or cold restart of the entity.
 """
 
 #########################################################################
@@ -42,6 +46,8 @@ class ProcessManagementConfiguration:
         self,
         process_management_configuration_file: str
     ) -> None:
+        self._path = str(process_management_configuration_file)
+
         with open(process_management_configuration_file, "r") as file:
             self.process_management_configuration = yaml.safe_load(file)
             
@@ -84,6 +90,36 @@ class ProcessManagementConfiguration:
         if self._process_stop_timeout and self._process_stop_timeout < self._process_monitor_period * 2:
             raise ValueError("Process stop timeout must be at least twice the process monitor period.")
         
+    @property
+    def path(self) -> str:
+        """The file this snapshot was loaded from."""
+        return self._path
+
+    def changed_fields(
+        self,
+        other: "ProcessManagementConfiguration"
+    ) -> list[str]:
+        """Names of the runtime-relevant fields that differ from ``other``.
+
+        Values are compared after ``${...}`` expansion, so a changed
+        environment shows up the same way as a changed file.
+        """
+        fields = (
+            "node_name",
+            "node_namespace",
+            "log_level",
+            "command",
+            "working_directory",
+            "process_monitor_command",
+            "process_monitor_period",
+            "process_start_timeout",
+            "process_stop_timeout",
+        )
+        return [
+            field for field in fields
+            if getattr(self, field) != getattr(other, field)
+        ]
+
     @property
     def node_name(self) -> str:
         return self._node_name
