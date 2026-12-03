@@ -233,7 +233,8 @@ def test_a_download_request_pulls_the_flights_logs_under_the_arming_lock(rig):
     assert request["total"] == 2 and request["done"] == 2
     assert [item["state"] for item in request["files"]] == ["pulled", "pulled"]
     assert rig.downloaded_ids() == [1, 2]
-    assert rig.lock.calls == ["engage", "release"] or rig.lock.calls[:2] == ["engage", "release"]
+    # Released before the request reported done: a client that sees it done may arm at once.
+    assert rig.lock.calls[:2] == ["engage", "release"]
     assert wait_until(lambda: not rig.status()["blocking"])
     assert rig.pulled("2026-12-02_10-10-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_10-10-00Z.ulg"]
     assert [entry["state"] for entry in rig.logs(f1)] == ["pulled", "pulled"]

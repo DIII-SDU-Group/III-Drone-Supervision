@@ -1334,6 +1334,11 @@ class Px4LogDownloader:
                 self._mark_file(index, "failed", str(exc))
                 continue
             self._mark_file(index, "pulled", file=final)
+        if not self._drains:
+            # Arming is allowed again before the request reports its end: a
+            # client that sees it finished (``iii flight-data pull`` ends) may
+            # arm at once.
+            self._release_lock()
         with self._lock:
             request_files = list((self._request or {}).get("files") or [])
         failed = [item for item in request_files if item.get("state") != "pulled"]
