@@ -481,6 +481,9 @@ def test_a_download_request_names_the_closed_flights_with_logs_on_px4(tmp_path):
     harness.step(armed=True)
     harness.step(armed=False)
     second = harness.record()
+    # Cut a moment ago, its PX4 log not listed yet: still requested (the download lists PX4 first).
+    assert harness.controller.request_px4_download([first.id])["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [first.id])
     first_record = FlightRecord.attach(first.path)
     first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4", listed="2026-12-02T14:02:12Z")
 

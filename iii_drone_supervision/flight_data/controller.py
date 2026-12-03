@@ -808,11 +808,17 @@ class FlightDataController:
             if unknown:
                 return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
                         "error": f"no flight {', '.join(unknown)} on this host"}
-        from .px4_logs import waiting_logs
+        from .px4_logs import flight_px4_logs, waiting_logs
+
+        def wants(span: Any) -> bool:
+            if waiting_logs(span.path):
+                return True
+            # Cut moments ago: the disarm closed a PX4 log the listing has not
+            # noted yet; the download lists PX4 first and takes it.
+            return span.end_reason == "cut" and not flight_px4_logs(span.path)
 
         open_id = self._record.id if self._record is not None else None
-        chosen = [flight_id for flight_id in wanted
-                  if flight_id != open_id and waiting_logs(known[flight_id].path)]
+        chosen = [flight_id for flight_id in wanted if flight_id != open_id and wants(known[flight_id])]
         if not chosen:
             return {"ok": True, "request": None, "detail": "no PX4 log of these flights is still on PX4"}
         return downloader.request_download(chosen)
