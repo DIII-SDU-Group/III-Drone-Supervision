@@ -2,7 +2,18 @@ node_name: "cable_camera_manager"
 node_namespace: "managed_nodes"
 log_level: "debug"
 
-command: "ros2 run usb_cam usb_cam_node_exe --ros-args -r __ns:=/sensor/cable_camera -r __node:=usb_cam --params-file ${III_SYSTEM_PARAMETER_FILE:?III_SYSTEM_PARAMETER_FILE not set} --disable-external-lib-logs"
+# usb_cam resolves a symlinked video_device relative to /dev, so the hardware
+# role link /dev/iii/cable-camera -> ../video0 became /dev/../video0 and the
+# driver exited (2026-12-03). The command writes the resolved device into a
+# node-specific parameter file loaded after the system's (a plain -p loses to
+# the system file's node-specific entry); the role link stays the source of
+# truth. It runs in bash; ${...} is expanded when this file is loaded.
+command: >-
+  printf '/sensor/cable_camera/usb_cam:\n  ros__parameters:\n    video_device: "%s"\n'
+  "$(readlink -f /dev/iii/cable-camera)" > /tmp/iii-cable-camera-device.yaml &&
+  exec ros2 run usb_cam usb_cam_node_exe --ros-args -r __ns:=/sensor/cable_camera -r __node:=usb_cam
+  --params-file ${III_SYSTEM_PARAMETER_FILE:?III_SYSTEM_PARAMETER_FILE not set}
+  --params-file /tmp/iii-cable-camera-device.yaml --disable-external-lib-logs
 working_directory: "$HOME"
 
 process_monitor_command: 

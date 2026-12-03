@@ -500,7 +500,23 @@ def test_wrapped_ros2_run_commands_disable_ros_file_logging():
     config_dir = Path(system_spec_module.__file__).resolve().parents[1] / "node_management_config"
     for name in ("custom_operation.yaml", "cable_camera.yaml"):
         command = yaml.safe_load((config_dir / name).read_text(encoding="utf-8"))["command"]
-        assert command.startswith("ros2 run ") and "--disable-external-lib-logs" in command
+        # cable_camera prepares its device parameter file first, then execs ros2 run.
+        assert (command.startswith("ros2 run ") or " && exec ros2 run " in command), name
+        assert command.rstrip().endswith("--disable-external-lib-logs"), name
+
+
+def test_cable_camera_gets_the_resolved_device_in_a_node_specific_file():
+    import yaml
+
+    config_dir = Path(system_spec_module.__file__).resolve().parents[1] / "node_management_config"
+    command = yaml.safe_load((config_dir / "cable_camera.yaml").read_text(encoding="utf-8"))["command"]
+    # usb_cam mis-resolves the /dev/iii/cable-camera symlink; the resolved path
+    # goes into a parameter file for its node, loaded after the system file.
+    assert "readlink -f /dev/iii/cable-camera" in command
+    assert command.index("--params-file ${III_SYSTEM_PARAMETER_FILE") < command.index(
+        "--params-file /tmp/iii-cable-camera-device.yaml"
+    )
+    assert "/sensor/cable_camera/usb_cam:" in command and "-r __node:=usb_cam" in command
 
 
 @pytest.mark.parametrize("profile_name", _PROFILES)
