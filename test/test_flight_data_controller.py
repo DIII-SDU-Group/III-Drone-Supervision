@@ -84,6 +84,10 @@ class FakeDownloader:
     def request_listing(self, reason="cut"):
         self.calls.append(("request_listing", reason))
 
+    def list_unless_listed(self, reason):
+        self.calls.append(("list_unless_listed", reason))
+        return True
+
     def request_download(self, flight_ids):
         self.calls.append(("request_download", list(flight_ids)))
         return {"ok": True, "request": {"id": "1", "flights": list(flight_ids), "state": "queued"}}
@@ -567,6 +571,13 @@ def test_px4_log_events_land_in_their_flight(tmp_path):
         flight_yaml(flight.path)["px4_logs"]
     # A log no flight claims has no record to write.
     on_event("px4_log_pulled", None, {"file": "y.ulg", "size": 1})
+    # A listing's outcome is noted in the open flight.
+    on_event("px4_log_listing", None, {"reason": "the PX4 link connected", "result": "listed", "tries": 3,
+                                       "logs": 2, "new": 1})
+    on_event("px4_sd_card", None, {"reason": "start", "result": "failed", "tries": 5, "error": "no SD card"})
+    timeline = read_timeline(flight.path / layout.TIMELINE_FILE)
+    assert [e["event"] for e in timeline][-2:] == ["px4_log_listing", "px4_sd_card"]
+    assert timeline[-2]["tries"] == 3 and timeline[-2]["result"] == "listed"
 
 
 def test_px4_clock_events_go_into_the_open_flight(tmp_path):

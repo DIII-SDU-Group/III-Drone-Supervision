@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import time
 
 import pytest
 
@@ -172,6 +173,47 @@ def test_checks_soon_after_connecting_then_periodically(link):
         assert wait_until(lambda: any(c.startswith("date -u -s") for c in link.system.vehicle.shell_sent), 3)
         count = link.system.vehicle.shell_sent.count("date -u")
         assert wait_until(lambda: link.system.vehicle.shell_sent.count("date -u") > count, 3)
+    finally:
+        keeper.stop()
+
+
+def test_a_failed_check_is_tried_again_soon_while_disarmed(link):
+    vehicle = link.system.vehicle
+    vehicle.clock_offset = -3600.0
+    vehicle.fail_shell_times = 2  # PX4's shell not answering yet (just rebooted)
+    keeper = _keeper(link, first_check_s=0.05, check_interval_s=30.0, poll_s=0.01, check_retry_s=(0.05, 0.05, 0.05))
+    keeper.start()
+    try:
+        # Well before the 30 s interval.
+        assert wait_until(lambda: any(c.startswith("date -u -s") for c in vehicle.shell_sent), 3)
+        assert vehicle.shell_sent.count("date -u") >= 3
+    finally:
+        keeper.stop()
+
+
+def test_a_failed_check_waits_for_the_interval_while_armed_or_after_its_tries(link):
+    vehicle = link.system.vehicle
+    vehicle.armed = True
+    assert wait_until(lambda: link.telemetry().armed is True)
+    vehicle.fail_shell_times = 100
+    keeper = _keeper(link, first_check_s=0.05, check_interval_s=30.0, poll_s=0.01, check_retry_s=(0.05, 0.05, 0.05))
+    keeper.start()
+    try:
+        assert wait_until(lambda: vehicle.shell_sent.count("date -u") == 1, 3)
+        time.sleep(0.4)
+        assert vehicle.shell_sent.count("date -u") == 1
+    finally:
+        keeper.stop()
+
+    vehicle.armed = False
+    assert wait_until(lambda: link.telemetry().armed is False)
+    vehicle.shell_sent.clear()
+    keeper = _keeper(link, first_check_s=0.05, check_interval_s=30.0, poll_s=0.01, check_retry_s=(0.05, 0.05, 0.05))
+    keeper.start()
+    try:
+        assert wait_until(lambda: vehicle.shell_sent.count("date -u") == 4, 3)
+        time.sleep(0.4)
+        assert vehicle.shell_sent.count("date -u") == 4  # 4 tries, then the 30 s rhythm
     finally:
         keeper.stop()
 

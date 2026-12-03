@@ -32,7 +32,8 @@ system daemon:
   landed, no mission or custom operation is active, no PX4 log downloads, no
   lifecycle command runs and III's flight stack is stopped; sent through the
   PX4 link and followed until PX4's parameters answer again, with
-  ``px4_reboot`` events in the open flight and a clock check after it;
+  ``px4_reboot`` events in the open flight, then PX4's logs listed (unless
+  the listing when the link returned succeeded) and a clock check;
 - the onboard clock: a flight opened while chrony has not synchronized the
   clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
   is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
@@ -104,8 +105,11 @@ CLOCK_REFERENCE = "clock_reference"
 # its bag from before a clock step is dropped.
 QUIET_EVENTS = frozenset({
     "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
-    "clock_unsynchronized", "clock_synchronized", "px4_clock_set",
+    "clock_unsynchronized", "clock_synchronized", "px4_clock_set", "px4_log_listing", "px4_sd_card",
 })
+# The PX4 log downloader's events about PX4 rather than one log: noted in the
+# open flight.
+OPEN_FLIGHT_PX4_EVENTS = frozenset({"px4_log_listing", "px4_sd_card"})
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 # <profile>/current: a link to the open flight, for followers across cuts.
 CURRENT_LINK = "current"
@@ -828,7 +832,9 @@ class FlightDataController:
 
     def _on_px4_log_event(self, name: str, flight_id: str | None, fields: dict) -> None:
         try:
-            record = self._record_by_id(flight_id)
+            # A listing's or SD card read's outcome goes to the open flight.
+            record = self._record if flight_id is None and name in OPEN_FLIGHT_PX4_EVENTS else (
+                self._record_by_id(flight_id))
         except Exception:
             record = None
         if record is None:
@@ -1106,7 +1112,13 @@ class FlightDataController:
         self.event(name, **fields)
 
     def _after_reboot(self) -> dict | None:
-        """PX4 is back: the clock keeper checks (and sets) PX4's clock at once."""
+        """PX4 is back: its logs are listed (unless already) and its clock checked at once."""
+        downloader = self._downloader
+        if downloader is not None:
+            # The listing when the link returned may have failed while PX4's
+            # logger came up; its tries may be used up by now.
+            self._guard("listing PX4's logs after the reboot", downloader.list_unless_listed,
+                        "the flight controller rebooted")
         keeper = self._keeper
         if keeper is None or not getattr(keeper, "enabled", False):
             return {"source": "not managed", "detail": "this profile's PX4 keeps its own clock"}

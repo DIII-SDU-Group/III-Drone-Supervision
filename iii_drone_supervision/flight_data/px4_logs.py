@@ -22,6 +22,19 @@ flight then lists it as ``on_px4``):
 - a log a flight lists as ``on_px4`` that PX4 no longer lists (PX4 rotated it
   away, or the SD card was wiped) is ``missing`` (``px4_log_missing``).
 
+A listing that fails (right after a reboot PX4's logger and SD card may not
+answer yet; a MAVLink timeout) is tried again after ``LISTING_RETRY_SECONDS``
+(5 tries over about 30 s) on the worker's own schedule: nothing waits for it
+and the PX4 link's lock is not held between tries. No try runs while the gate
+is closed (armed, link down, clock untrusted); the tries resume once it opens.
+A new listing request (a cut, the link connecting again) starts afresh. The
+outcome goes on the open flight's timeline (``px4_log_listing``); a listing
+that never succeeded is one error (``status()['last_error']``) and waits for
+the next request. ``list_unless_listed(reason)`` (after a planned reboot)
+lists unless a listing succeeded since the link last connected or one is
+under way. An SD card read that fails is tried again the same way
+(``px4_sd_card``).
+
 Each listing also reads PX4's log rotation (``SDLOG_DIRS_MAX`` and the SD
 card's free space through ``STORAGE_INFORMATION``): PX4's logger deletes its
 oldest log folders (one per UTC day) at boot while there are more than
@@ -71,7 +84,11 @@ Rules (findings of the earlier downloaders, kept):
 - failures are recorded and reported and never end the PX4 link.
 
 Events (``on_event(name, flight_id, fields)``; ``file`` is relative to the
-flight's ``px4/`` folder): ``px4_log_listed`` (``file``, ``size``,
+flight's ``px4/`` folder; a ``flight_id`` of None is the open flight):
+``px4_log_listing`` (``reason``, ``result`` ``listed`` or ``failed``,
+``tries``, ``logs``, ``new``, ``sd_card_error`` or ``error``),
+``px4_sd_card`` (``reason``, ``result`` ``read`` or ``failed``, ``tries``,
+``error``; only after a failed SD card read), ``px4_log_listed`` (``file``, ``size``,
 ``listed``), ``px4_log_missing`` (``file``, ``size``),
 ``px4_log_download_started`` (``file``, ``size``), ``px4_log_pulled``
 (``file``, ``size``, ``seconds``, ``downloaded_as``),
@@ -110,6 +127,9 @@ STABLE_SECONDS = 3.0
 STABLE_CHECKS = 10
 POLL_SECONDS = 0.5
 LIST_TIMEOUT_SECONDS = 30.0
+# A failed listing (or SD card read) is tried again after these delays: five
+# tries over about 30 s, then it waits for the next cut, link connect or pull.
+LISTING_RETRY_SECONDS = (2.0, 5.0, 8.0, 15.0)
 SD_CARD_TIMEOUT_SECONDS = 5.0
 # A download slower than this (the Pi's link does about 850 kB/s) has stalled.
 MIN_DOWNLOAD_RATE_BPS = 50_000.0
@@ -633,6 +653,26 @@ class _Target:
         return f"{UNDATED_DIRECTORY}/{self.path.name}" if parent.name == UNDATED_DIRECTORY else self.path.name
 
 
+@dataclass
+class _Retry:
+    """A listing (``kind`` "listing") or SD card read ("sd_card") tried again after a failure."""
+
+    kind: str
+    reason: str
+    tries: int = 0
+    due: float = 0.0  # monotonic time of the next try
+    error: str | None = None
+
+    @property
+    def what(self) -> str:
+        return "listing PX4's logs" if self.kind == "listing" else "reading PX4's SD card"
+
+
+def _describe(exc: BaseException) -> str:
+    text = str(exc)
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 class NoArmingLock:
     """No arming check to hold PX4 from arming: every download is refused."""
 
@@ -676,6 +716,7 @@ class Px4LogDownloader:
         stable_s: float = STABLE_SECONDS,
         stable_checks: int = STABLE_CHECKS,
         list_timeout_s: float = LIST_TIMEOUT_SECONDS,
+        listing_retry_s: Sequence[float] = LISTING_RETRY_SECONDS,
         drain_quiet_s: float = DRAIN_QUIET_SECONDS,
         drain_stall_s: float = DRAIN_STALL_SECONDS,
         min_download_rate_bps: float = MIN_DOWNLOAD_RATE_BPS,
@@ -696,6 +737,7 @@ class Px4LogDownloader:
         self._stable = stable_s
         self._stable_checks = max(1, stable_checks)
         self._list_timeout = list_timeout_s
+        self._retry_delays = tuple(float(delay) for delay in listing_retry_s)
         self._drain_quiet = drain_quiet_s
         self._drain_stall = drain_stall_s
         self._min_rate = min_download_rate_bps
@@ -729,6 +771,14 @@ class Px4LogDownloader:
         self._last_error: str | None = None
         self._lock_engaged = False
         self._was_connected = False
+        # The link's connection (``connected_since``) seen by the worker, and
+        # the one the last successful listing ran on.
+        self._connection: float | None = None
+        self._listed_connection: float | None = None
+        self._retry: _Retry | None = None  # a failed listing or SD card read due again
+        # The last listing (listed, still on PX4, newly noted): an SD card retry
+        # judges PX4's rotation on it.
+        self._last_listing: tuple[list, list, int] | None = None
         self._drains: list[_Drain] = []
 
     # -- lifecycle ---------------------------------------------------------------
@@ -758,6 +808,26 @@ class Px4LogDownloader:
         with self._lock:
             self._listing_owed = reason or "requested"
         self._wake.set()
+
+    def list_unless_listed(self, reason: str) -> bool:
+        """List PX4's logs unless a listing succeeded since the link last connected.
+
+        Nothing is requested while a listing is owed, running or due again
+        (its tries are under way). True when a listing was requested.
+        """
+        if not self.enabled:
+            return False
+        since = self._connected_since()
+        with self._lock:
+            if self._listing_owed is not None or self._state == "listing":
+                return False
+            if self._retry is not None and self._retry.kind == "listing":
+                return False
+            if since is not None and since == self._listed_connection:
+                return False
+            self._listing_owed = reason or "requested"
+        self._wake.set()
+        return True
 
     def request_download(self, flight_ids: Sequence[str]) -> dict:
         """Download the logs still on PX4 of ``flight_ids`` (in that order).
@@ -930,6 +1000,13 @@ class Px4LogDownloader:
 
     # -- internals: conditions -----------------------------------------------------------
 
+    def _connected_since(self) -> float | None:
+        getter = getattr(self._link, "connected_since", None)
+        try:
+            return getter() if callable(getter) else None
+        except Exception:
+            return None
+
     def _closed_state(self) -> tuple[str, str] | None:
         """Why PX4 may not be listed or downloaded from now, as (state, detail); None when allowed."""
         try:
@@ -1011,11 +1088,14 @@ class Px4LogDownloader:
             connected = bool(self._link.connected)
         except Exception:
             connected = False
-        if connected and not self._was_connected:
-            listing = listing or "the PX4 link connected"  # PX4 may have rebooted and rotated its logs
+        since = self._connected_since() if connected else None
+        if connected and (not self._was_connected or (since is not None and since != self._connection)):
+            # PX4 may have rebooted and rotated its logs (a short drop counts too).
+            listing = listing or "the PX4 link connected"
             with self._lock:
                 self._listing_owed = listing
         self._was_connected = connected
+        self._connection = since
         if self._drains:
             names = ", ".join(drain.path.name for drain in self._drains)
             self._set(
@@ -1036,24 +1116,93 @@ class Px4LogDownloader:
             self._release_lock_when_idle()
             return
         self._release_lock_when_idle()
-        if listing is not None:
-            with self._lock:
+        with self._lock:
+            retry = self._retry
+            if listing is not None:
                 if self._listing_owed == listing:
                     self._listing_owed = None
-            try:
-                self._listing_job(listing)
-            except _Interrupted as interrupted:
-                with self._lock:
-                    self._listing_owed = self._listing_owed or listing
-                self._set("idle", f"listing interrupted: {interrupted.reason}")
-                return
-            except Exception as exc:
-                self._fail(f"listing PX4's logs failed: {exc}")
-                self._set("idle", f"listing PX4's logs failed: {exc}")
-                return
-            self._set("idle", self._idle_detail())
+                # A new listing starts afresh (it reads the SD card too).
+                retry = self._retry = None
+            elif retry is not None and self._monotonic() >= retry.due:
+                self._retry = None
+            else:
+                retry = None
+        if listing is not None:
+            self._attempt(_Retry("listing", listing))
+        elif retry is not None:
+            self._attempt(retry)
         elif self._state not in ("idle",):
             self._set("idle", self._idle_detail())
+
+    def _attempt(self, retry: _Retry) -> None:
+        """One try of a listing or SD card read; a failure is tried again later, never here."""
+        retry.tries += 1
+        try:
+            if retry.kind == "listing":
+                self._listing_job(retry.reason)
+            else:
+                self._sd_card_job()
+        except _Interrupted as interrupted:
+            # Not a failed try: the gate closed (armed, link lost, ...); tried
+            # again as soon as it opens, unless a new request comes first.
+            retry.tries -= 1
+            retry.due = 0.0
+            with self._lock:
+                if self._listing_owed is None and self._retry is None:
+                    self._retry = retry
+            self._set("idle", f"{retry.what} interrupted: {interrupted.reason}")
+            return
+        except Exception as exc:
+            self._failed_try(retry, _describe(exc))
+            return
+        self._succeeded(retry)
+
+    def _failed_try(self, retry: _Retry, error: str) -> None:
+        total = len(self._retry_delays) + 1
+        retry.error = error
+        if retry.tries < total:
+            delay = self._retry_delays[retry.tries - 1]
+            retry.due = self._monotonic() + delay
+            with self._lock:
+                if self._listing_owed is None and self._retry is None:
+                    self._retry = retry
+            print(f"[px4_logs] {retry.what} ({retry.reason}) failed, try {retry.tries}/{total}: {error}; "
+                  f"trying again in {delay:g} s", flush=True)
+            self._set("idle", f"{retry.what} failed (try {retry.tries}/{total}): {error}; "
+                              f"trying again in {delay:g} s")
+            return
+        print(f"[px4_logs] {retry.what} ({retry.reason}) failed after {retry.tries} tries: {error}; "
+              "tried again at the next cut, link connect or pull", flush=True)
+        fields = {"reason": retry.reason, "result": "failed", "tries": retry.tries, "error": error}
+        if retry.kind == "listing":
+            self._fail(f"listing PX4's logs failed after {retry.tries} tries: {error}")
+            self._emit("px4_log_listing", None, fields)
+            self._set("idle", f"listing PX4's logs failed after {retry.tries} tries: {error}")
+        else:
+            self._emit("px4_sd_card", None, fields)
+            self._set("idle", self._idle_detail())
+
+    def _succeeded(self, retry: _Retry) -> None:
+        on_try = f" on try {retry.tries}" if retry.tries > 1 else ""
+        if retry.kind == "sd_card":
+            print(f"[px4_logs] PX4's SD card read ({retry.reason}){on_try}", flush=True)
+            self._emit("px4_sd_card", None, {"reason": retry.reason, "result": "read", "tries": retry.tries})
+            self._set("idle", self._idle_detail())
+            return
+        with self._lock:
+            sd_error = (self._sd_card or {}).get("error") if self._sd_card_reader is not None else None
+        listed, _still, new = self._last_listing or ([], [], 0)
+        print(f"[px4_logs] PX4's logs listed ({retry.reason}){on_try}: {len(listed)} on PX4, {new} new"
+              + (f"; SD card: {sd_error}" if sd_error else ""), flush=True)
+        fields: dict[str, Any] = {"reason": retry.reason, "result": "listed", "tries": retry.tries,
+                                  "logs": len(listed), "new": new}
+        if sd_error:
+            fields["sd_card_error"] = sd_error
+        self._emit("px4_log_listing", None, fields)
+        self._set("idle", self._idle_detail())
+        if sd_error:
+            # The listing's own read was the first try.
+            self._failed_try(_Retry("sd_card", retry.reason, tries=1), sd_error)
 
     def _release_lock_when_idle(self) -> None:
         with self._lock:
@@ -1214,7 +1363,7 @@ class Px4LogDownloader:
         spans = flight_spans(self._flights())
         known, waiting = self._known(spans)
         listed_keys = {(entry.file_name, entry.size) for entry in listed}
-        unattributed = 0
+        unattributed = new = 0
         for entry in sorted(closed, key=chronological):
             if (entry.file_name, entry.size) in known:
                 continue
@@ -1225,6 +1374,7 @@ class Px4LogDownloader:
             fields = {"file": entry.file_name, "size": entry.size,
                       "listed": entry.when.strftime("%Y-%m-%dT%H:%M:%SZ") if entry.when else None}
             self._emit("px4_log_listed", span.id, fields)
+            new += 1
             waiting.append((span.id, {**fields, "state": ON_PX4}))
         still = []
         for flight_id, entry in waiting:
@@ -1236,7 +1386,22 @@ class Px4LogDownloader:
         missing = sum(
             1 for span in spans for entry in flight_px4_logs(span.path) if entry.get("state") == MISSING
         )
-        sd_card = self._read_sd_card()
+        listed_list = list(listed)
+        self._last_listing = (listed_list, still, new)
+        with self._lock:
+            self._summary = {
+                "pending_count": len(still),
+                "pending_bytes": sum(int(entry.get("size") or 0) for _, entry in still),
+                "missing_count": missing,
+                "unattributed_count": unattributed,
+            }
+            self._last_listed_at = self._now_iso()
+            self._listed_connection = self._connection
+        self._apply_sd_card(self._read_sd_card(), listed_list, still)
+        return listed
+
+    def _apply_sd_card(self, sd_card: dict | None, listed: list, still: list) -> None:
+        """PX4's SD card and the logs its rotation may delete."""
         at_risk, warning = rotation_risk(
             listed,
             still,
@@ -1245,19 +1410,22 @@ class Px4LogDownloader:
             total_bytes=(sd_card or {}).get("total_bytes"),
         )
         with self._lock:
-            self._summary = {
-                "pending_count": len(still),
-                "pending_bytes": sum(int(entry.get("size") or 0) for _, entry in still),
-                "missing_count": missing,
-                "unattributed_count": unattributed,
-            }
             if sd_card is not None:
                 self._sd_card = {**sd_card, "log_count": len(listed),
                                  "listed_bytes": sum(entry.size for entry in listed)}
             self._at_risk = at_risk
             self._warning = warning
-            self._last_listed_at = self._now_iso()
-        return listed
+
+    def _sd_card_job(self) -> None:
+        """Read PX4's SD card again (a failed read after a listing); raise while it fails."""
+        self._check()
+        if self._sd_card_reader is None or self._last_listing is None:
+            return
+        listed, still, _new = self._last_listing
+        sd_card = self._read_sd_card()
+        self._apply_sd_card(sd_card, listed, still)
+        if sd_card is not None and sd_card.get("error"):
+            raise RuntimeError(sd_card["error"])
 
     def _read_sd_card(self) -> dict | None:
         if self._sd_card_reader is None:

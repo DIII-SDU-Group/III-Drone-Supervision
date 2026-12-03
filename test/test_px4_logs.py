@@ -107,6 +107,7 @@ class Rig:
             drain_quiet_s=0.1,
             drain_stall_s=0.5,
             sd_card=None,
+            listing_retry_s=(0.05, 0.05, 0.05, 0.05),
         )
         options.update(kwargs)
         self.downloader = Px4LogDownloader(
@@ -450,6 +451,123 @@ def test_a_failing_listing_never_blocks(rig):
     assert rig.status()["blocking"] is False
 
 
+def _outcomes(rig, name="px4_log_listing"):
+    return [fields for event, flight_id, fields in rig.events if event == name and flight_id is None]
+
+
+def test_a_failed_listing_is_tried_again_until_it_succeeds(rig):
+    # Right after a PX4 reboot its logger and SD card may not answer yet.
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    rig.vehicle.fail_list_times = 2
+    rig.start()
+    assert wait_until(lambda: _outcomes(rig), 5)
+    assert _outcomes(rig) == [{"reason": "start", "result": "listed", "tries": 3, "logs": 1, "new": 1}]
+    assert [(e[1], e[2]["file"]) for e in rig.events if e[0] == "px4_log_listed"] == [
+        (f1.id, "2026-12-02_10-05-00Z.ulg")
+    ]
+    assert rig.logs(f1)[0]["state"] == "on_px4"
+    assert rig.status()["last_error"] is None and rig.status()["pending_count"] == 1
+    calls = rig.vehicle.list_calls
+    time.sleep(0.3)
+    assert rig.vehicle.list_calls == calls  # nothing more once listed
+
+
+def test_a_listing_that_keeps_failing_is_one_error_without_a_busy_loop(rig):
+    rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.fail_list = True
+    rig.start()
+    assert wait_until(lambda: _outcomes(rig), 5)
+    assert rig.vehicle.list_calls == 5
+    [failed] = _outcomes(rig)
+    assert failed["result"] == "failed" and failed["tries"] == 5 and failed["reason"] == "start"
+    assert "LOG_REQUEST_LIST timed out" in failed["error"]
+    assert "after 5 tries" in rig.status()["last_error"]
+    assert "failed after 5 tries" in rig.status()["detail"]
+    time.sleep(0.4)
+    assert rig.vehicle.list_calls == 5 and len(_outcomes(rig)) == 1
+    # The next cut starts afresh.
+    rig.vehicle.fail_list = False
+    rig.downloader.request_listing("flight f1 ended")
+    assert wait_until(lambda: len(_outcomes(rig)) == 2, 5)
+    assert _outcomes(rig)[1]["result"] == "listed" and _outcomes(rig)[1]["tries"] == 1
+
+
+def test_no_listing_is_tried_again_while_armed(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    rig.vehicle.fail_list_times = 1
+    rig.start(listing_retry_s=(0.2, 0.2, 0.2, 0.2))
+    assert wait_until(lambda: rig.vehicle.list_calls == 1, 5, 0.001)
+    rig.vehicle.armed = True
+    rig.gate_open = False
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_disarm")
+    time.sleep(0.6)
+    assert rig.vehicle.list_calls == 1 and _outcomes(rig) == []
+    # Disarmed again: the tries go on where they were.
+    rig.vehicle.armed = False
+    rig.gate_open = True
+    assert wait_until(lambda: _outcomes(rig), 5)
+    assert _outcomes(rig) == [{"reason": "start", "result": "listed", "tries": 2, "logs": 1, "new": 1}]
+    assert rig.logs(f1)[0]["state"] == "on_px4"
+
+
+def test_the_listing_when_the_link_returns_is_tried_again(rig):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    downloader = rig.start()
+    assert wait_until(lambda: _outcomes(rig), 5)
+    assert downloader.list_unless_listed("the flight controller rebooted") is False  # listed on this connection
+
+    # PX4 reboots: a new boot log, and its logger answers only after a while.
+    rig.vehicle.fail_list_times = 2
+    rig.vehicle.connected = False
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_link")
+    rig.vehicle.add_entry(2, "2026-12-02T10:20:00Z", 7000)
+    rig.vehicle.connected = True
+    assert wait_until(lambda: len(_outcomes(rig)) == 2, 5)
+    assert _outcomes(rig)[1] == {"reason": "the PX4 link connected", "result": "listed", "tries": 3,
+                                 "logs": 2, "new": 1}
+    assert [entry["file"] for entry in rig.logs(f1)] == ["2026-12-02_10-05-00Z.ulg", "2026-12-02_10-20-00Z.ulg"]
+    assert downloader.list_unless_listed("the flight controller rebooted") is False
+
+    # Once more, and every try fails: after the reboot it is listed afresh.
+    rig.vehicle.fail_list = True
+    rig.vehicle.connected = False
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_link")
+    rig.vehicle.connected = True
+    assert wait_until(lambda: len(_outcomes(rig)) == 3, 5)
+    assert _outcomes(rig)[2]["result"] == "failed"
+    rig.vehicle.fail_list = False
+    assert downloader.list_unless_listed("the flight controller rebooted") is True
+    assert wait_until(lambda: len(_outcomes(rig)) == 4, 5)
+    assert _outcomes(rig)[3] == {"reason": "the flight controller rebooted", "result": "listed", "tries": 1,
+                                 "logs": 2, "new": 0}
+
+
+def test_a_failed_sd_card_read_is_tried_again_without_listing_again(rig):
+    rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    reads = []
+
+    async def sd_card(system):
+        reads.append(time.monotonic())
+        if len(reads) <= 2:
+            return {"dirs_max": None, "free_bytes": None, "total_bytes": None, "error": "PX4 reports no SD card"}
+        return {"dirs_max": 0, "free_bytes": 10**9, "total_bytes": 2 * 10**9, "error": None}
+
+    rig.start(sd_card=sd_card)
+    assert wait_until(lambda: _outcomes(rig, "px4_sd_card"), 5)
+    assert _outcomes(rig) == [{"reason": "start", "result": "listed", "tries": 1, "logs": 1, "new": 1,
+                               "sd_card_error": "PX4 reports no SD card"}]
+    assert _outcomes(rig, "px4_sd_card") == [{"reason": "start", "result": "read", "tries": 3}]
+    sd = rig.status()["sd_card"]
+    assert sd["error"] is None and sd["free_bytes"] == 10**9 and sd["log_count"] == 1
+    calls = rig.vehicle.list_calls
+    time.sleep(0.3)
+    assert len(reads) == 3 and rig.vehicle.list_calls == calls
+
+
 def test_disabled():
     downloader = Px4LogDownloader(
         None, profile_root=lambda: "/nonexistent", flights=list, gate=lambda: True, enabled=False
@@ -533,7 +651,7 @@ def test_logs_pulled_under_the_listed_name_get_their_creation_name(rig):
 
     assert sorted(p.name for p in px4.iterdir()) == ["2026-12-02_10-17-58Z.ulg", "2026-12-02_10-18-59Z.ulg"]
     assert (undated / "log_id4_3000.ulg").exists()
-    assert rig.events == [
+    assert [e for e in rig.events if e[0] != "px4_log_listing"] == [
         ("px4_log_renamed", f1.id, {"file": "2026-12-02_10-17-58Z.ulg", "size": size,
                                     "renamed_from": "2026-12-02_10-18-59Z.ulg"}),
         ("px4_log_renamed", f1.id, {"file": "2026-12-02_10-18-59Z.ulg", "size": size,

@@ -25,8 +25,9 @@ right before it is sent:
 
 Once sent, ``Px4Rebooter`` follows it on its own thread: the link drops
 (PX4 stops sending heartbeats), PX4's heartbeat returns, PX4's parameters
-are readable through the link again. Then ``after_return`` runs (the clock
-keeper checks PX4's clock at once). ``status()`` follows the stages; the
+are readable through the link again. Then ``after_return`` runs (PX4's
+logs are listed unless the listing when the link returned succeeded, and the
+clock keeper checks PX4's clock at once). ``status()`` follows the stages; the
 open flight's timeline gets ``px4_reboot`` (sent), then
 ``px4_reboot_completed`` (``seconds``) or ``px4_reboot_failed`` (``error``),
 so the gap in the flight's PX4 data is explained. The cut policy reads a

@@ -300,6 +300,8 @@ def test_after_the_reboot_the_clock_keeper_checks_at_once(tmp_path):
     harness.controller._keeper = Keeper()
     clock = harness.controller._after_reboot()
     assert Keeper.checks == 1
+    # PX4's logs are listed again unless the listing when the link returned succeeded.
+    assert ("list_unless_listed", "the flight controller rebooted") in harness.downloader.calls
     assert clock["source"] == "onboard computer" and clock["last_set_at"] == "2026-12-02T14:03:00Z"
     harness.controller._keeper = SimpleNamespace(enabled=False)
     assert harness.controller._after_reboot()["source"] == "not managed"

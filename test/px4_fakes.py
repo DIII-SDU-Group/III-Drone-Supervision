@@ -32,6 +32,10 @@ class FakeVehicle:
         self.background_done: list[float] = []  # when a cancelled transfer finished
         self.list_calls = 0
         self.fail_list = False
+        # The next this many listings fail (PX4's logger still coming up).
+        self.fail_list_times = 0
+        # The next this many shell commands fail.
+        self.fail_shell_times = 0
         self.lock = threading.Lock()
         # Action.reboot: PX4 goes quiet for reboot_down_s, then answers
         # heartbeats, then parameters after param_delay_s more.
@@ -105,6 +109,9 @@ class _Shell:
     async def send(self, command: str) -> None:
         vehicle = self._vehicle
         vehicle.shell_sent.append(command)
+        if vehicle.fail_shell_times > 0:
+            vehicle.fail_shell_times -= 1
+            raise RuntimeError("SERIAL_CONTROL timed out")
         match = _SET.match(command)
         if match:
             month, day, hour, minute, second, year = match.groups()
@@ -133,6 +140,9 @@ class _LogFiles:
         vehicle = self._vehicle
         with vehicle.lock:
             vehicle.list_calls += 1
+            if vehicle.fail_list_times > 0:
+                vehicle.fail_list_times -= 1
+                raise RuntimeError("LOG_REQUEST_LIST timed out")
             if vehicle.fail_list:
                 raise RuntimeError("LOG_REQUEST_LIST timed out")
             return [SimpleNamespace(**vars(entry)) for entry in vehicle.entries]

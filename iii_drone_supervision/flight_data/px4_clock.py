@@ -26,7 +26,11 @@ Both sources are UTC. PX4 has no time zone: its clock, log names
 computer's clock and the flight data.
 
 It checks 5 s after the link connects and then every 30 s, on the
-``real`` and ``opti_track`` profiles only. After a flight controller reboot
+``real`` and ``opti_track`` profiles only. A check that cannot read PX4's
+time (right after a reboot PX4's shell may not answer yet) is tried again
+after ``CHECK_RETRY_SECONDS`` (4 tries over about 15 s) while disarmed, then
+the 30 s rhythm resumes; one log line per failed try and one when a retry
+succeeds. After a flight controller reboot
 (the link connects again) it checks at once (``iii px4 reboot`` calls
 ``check_now``) and a setting from before the reboot does not hold back a new
 one. Each check runs through
@@ -65,6 +69,9 @@ CHECK_TIMEOUT_SECONDS = 15.0
 # After setting the clock, wait this long before setting it again, so a
 # setting PX4 ignored cannot repeat every check.
 RETRY_AFTER_SET_SECONDS = 60.0
+# A check that could not read PX4's time is tried again after these delays
+# (while disarmed) before the regular interval resumes.
+CHECK_RETRY_SECONDS = (2.0, 5.0, 8.0)
 # GPS_RAW_INT fix types that carry UTC time.
 GPS_TIME_FIX_TYPES = {"FIX_2D", "FIX_3D", "FIX_DGPS", "RTK_FLOAT", "RTK_FIXED"}
 DEFAULT_ENABLED_PROFILES = ("real", "opti_track")
@@ -275,6 +282,7 @@ class Px4ClockKeeper:
         check_interval_s: float = CHECK_INTERVAL_SECONDS,
         first_check_s: float = FIRST_CHECK_SECONDS,
         poll_s: float = 0.5,
+        check_retry_s: tuple[float, ...] = CHECK_RETRY_SECONDS,
         shell_subscribe_s: float = SHELL_SUBSCRIBE_SECONDS,
         wall_clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
@@ -287,6 +295,7 @@ class Px4ClockKeeper:
         self._interval = check_interval_s
         self._first = min(first_check_s, check_interval_s)
         self._poll = poll_s
+        self._retry_delays = tuple(float(delay) for delay in check_retry_s)
         self._shell_subscribe = shell_subscribe_s
         self._wall = wall_clock
         self._monotonic = monotonic
@@ -294,6 +303,8 @@ class Px4ClockKeeper:
         self._sample: tuple[float, float] | None = None  # (offset, received monotonic)
         self._last_set: tuple[float, str, float] | None = None  # (monotonic, iso, offset)
         self._last_error: str | None = None
+        # Whether the last check read PX4's time.
+        self._read_ok = False
         self._decision = ClockDecision(False, "PX4's time has not been received")
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -370,6 +381,7 @@ class Px4ClockKeeper:
     def _loop(self) -> None:
         connected_since: float | None = None
         next_check: float | None = None
+        failures = 0
         while not self._stop.wait(self._poll):
             try:
                 since = self._link.connected_since()
@@ -377,16 +389,46 @@ class Px4ClockKeeper:
                 since = None
             if since is None:
                 connected_since = next_check = None
+                failures = 0
                 continue
             if since != connected_since:
                 connected_since = since
                 next_check = self._monotonic() + self._first
+                failures = 0
             if next_check is not None and self._monotonic() >= next_check:
-                next_check = self._monotonic() + self._interval
-                self.check_now()
+                next_check, failures = self._checked(failures)
+
+    def _checked(self, failures: int) -> tuple[float, int]:
+        """One scheduled check; the next check's time and the failed checks so far.
+
+        Once the quick tries are used up (or a check failed while armed), the
+        regular checks go on without quick tries or log lines until one
+        reads PX4's time or the link connects again.
+        """
+        self.check_now()
+        total = len(self._retry_delays) + 1
+        if self._read_ok:
+            if failures:
+                when = f"on try {failures + 1}" if failures < total else "again"
+                print(f"[px4_clock] PX4's clock read {when}", flush=True)
+            return self._monotonic() + self._interval, 0
+        if failures >= total:
+            return self._monotonic() + self._interval, failures
+        failures += 1
+        with self._lock:
+            error = self._last_error or "PX4's time was not read"
+        if failures < total and self._armed() is False:
+            delay = self._retry_delays[failures - 1]
+            print(f"[px4_clock] PX4 clock check failed, try {failures}/{total}: {error}; "
+                  f"trying again in {delay:g} s", flush=True)
+            return self._monotonic() + delay, failures
+        print(f"[px4_clock] PX4 clock check failed (try {failures}): {error}; "
+              f"checked every {self._interval:g} s from now", flush=True)
+        return self._monotonic() + self._interval, total
 
     def check_now(self) -> ClockDecision | None:
         """One check through the link; failures are recorded, never raised."""
+        self._read_ok = False
         try:
             return self._link.run(self._check, CHECK_TIMEOUT_SECONDS)
         except Exception as exc:  # the clock is secondary to everything else
@@ -426,7 +468,7 @@ class Px4ClockKeeper:
         shell = _ShellReader(system)
         await shell.start(self._shell_subscribe)
         try:
-            await self._read_px4_offset(system, shell)
+            self._read_ok = await self._read_px4_offset(system, shell) is not None
             decision = self.evaluate(self._armed())
             if decision.set_clock and decision.offset_seconds is not None:
                 await self._set_clock(system, decision.offset_seconds)
