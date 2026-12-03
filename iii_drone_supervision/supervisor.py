@@ -63,6 +63,10 @@ class Supervisor:
         self._max_threads: int = self._supervision_config['max_threads']
 
         self._managed_node_clients: dict[ManagedNodeClient] = {}
+
+        # Optional nodes (a mission capability) the last bringup left behind.
+        self._degraded_nodes: dict[str, dict[str, str]] = {}
+        self._degraded_nodes_lock = Lock()
         
         self._managed_node_transitions: list = self._expand_managed_node_transitions(self._managed_nodes_dict)
         self._leaf_keys: list = []
@@ -173,9 +177,20 @@ class Supervisor:
             wait_node_keys = select_nodes
         else:
             wait_node_keys = self._dependency_closure(select_nodes)
-        managed_nodes_ready, _ = self.wait_for_managed_nodes(node_keys=wait_node_keys)
+        managed_nodes_ready, missing_nodes = self.wait_for_managed_nodes(node_keys=wait_node_keys)
+        unavailable_nodes: list[str] = []
         if not managed_nodes_ready:
-            return False, []
+            # An optional node whose process never offers its lifecycle
+            # services degrades its capability; a required one fails the start.
+            optional = self._optional_node_keys()
+            if not missing_nodes or any(key not in optional for key in missing_nodes):
+                return False, []
+            unavailable_nodes = list(missing_nodes)
+            self._log_warn(
+                "Starting without optional nodes whose lifecycle services are unavailable: "
+                + ", ".join(sorted(unavailable_nodes)),
+                message_callback,
+            )
         
         success, started_nodes = self._manage_nodes(
             'bringup',
@@ -184,7 +199,8 @@ class Supervisor:
             select_nodes=select_nodes,
             remanage_nodes=restart_nodes,
             ignore_dependencies=ignore_dependencies,
-            keep_dependents_active=keep_dependents_active
+            keep_dependents_active=keep_dependents_active,
+            unavailable_nodes=unavailable_nodes,
         )
         
         if not success:
@@ -317,6 +333,39 @@ class Supervisor:
         managed_node_client = self._managed_node_clients.get(node_key)
         if managed_node_client is not None:
             managed_node_client.invalidate_state()
+
+    def _optional_node_keys(self) -> set[str]:
+        """Nodes that provide a mission capability (``optional`` in the config)."""
+        return {
+            key for key, node in self._managed_nodes_dict.items()
+            if isinstance(node, dict) and node.get("optional")
+        }
+
+    def _degraded_store(self) -> tuple[dict, Lock]:
+        store = getattr(self, "_degraded_nodes", None)
+        lock = getattr(self, "_degraded_nodes_lock", None)
+        if store is None or lock is None:
+            self._degraded_nodes = store = {}
+            self._degraded_nodes_lock = lock = Lock()
+        return store, lock
+
+    def degraded_nodes(self) -> dict[str, dict[str, str]]:
+        """Optional nodes the last bringup could not bring up, with the reason.
+
+        ``{key: {"capability": ..., "reason": ...}}``. A later bringup that
+        brings a node up removes it.
+        """
+        store, lock = self._degraded_store()
+        with lock:
+            return {key: dict(value) for key, value in store.items()}
+
+    def _transition_failure_reason(self, client, operation: str, transition: str) -> str:
+        verbs = {
+            'bringup': {'config': 'configure', 'active': 'activate'},
+            'bringdown': {'config': 'cleanup', 'active': 'deactivate'},
+        }
+        detail = getattr(client, "last_transition_failure", "") or "the transition failed"
+        return f"{verbs[operation][transition]} failed: {detail}"
 
     def cached_node_states(self) -> dict:
         """Return the last transition-verified state without ROS round trips."""
@@ -708,7 +757,8 @@ class Supervisor:
         select_nodes: list[str] = [],
         remanage_nodes: list[dict] = [],
         ignore_dependencies: bool = False,
-        keep_dependents_active: bool = False
+        keep_dependents_active: bool = False,
+        unavailable_nodes: list[str] = (),
     ) -> tuple[bool, list[dict]]:
         """
             General method for managing the state of the nodes.
@@ -717,6 +767,14 @@ class Supervisor:
             message_callback: Optional callback for logging messages
             select_nodes: List of nodes to select for the operation
             remanage_nodes: List of nodes to remanage
+            unavailable_nodes: optional nodes whose lifecycle services are
+                unavailable; a bringup skips them like a failed optional node
+
+            A bringup failure of an optional node (one that provides a mission
+            capability) does not fail the bringup: the node and the optional
+            nodes depending on it are skipped and recorded as degraded
+            (degraded_nodes()); the rest comes up. A required node that would
+            depend on a skipped one fails the bringup.
         """
         # Ensure valid operation and level inputs
         assert operation in ['bringup', 'bringdown'], "Invalid operation. Must be 'bringup' or 'bringdown'."
@@ -814,6 +872,18 @@ class Supervisor:
         # List to track errors
         errors = []
 
+        # Bringup only: optional nodes' failed or skipped transitions, by tree
+        # key, with the reason. They never become errors.
+        optional_keys = self._optional_node_keys() if operation == 'bringup' else set()
+        optional_failures: dict[str, str] = {}
+        for tree_key, tree_node in transition_tree.items():
+            if tree_node["key"] in unavailable_nodes and tree_node["key"] in optional_keys:
+                optional_failures[tree_key] = "lifecycle services are not available (the process is not running?)"
+                if tree_key in ready_tree_nodes:
+                    ready_tree_nodes.remove(tree_key)
+                if tree_key in waiting_tree_nodes:
+                    waiting_tree_nodes.remove(tree_key)
+
         # Locks for thread safety
         managed_tree_nodes_lock = Lock()
         errors_lock = Lock()
@@ -846,6 +916,15 @@ class Supervisor:
 
             nonlocal managed_tree_nodes
             nonlocal errors
+
+            def record_failure(message: str) -> None:
+                # The failure of an optional node is recorded, not an error.
+                if node_key in optional_keys:
+                    optional_failures[f"{node_key}_{transition}"] = self._transition_failure_reason(
+                        managed_node_client, operation, transition
+                    )
+                else:
+                    errors.append(message)
             
             success = False
             already_managed = False
@@ -860,7 +939,7 @@ class Supervisor:
                         success = True
                     else:
                         with errors_lock:
-                            errors.append(f"Failure on configuration of node {node_key}.")
+                            record_failure(f"Failure on configuration of node {node_key}.")
                 elif operation == 'bringdown':
                     if not managed_node_client.is_configured:
                         success = True
@@ -869,7 +948,7 @@ class Supervisor:
                         success = True
                     else:
                         with errors_lock:
-                            errors.append(f"Failure on cleanup of node {node_key}.")
+                            record_failure(f"Failure on cleanup of node {node_key}.")
             elif transition == 'active':
                 if operation == 'bringup':
                     if managed_node_client.is_active:
@@ -879,7 +958,7 @@ class Supervisor:
                         success = True
                     else:
                         with errors_lock:
-                            errors.append(f"Failure on activation of node {node_key}.")
+                            record_failure(f"Failure on activation of node {node_key}.")
                 elif operation == 'bringdown':
                     if not managed_node_client.is_active:
                         success = True
@@ -888,10 +967,10 @@ class Supervisor:
                         success = True
                     else:
                         with errors_lock:
-                            errors.append(f"Failure on deactivation of node {node_key}.")
+                            record_failure(f"Failure on deactivation of node {node_key}.")
             else:
                 with errors_lock:
-                    errors.append(f"Invalid transition: {transition}")
+                    record_failure(f"Invalid transition: {transition}")
             
             if success:
                 with managed_tree_nodes_lock:
@@ -915,12 +994,53 @@ class Supervisor:
                 )
                 
         failed = False
+
+        def propagate_optional_failures() -> bool:
+            """Skip waiting transitions that need a failed optional one.
+
+            Returns True when a required node would need one (an error)."""
+            changed = True
+            while changed:
+                changed = False
+                with errors_lock:
+                    failed_keys = dict(optional_failures)
+                for waiting_tree_key in waiting_tree_nodes.copy():
+                    dependencies = (
+                        self._transition_tree[waiting_tree_key]["depends_on"]
+                        if operation == 'bringup'
+                        else self._transition_tree[waiting_tree_key]["depends_by"]
+                    )
+                    blocking = next((dep for dep in dependencies if dep in failed_keys), None)
+                    if blocking is None:
+                        continue
+                    blocking_node = self._transition_tree[blocking]["key"]
+                    waiting_node = self._transition_tree[waiting_tree_key]["key"]
+                    waiting_tree_nodes.remove(waiting_tree_key)
+                    changed = True
+                    if waiting_node == blocking_node:
+                        reason = failed_keys[blocking]
+                    else:
+                        reason = f"not started: needs {blocking_node}, which did not come up ({failed_keys[blocking]})"
+                    if waiting_node in optional_keys:
+                        with errors_lock:
+                            optional_failures[waiting_tree_key] = reason
+                    else:
+                        with errors_lock:
+                            errors.append(
+                                f"Required node {waiting_node} needs optional node {blocking_node}, "
+                                f"which did not come up ({failed_keys[blocking]})."
+                            )
+            with errors_lock:
+                return len(errors) > 0
         
         while len(ready_tree_nodes) > 0 or len(waiting_tree_nodes) > 0:
             
             if failed:
                 break
             
+            if propagate_optional_failures():
+                break
+
             if len(threads) < self._max_threads:
                 ready_tree_nodes_copy = ready_tree_nodes.copy()
                 for tree_key in ready_tree_nodes_copy:
@@ -958,24 +1078,33 @@ class Supervisor:
                     
                 with managed_tree_nodes_lock:
                     started_tree_nodes_copy = started_tree_nodes.copy()
+                    with errors_lock:
+                        finished_keys = set(managed_tree_nodes) | set(optional_failures)
                     
-                    for managed_tree_key in managed_tree_nodes:
-                        if managed_tree_key in started_tree_nodes_copy:
+                    for finished_tree_key in finished_keys:
+                        if finished_tree_key in started_tree_nodes_copy:
                             one_finished = True
-                            started_tree_nodes.remove(managed_tree_key)
-                            threads[managed_tree_key].join()
-                            threads.pop(managed_tree_key)
+                            started_tree_nodes.remove(finished_tree_key)
+                            threads[finished_tree_key].join()
+                            threads.pop(finished_tree_key)
+
+                # Nothing is running (every ready transition was skipped):
+                # re-evaluate the waiting ones instead of waiting forever.
+                if not started_tree_nodes and not ready_tree_nodes:
+                    one_finished = True
                             
                 if one_finished:
+                    if propagate_optional_failures():
+                        failed = True
+                        break
+
                     waiting_tree_nodes_copy = waiting_tree_nodes.copy()
                     
                     for waiting_tree_key in waiting_tree_nodes_copy:
                         dependencies = self._transition_tree[waiting_tree_key]["depends_on"] if operation == 'bringup' else self._transition_tree[waiting_tree_key]["depends_by"]
-                        dependencies_cp = dependencies.copy()
-                        
-                        for dep_key in dependencies_cp:
-                            if dep_key not in transition_tree:
-                                dependencies.remove(dep_key)
+                        # Only the transitions of this operation count (a
+                        # filtered copy: the shared tree keeps its edges).
+                        dependencies = [dep_key for dep_key in dependencies if dep_key in transition_tree]
                         
                         if all(dependency in managed_tree_nodes for dependency in dependencies):
                             ready_tree_nodes.append(waiting_tree_key)
@@ -1001,6 +1130,9 @@ class Supervisor:
                 failed = True
             
         managed_nodes = self._evalaute_managed_tree_nodes(managed_tree_nodes)
+
+        if operation == 'bringup':
+            self._record_optional_failures(transition_tree, optional_failures, message_callback)
 
         if failed:
             message = f"Failed to {operation} system. Failure on the following nodes:"
@@ -1034,6 +1166,35 @@ class Supervisor:
 
         return True, managed_nodes
 
+    def _record_optional_failures(
+        self,
+        transition_tree: dict,
+        optional_failures: dict[str, str],
+        message_callback: Optional[callable] = None,
+    ) -> None:
+        """Update degraded_nodes() from one bringup's transitions."""
+        failed_nodes: dict[str, str] = {}
+        for tree_key, reason in optional_failures.items():
+            node_key = self._transition_tree[tree_key]["key"]
+            failed_nodes.setdefault(node_key, reason)
+        brought_up = {tree_node["key"] for tree_node in transition_tree.values()} - set(failed_nodes)
+        store, lock = self._degraded_store()
+        with lock:
+            for node_key in brought_up:
+                store.pop(node_key, None)
+            for node_key, reason in failed_nodes.items():
+                node = self._managed_nodes_dict.get(node_key, {})
+                store[node_key] = {
+                    "capability": str(node.get("capability", "")),
+                    "reason": reason,
+                }
+        if failed_nodes:
+            message = "Brought up without these optional nodes (their capabilities are unavailable):"
+            for node_key, reason in sorted(failed_nodes.items()):
+                capability = self._managed_nodes_dict.get(node_key, {}).get("capability", "")
+                message += f"\n\t{node_key} ({capability}): {reason}"
+            self._log_warn(message, message_callback)
+
     @staticmethod
     def validate_supervision_config(supervision_config: dict):
         """
@@ -1059,6 +1220,10 @@ class Supervisor:
             assert isinstance(node['node_name'], str), 'Key "node_name" must be a string.'
             assert 'node_namespace' in node, 'Key "namespace" not found in managed node configuration.'
             assert isinstance(node['node_namespace'], str), 'Key "node_namespace" must be a string.'
+            if "optional" in node:
+                assert isinstance(node["optional"], bool), 'Key "optional" must be a boolean.'
+            if "capability" in node:
+                assert isinstance(node["capability"], str), 'Key "capability" must be a string.'
             
             if "active_depend" in node:
                 for active_depend_key, active_depend_state in node["active_depend"].items():

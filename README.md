@@ -158,6 +158,8 @@ Profiles currently supported:
 
 Profile-specific differences are encoded as conditional entities and dependency overrides (lifecycle and service dependencies) inside the canonical system specification instead of separate top-level launch descriptions.
 
+**Optional capability entities.** Payload (`charger_gripper`), perception (`cable_camera`, `mmwave`, `sim_assets`, `hough_transformer`, `pl_dir_computer`, `pl_mapper`) and overview (`powerline_overview_provider`, `pylon_overview_provider`) entities carry a `capability` and are optional; control entities are required, and a required entity may not depend on an optional one. The mission executor depends only on `maneuver_controller` (which depends on `trajectory_generator` and `tf`), so missions, custom operations and III Mission come up without any peripheral. When an optional entity fails to configure or activate, or never offers its lifecycle services, the supervisor skips it and the optional entities that depend on it, records each with its capability and reason (`Supervisor.degraded_nodes()`), and the start succeeds. `iii system status`, the start result (`degraded_entities`), the runtime snapshot (`managed_nodes` label `degraded`) and `/supervision/system_health` (`SYSTEM_STATE_DEGRADED`, still `system_active`) report them; the next `iii system start` retries them. The executor receives the profile's optional lifecycle nodes as `capability_lifecycle_nodes` and refuses only the missions that need a capability that is down.
+
 ### 2. Process-wrapper configuration
 
 The package also carries:

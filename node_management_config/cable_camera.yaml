@@ -12,4 +12,8 @@ process_monitor_command:
     timeout_sec: 2
 
 process_monitor_period_sec: 10
-process_start_timeout_sec: 30
+# Below the supervisor's 30 s lifecycle request timeout: without a camera the
+# wrapper itself fails the activation (with the monitor reason in its log)
+# instead of racing the supervisor's timeout. The camera is optional
+# (perception); the start continues without it.
+process_start_timeout_sec: 20

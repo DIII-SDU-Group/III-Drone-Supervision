@@ -244,7 +244,10 @@ class ManagedNodeClient:
         """
         
         request = ChangeState.Request()
+        # Why the last requested transition failed, for status reporting.
+        self.last_transition_failure = ""
         if getattr(self, "_destroyed", False) or getattr(self, "change_state_client", None) is None:
+            self.last_transition_failure = "the lifecycle client is not available"
             return False
 
         request.transition.id = transition_id
@@ -261,10 +264,12 @@ class ManagedNodeClient:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Failed to check transition service of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
             )
+            self.last_transition_failure = f"the change_state service failed: {type(exc).__name__}: {exc}"
             return False
 
         if not service_ready:
             self.parent_node.get_logger().error(f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}", change_state server not responding.')
+            self.last_transition_failure = "the node's change_state service is not responding (is the process running?)"
             return False
         
         event = Event()
@@ -281,6 +286,7 @@ class ManagedNodeClient:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
             )
+            self.last_transition_failure = f"the transition request failed: {type(exc).__name__}: {exc}"
             self._is_transitioning = False
             return False
         
@@ -321,6 +327,9 @@ class ManagedNodeClient:
             if change_state_client is not None:
                 change_state_client.remove_pending_request(future)
             self._is_transitioning = False
+            self.last_transition_failure = (
+                f"no answer within {self._request_state_timeout_ms / 1000:.0f} s (the node may still be transitioning)"
+            )
             return False
         
         self._is_transitioning = False
@@ -329,6 +338,7 @@ class ManagedNodeClient:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Transition {transition_id} was rejected by node "{self.long_node_name}".'
             )
+            self.last_transition_failure = "the node returned FAILURE or ERROR (its log has the cause)"
         
         return result.success
 
@@ -374,6 +384,10 @@ class ManagedNodeClient:
 
     def _verify_state_after_transition(self, state_id: int) -> bool:
         state = self.refresh_state(timeout_ms=self._request_state_timeout_ms)
+        if state.id != state_id:
+            self.last_transition_failure = (
+                f"the node reported success but is {getattr(state, 'label', '') or state.id} afterwards"
+            )
         return state.id == state_id
 
     def _wait_for_state(
@@ -416,6 +430,9 @@ class ManagedNodeClient:
         """
 
         if not self._state.id == State.PRIMARY_STATE_UNCONFIGURED:
+            self.last_transition_failure = (
+                f"the node is {getattr(self._state, 'label', '') or self._state.id}, not Unconfigured"
+            )
             return False
         
         if not self._request_transition(Transition.TRANSITION_CONFIGURE):
@@ -436,6 +453,9 @@ class ManagedNodeClient:
         """
 
         if not self._state.id == State.PRIMARY_STATE_INACTIVE:
+            self.last_transition_failure = (
+                f"the node is {getattr(self._state, 'label', '') or self._state.id}, not Inactive"
+            )
             return False
         
         if not self._request_transition(Transition.TRANSITION_ACTIVATE):

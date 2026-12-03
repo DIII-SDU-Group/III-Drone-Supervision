@@ -20,8 +20,9 @@ from iii_drone_supervision.tmux_spec import get_tmux_session_spec
 
 _PROFILES = ("sim", "real", "opti_track", "hil")
 
-# The cable profiles' graphs as they were before opti_track got its own reduced
-# graph; they must not change with it.
+# The cable profiles' graphs. Since the capability fallback (2026-12-03) the
+# executor and the maneuver controller depend on control only; payload,
+# perception and overview entities are optional.
 _CABLE_PROFILE_GRAPHS = {
     "sim": {
         "entities": [
@@ -44,17 +45,11 @@ _CABLE_PROFILE_GRAPHS = {
             "hough_transformer": {"active_depend": {"sim_assets": "active", "tf": "active"}},
             "maneuver_controller": {
                 "config_depend": {"trajectory_generator": "active"},
-                "active_depend": {"pl_mapper": "active", "tf": "active", "trajectory_generator": "active"},
+                "active_depend": {"tf": "active", "trajectory_generator": "active"},
             },
-            "mission_executor": {
-                "config_depend": {
-                    "charger_gripper": "active",
-                    "maneuver_controller": "active",
-                    "pl_mapper": "active",
-                    "powerline_overview_provider": "active",
-                    "pylon_overview_provider": "active",
-                }
-            },
+            # Control only: payload, perception and overviews are optional
+            # (capabilities); missions that need them are refused without.
+            "mission_executor": {"config_depend": {"maneuver_controller": "active"}},
             "pl_dir_computer": {
                 "active_depend": {"hough_transformer": "active", "sim_assets": "active", "tf": "active"}
             },
@@ -87,17 +82,11 @@ _CABLE_PROFILE_GRAPHS = {
             "hough_transformer": {"active_depend": {"cable_camera": "active", "tf": "active"}},
             "maneuver_controller": {
                 "config_depend": {"trajectory_generator": "active"},
-                "active_depend": {"pl_mapper": "active", "tf": "active", "trajectory_generator": "active"},
+                "active_depend": {"tf": "active", "trajectory_generator": "active"},
             },
-            "mission_executor": {
-                "config_depend": {
-                    "charger_gripper": "active",
-                    "maneuver_controller": "active",
-                    "pl_mapper": "active",
-                    "powerline_overview_provider": "active",
-                    "pylon_overview_provider": "active",
-                }
-            },
+            # Control only: payload, perception and overviews are optional
+            # (capabilities); missions that need them are refused without.
+            "mission_executor": {"config_depend": {"maneuver_controller": "active"}},
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
             "pl_mapper": {
                 "config_depend": {"pl_dir_computer": "config"},
@@ -125,16 +114,11 @@ _CABLE_PROFILE_GRAPHS = {
             "hough_transformer": {"active_depend": {"tf": "active"}},
             "maneuver_controller": {
                 "config_depend": {"trajectory_generator": "active"},
-                "active_depend": {"pl_mapper": "active", "tf": "active", "trajectory_generator": "active"},
+                "active_depend": {"tf": "active", "trajectory_generator": "active"},
             },
-            "mission_executor": {
-                "config_depend": {
-                    "maneuver_controller": "active",
-                    "pl_mapper": "active",
-                    "powerline_overview_provider": "active",
-                    "pylon_overview_provider": "active",
-                }
-            },
+            # Control only: payload, perception and overviews are optional
+            # (capabilities); missions that need them are refused without.
+            "mission_executor": {"config_depend": {"maneuver_controller": "active"}},
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
             "pl_mapper": {
                 "config_depend": {"pl_dir_computer": "config"},
@@ -192,10 +176,9 @@ def test_sim_profile_contains_expected_entities_and_dependencies():
     )
     assert profile.service_dependencies()["mission_executor"] == {"micro_ros_agent": "ready"}
     assert profile.service_dependencies()["custom_operation"] == {"micro_ros_agent": "ready"}
-    assert (
-        supervision_config["managed_nodes"]["mission_executor"]["config_depend"]["pylon_overview_provider"]
-        == "active"
-    )
+    assert supervision_config["managed_nodes"]["mission_executor"]["config_depend"] == {
+        "maneuver_controller": "active"
+    }
     assert set(profile.service_dependencies()["mission_executor"]) <= set(profile.service_map())
     assert set(profile.service_dependencies()["custom_operation"]) <= set(profile.service_map())
     assert (
@@ -593,3 +576,104 @@ def test_tmux_spec_accepts_an_isolated_session_name(monkeypatch):
     monkeypatch.setenv("III_SYSTEM_TMUX_SESSION", "iii_sim_dataset28")
 
     assert get_tmux_session_spec("sim").session_name == "iii_sim_dataset28"
+
+
+_CAPABILITIES = {
+    "sim": {
+        "charger_gripper": "payload",
+        "hough_transformer": "perception",
+        "pl_dir_computer": "perception",
+        "pl_mapper": "perception",
+        "sim_assets": "perception",
+        "powerline_overview_provider": "overview",
+        "pylon_overview_provider": "overview",
+    },
+    "real": {
+        "charger_gripper": "payload",
+        "cable_camera": "perception",
+        "mmwave": "perception",
+        "hough_transformer": "perception",
+        "pl_dir_computer": "perception",
+        "pl_mapper": "perception",
+        "powerline_overview_provider": "overview",
+        "pylon_overview_provider": "overview",
+    },
+    # The workstation simulates the HIL payload and sensors.
+    "hil": {
+        "hough_transformer": "perception",
+        "pl_dir_computer": "perception",
+        "pl_mapper": "perception",
+        "powerline_overview_provider": "overview",
+        "pylon_overview_provider": "overview",
+    },
+    "opti_track": {},
+}
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_payload_perception_and_overview_entities_are_optional_capabilities(profile_name):
+    profile = get_system_profile(profile_name)
+    capabilities = {
+        entity.entity_id: entity.capability for entity in profile.entities if entity.optional
+    }
+
+    assert capabilities == _CAPABILITIES[profile_name]
+    managed = profile.build_supervision_config()["managed_nodes"]
+    for entity_id, node in managed.items():
+        assert node.get("optional", False) == (entity_id in capabilities)
+        assert node.get("capability") == capabilities.get(entity_id)
+    # Control, the executor and custom operations never wait for them.
+    for required in ("maneuver_controller", "mission_executor", "custom_operation", "tf"):
+        dependencies = {**managed[required].get("config_depend", {}), **managed[required].get("active_depend", {})}
+        assert not set(dependencies) & set(capabilities), required
+
+
+def test_the_executor_watches_the_capability_nodes_of_its_profile(monkeypatch):
+    monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
+    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda profile_name: f"/{profile_name}.yaml")
+
+    real = get_system_profile("real")
+    parameters = real.entity_map()["mission_executor"].launch_factory("real")["parameters"]
+    assert parameters[2] == {
+        "capability_lifecycle_nodes": [
+            "overview=/mission/powerline_overview_provider/powerline_overview_provider",
+            "overview=/mission/pylon_overview_provider/pylon_overview_provider",
+            "payload=/payload/charger_gripper/charger_gripper",
+            "perception=/managed_nodes/cable_camera_manager",
+            "perception=/perception/hough_transformer/hough_transformer",
+            "perception=/perception/pl_dir_computer/pl_dir_computer",
+            "perception=/perception/pl_mapper/pl_mapper",
+            "perception=/sensor/mmwave/mmwave",
+        ]
+    }
+    hil = get_system_profile("hil").entity_map()["mission_executor"].launch_factory("hil")["parameters"]
+    assert not any(entry.startswith("payload=") for entry in hil[2]["capability_lifecycle_nodes"])
+    # No capability entity runs in the lab: no watch list, no refusals.
+    opti_track = get_system_profile("opti_track").entity_map()["mission_executor"].launch_factory("opti_track")
+    assert len(opti_track["parameters"]) == 2
+
+
+def test_profile_validation_rejects_a_required_entity_on_an_optional_one():
+    profile = SystemProfileSpec(
+        name="real",
+        entities=(
+            SystemEntitySpec(
+                entity_id="pl_mapper",
+                launch_factory=lambda _profile_name: None,
+                managed_node=ManagedNodeSpec(node_name="pl_mapper", node_namespace="/perception/pl_mapper"),
+                capability="perception",
+            ),
+            SystemEntitySpec(
+                entity_id="mission_executor",
+                launch_factory=lambda _profile_name: None,
+                managed_node=ManagedNodeSpec(
+                    node_name="mission_executor",
+                    node_namespace="/mission/mission_executor",
+                    config_depend={"pl_mapper": "active"},
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Required entity 'mission_executor' depends on optional entity 'pl_mapper'"):
+        system_spec_module._validate_profile(profile)

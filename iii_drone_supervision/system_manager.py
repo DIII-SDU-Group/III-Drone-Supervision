@@ -581,6 +581,36 @@ class SystemManager:
         except TypeError:
             return self._supervisor.wait_for_managed_nodes()
 
+    def _optional_node_ids(self) -> set[str]:
+        """Entities that provide a mission capability (system_spec)."""
+        profile_name = getattr(self, "_profile_name", None)
+        if not profile_name:
+            return set()
+        profile = get_system_profile(profile_name)
+        return {entity.entity_id for entity in profile.managed_entities() if entity.optional}
+
+    def _wait_for_required_lifecycle_nodes(
+        self, node_keys: list[str], timeout_sec: float
+    ) -> tuple[bool, list[str]]:
+        """Like _wait_for_lifecycle_nodes, but an optional entity that never
+        offers its lifecycle services does not fail the wait: the bringup
+        records it as degraded."""
+        ready, missing = self._wait_for_lifecycle_nodes(node_keys, timeout_sec=timeout_sec)
+        if not ready and missing and set(missing) <= self._optional_node_ids():
+            return True, []
+        return ready, missing
+
+    def degraded_entities(self) -> dict[str, dict[str, str]]:
+        """Optional entities the last start left down: {id: {capability, reason}}."""
+        supervisor = getattr(self, "_supervisor", None)
+        degraded = getattr(supervisor, "degraded_nodes", None)
+        if degraded is None:
+            return {}
+        try:
+            return degraded()
+        except Exception:  # pragma: no cover - status must not fail
+            return {}
+
     def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         self._ensure_ros_runtime()
         self._require_booted()
@@ -609,7 +639,7 @@ class SystemManager:
             unblocked_nodes = [node_id for node_id in all_nodes if node_id not in initial_blocked_nodes]
             forced_dependency_expansion = True
             if unblocked_nodes:
-                ready, missing_nodes = self._wait_for_lifecycle_nodes(unblocked_nodes, timeout_sec=45.0)
+                ready, missing_nodes = self._wait_for_required_lifecycle_nodes(unblocked_nodes, timeout_sec=45.0)
                 if not ready:
                     prestart_failed = True
                     prestart_error = (
@@ -660,7 +690,7 @@ class SystemManager:
                 self._note_started(prestarted_managed, service_results, activate=activate)
                 return self._return_with_health(result)
 
-        ready, missing_nodes = self._wait_for_lifecycle_nodes(effective_select_nodes, timeout_sec=60.0)
+        ready, missing_nodes = self._wait_for_required_lifecycle_nodes(effective_select_nodes, timeout_sec=60.0)
         if not ready:
             return {
                 "success": False,
@@ -693,6 +723,9 @@ class SystemManager:
         elif prestart_error:
             result["warning"] = "Initial unblocked-node startup failed before service dependencies became ready; retried full startup after services were ready."
             result["prestart_error"] = prestart_error
+        degraded = self.degraded_entities()
+        if degraded:
+            result["degraded_entities"] = degraded
         if success:
             desired_nodes = [
                 node["key"]
@@ -1152,6 +1185,10 @@ class SystemManager:
             "profile": self._profile_name,
             **self._log_location(),
             "managed_nodes": managed_nodes,
+            # Optional entities (a mission capability) the last start could
+            # not bring up, with the reason; the missions that need their
+            # capability are refused, everything else runs.
+            "degraded_entities": self.degraded_entities() if self._booted else {},
             "services": self._service_statuses(),
             "processes": {
                 key: {
@@ -1182,9 +1219,12 @@ class SystemManager:
             }
 
         services = self._service_statuses()
+        degraded = self.degraded_entities() if booted else {}
         managed_nodes = {
             key: (
-                "active"
+                "degraded"
+                if key in degraded
+                else "active"
                 if state["alive"]
                 and state["desired_active"]
                 and not state["recovery_in_progress"]
@@ -1192,8 +1232,11 @@ class SystemManager:
             )
             for key, state in process_states.items()
         }
+        # A degraded optional entity does not stop the system from running:
+        # control, custom operations and the missions that do not need its
+        # capability work without it.
         nodes_active = bool(managed_nodes) and all(
-            label == "active" for label in managed_nodes.values()
+            label in ("active", "degraded") for label in managed_nodes.values()
         )
         services_ready = all(service.get("ready") for service in services.values())
         return {
@@ -1202,6 +1245,7 @@ class SystemManager:
             **self._log_location(),
             "active": bool(booted and nodes_active and services_ready),
             "managed_nodes": managed_nodes,
+            "degraded_entities": degraded,
             "services": services,
             "processes": process_states,
         }
@@ -1214,6 +1258,7 @@ class SystemManager:
         services = status.get("services", {})
         processes = status.get("processes", {})
         managed_nodes = status.get("managed_nodes", {})
+        degraded_entities = status.get("degraded_entities", {}) or {}
         subsystems = []
         degraded_reasons = []
 
@@ -1247,6 +1292,14 @@ class SystemManager:
                 else SubsystemHealthStatus.STATUS_UNAVAILABLE
             )
             subsystem.reason = "" if subsystem.ready else "process is not alive"
+            degraded_entity = degraded_entities.get(entity_id)
+            if degraded_entity:
+                capability = degraded_entity.get("capability") or "optional"
+                subsystem.ready = False
+                subsystem.degraded = True
+                subsystem.status = SubsystemHealthStatus.STATUS_DEGRADED
+                subsystem.reason = f"{capability} unavailable: {degraded_entity.get('reason', '')}"
+                degraded_reasons.append(f"{entity_id}: {subsystem.reason}")
             if subsystem.reason:
                 subsystem.degraded_reasons = [subsystem.reason]
             subsystem.owner = "supervision"
@@ -1258,7 +1311,9 @@ class SystemManager:
         msg.profile = status.get("profile") or os.environ.get("III_SYSTEM_PROFILE", "unknown")
         msg.daemon_ready = True
         msg.runtime_booted = bool(status.get("booted"))
-        msg.system_active = bool(managed_nodes) and all(label == "active" for label in managed_nodes.values())
+        msg.system_active = bool(managed_nodes) and all(
+            label in ("active", "degraded") for label in managed_nodes.values()
+        )
         msg.managed_node_count = len(managed_nodes)
         msg.active_managed_node_count = sum(1 for label in managed_nodes.values() if label == "active")
         msg.service_count = len(services)
@@ -1269,7 +1324,8 @@ class SystemManager:
             degraded_reasons.append("system is not booted")
         if services and msg.ready_service_count != msg.service_count:
             degraded_reasons.append("one or more daemon-managed services are not ready")
-        if managed_nodes and msg.active_managed_node_count != msg.managed_node_count:
+        inactive_count = sum(1 for label in managed_nodes.values() if label == "inactive")
+        if inactive_count:
             degraded_reasons.append("one or more managed nodes are not active")
 
         msg.ready = msg.runtime_booted and not degraded_reasons

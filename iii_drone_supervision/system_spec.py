@@ -24,6 +24,17 @@ ServiceCommandFactory = Callable[[str], str]
 # the cable profiles. The payload may still be mounted; its drivers never start.
 _CABLE_PROFILES = ("sim", "real", "hil")
 
+# Capabilities: what a mission may need beyond flight control. An entity with
+# a capability is optional: when it fails to configure or activate, the start
+# continues without it (and without the entities that depend on it), the
+# system reports itself degraded with the entity and the reason, and only the
+# missions that declare the capability are refused. Control entities (no
+# capability) stay required: their failure fails the start as before.
+CAPABILITY_PAYLOAD = "payload"
+CAPABILITY_PERCEPTION = "perception"
+CAPABILITY_OVERVIEW = "overview"
+CAPABILITIES = (CAPABILITY_PAYLOAD, CAPABILITY_PERCEPTION, CAPABILITY_OVERVIEW)
+
 # ROS's own log files are disabled: the daemon captures each node's output
 # into the open flight's logs/<node>/output.log (docs/flight-data.md).
 DISABLE_ROS_FILE_LOGGING = "--disable-external-lib-logs"
@@ -97,6 +108,12 @@ class SystemEntitySpec:
     service_depend: dict[str, str] = field(default_factory=dict)
     respawn: bool = True
     profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil")
+    # The mission capability this entity provides; None for required entities.
+    capability: str | None = None
+
+    @property
+    def optional(self) -> bool:
+        return self.capability is not None
 
 
 @dataclass(frozen=True)
@@ -112,6 +129,24 @@ class SystemProfileSpec:
 
     def managed_entities(self) -> tuple[SystemEntitySpec, ...]:
         return tuple(entity for entity in self.entities if entity.managed_node is not None)
+
+    def capability_lifecycle_nodes(self) -> tuple[str, ...]:
+        """``capability=/namespace/node`` for every optional lifecycle entity.
+
+        The mission executor watches these nodes: a capability is active while
+        every node that provides it is ACTIVE. A capability no entity of the
+        profile provides (payload in HIL, simulated on the workstation) is not
+        listed and the executor treats it as available.
+        """
+        entries = []
+        for entity in self.managed_entities():
+            managed = entity.managed_node
+            assert managed is not None
+            if entity.capability is None:
+                continue
+            namespace = managed.node_namespace.rstrip("/")
+            entries.append(f"{entity.capability}={namespace}/{managed.node_name}")
+        return tuple(sorted(entries))
 
     def entity_map(self) -> dict[str, SystemEntitySpec]:
         return {entity.entity_id: entity for entity in self.entities}
@@ -142,6 +177,9 @@ class SystemProfileSpec:
                 node_entry["config_depend"] = dict(managed.config_depend)
             if managed.active_depend:
                 node_entry["active_depend"] = dict(managed.active_depend)
+            if entity.capability is not None:
+                node_entry["optional"] = True
+                node_entry["capability"] = entity.capability
             managed_nodes[entity.entity_id] = node_entry
         return {
             "monitor_period_ms": self.monitor_period_ms,
@@ -251,8 +289,11 @@ def _node_entity(
     profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil"),
     respawn: bool = True,
     sim_time: bool = True,
+    capability: str | None = None,
+    extra_parameters: Callable[[str], dict] | None = None,
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "") -> Node:
+        extra = extra_parameters(profile_name) if extra_parameters is not None else {}
         return Node(
             package=package,
             executable=executable,
@@ -266,6 +307,7 @@ def _node_entity(
                 # the real drone (Gazebo's real-time factor is 1.0), instead
                 # of each taking the 250 Hz /clock (4-5 % of a Pi core apiece).
                 {"use_sim_time": sim_time and profile_name == "sim"},
+                *([extra] if extra else []),
             ],
             output=output or captured_output(),
             respawn=respawn,
@@ -279,6 +321,7 @@ def _node_entity(
         service_depend=dict(service_depend or {}),
         respawn=respawn,
         profiles=profiles,
+        capability=capability,
     )
 
 
@@ -289,6 +332,7 @@ def _managed_wrapper_entity(
     managed_node: ManagedNodeSpec,
     profiles: tuple[str, ...],
     respawn: bool = True,
+    capability: str | None = None,
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "") -> Node:
         del profile_name
@@ -310,7 +354,16 @@ def _managed_wrapper_entity(
         service_depend={},
         respawn=respawn,
         profiles=profiles,
+        capability=capability,
     )
+
+
+def _mission_executor_parameters(profile_name: str) -> dict:
+    """The executor's capability watch list, from the profile's entities."""
+    nodes = get_system_profile(profile_name).capability_lifecycle_nodes()
+    # An empty list has no ROS parameter type; without the parameter the
+    # executor watches nothing and refuses no mission for capabilities.
+    return {"capability_lifecycle_nodes": list(nodes)} if nodes else {}
 
 
 def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
@@ -356,6 +409,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_namespace="/payload/charger_gripper",
         ),
         profiles=("real",),
+        capability=CAPABILITY_PAYLOAD,
     ),
     _node_entity(
         "hough_transformer",
@@ -369,6 +423,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             active_depend={"tf": "active"},
         ),
         profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "pl_dir_computer",
@@ -382,6 +437,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             active_depend={"hough_transformer": "active", "tf": "active"},
         ),
         profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "pl_mapper",
@@ -396,6 +452,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             active_depend={"pl_dir_computer": "active", "tf": "active"},
         ),
         profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "trajectory_generator",
@@ -420,9 +477,10 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             config_depend={
                 "trajectory_generator": "active",
             },
+            # Control only: the cable maneuvers read pl_mapper's powerline
+            # topic when they run, and refuse without it.
             active_depend={
                 "trajectory_generator": "active",
-                "pl_mapper": "active",
                 "tf": "active",
             },
         ),
@@ -439,6 +497,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             active_depend={"pl_mapper": "active", "tf": "active"},
         ),
         profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_OVERVIEW,
     ),
     _node_entity(
         "pylon_overview_provider",
@@ -451,6 +510,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_namespace="/mission/pylon_overview_provider",
         ),
         profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_OVERVIEW,
     ),
     _node_entity(
         "mission_executor",
@@ -461,15 +521,16 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         managed_node=ManagedNodeSpec(
             node_name="mission_executor",
             node_namespace="/mission/mission_executor",
+            # Control only, so missions, custom operations and III Mission
+            # come up without payload, perception or overviews. Each mission
+            # declares the capabilities it needs; the executor refuses one
+            # whose capabilities are not active (capability_lifecycle_nodes).
             config_depend={
                 "maneuver_controller": "active",
-                "pl_mapper": "active",
-                "charger_gripper": "active",
-                "powerline_overview_provider": "active",
-                "pylon_overview_provider": "active",
             },
             service_depend={"micro_ros_agent": "ready"},
         ),
+        extra_parameters=_mission_executor_parameters,
     ),
 )
 
@@ -540,6 +601,8 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("sim",),
+            # The simulated cable world the sim perception sees.
+            capability=CAPABILITY_PERCEPTION,
         ),
         _node_entity(
             "charger_gripper",
@@ -550,6 +613,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/payload/charger_gripper",
             ),
             profiles=("sim",),
+            capability=CAPABILITY_PAYLOAD,
         ),
         _custom_operation_entity(profiles=("sim",)),
     ),
@@ -571,6 +635,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("real",),
+            capability=CAPABILITY_PERCEPTION,
         ),
         _node_entity(
             "mmwave",
@@ -583,6 +648,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/sensor/mmwave",
             ),
             profiles=("real",),
+            capability=CAPABILITY_PERCEPTION,
         ),
         _custom_operation_entity(profiles=("real",)),
     ),
@@ -621,14 +687,24 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
 
 def _validate_profile(profile: SystemProfileSpec) -> None:
     managed_ids = {entity.entity_id for entity in profile.managed_entities()}
+    entity_map = profile.entity_map()
     for entity in profile.managed_entities():
         managed = entity.managed_node
         assert managed is not None
+        if entity.capability is not None and entity.capability not in CAPABILITIES:
+            raise ValueError(f"Entity '{entity.entity_id}' has unknown capability '{entity.capability}'.")
         for dependency_id in (*managed.config_depend, *managed.active_depend):
             if dependency_id not in managed_ids:
                 raise ValueError(
                     f"Entity '{entity.entity_id}' depends on lifecycle node "
                     f"'{dependency_id}', which profile '{profile.name}' does not run."
+                )
+            # A required entity on an optional one would let a missing
+            # peripheral fail the start again.
+            if not entity.optional and entity_map[dependency_id].optional:
+                raise ValueError(
+                    f"Required entity '{entity.entity_id}' depends on optional entity "
+                    f"'{dependency_id}' ({entity_map[dependency_id].capability}) in profile '{profile.name}'."
                 )
 
     service_ids = set(profile.service_map())
@@ -672,11 +748,7 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
         pose_gate = {"micro_ros_agent": "ready", "opti_track_pose_relay": "ready"}
         entity_overrides = {
             # No perception, payload or overview entities run here.
-            "maneuver_controller": {
-                "active_depend": {"trajectory_generator": "active", "tf": "active"}
-            },
             "mission_executor": {
-                "config_depend": {"maneuver_controller": "active"},
                 "service_depend": pose_gate,
             },
             "custom_operation": {"service_depend": pose_gate},
@@ -689,24 +761,6 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
             "hough_transformer": {"active_depend": {"tf": "active"}},
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
             "pl_mapper": {"active_depend": {"pl_dir_computer": "active", "tf": "active"}},
-            "maneuver_controller": {
-                "active_depend": {
-                    "trajectory_generator": "active",
-                    "pl_mapper": "active",
-                    "tf": "active",
-                }
-            },
-            "powerline_overview_provider": {
-                "active_depend": {"pl_mapper": "active", "tf": "active"}
-            },
-            "mission_executor": {
-                "config_depend": {
-                    "maneuver_controller": "active",
-                    "pl_mapper": "active",
-                    "powerline_overview_provider": "active",
-                    "pylon_overview_provider": "active",
-                }
-            },
         }
 
     entities = [
@@ -725,6 +779,7 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                     launch_factory=entity.launch_factory,
                     respawn=entity.respawn,
                     profiles=entity.profiles,
+                    capability=entity.capability,
                     managed_node=ManagedNodeSpec(
                         node_name=managed.node_name,
                         node_namespace=managed.node_namespace,
