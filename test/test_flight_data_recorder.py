@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import signal
 import subprocess
 from types import SimpleNamespace
@@ -338,3 +339,64 @@ def test_reindex_and_bags_needing_it(tmp_path):
     assert bag.reindex(flight / "rosbag_10") is False  # no MCAP files
     assert bag.reindex(flight / "rosbag_2") is True
     assert recorder.bags_needing_reindex(flight) == []
+
+
+def test_power_loss_leftovers_are_reindexed(tmp_path):
+    harness = Harness()
+    flight = tmp_path / "flight"
+    for name in ("rosbag", "rosbag_2", "rosbag_3"):
+        (flight / name).mkdir(parents=True)
+    # metadata.yaml written but not synced: empty after the power loss.
+    (flight / "rosbag" / "rosbag_0.mcap").write_bytes(b"x")
+    (flight / "rosbag" / "rosbag_1.mcap").write_bytes(b"")
+    (flight / "rosbag" / "metadata.yaml").write_bytes(b"")
+    # Nothing recorded reached the card: nothing to reindex.
+    (flight / "rosbag_2" / "rosbag_2_0.mcap").write_bytes(b"")
+    (flight / "rosbag_3" / "rosbag_3_0.mcap").write_bytes(b"x")
+    (flight / "rosbag_3" / "metadata.yaml").write_text("rosbag2_bagfile_information: {}\n")
+    assert recorder.bags_needing_reindex(flight) == [flight / "rosbag"]
+
+    assert harness.recorder().reindex(flight / "rosbag") is True
+    assert harness.runs == [["ros2", "bag", "reindex", str(flight / "rosbag"), "-s", "mcap"]]
+    assert sorted(p.name for p in (flight / "rosbag").iterdir()) == ["metadata.yaml", "rosbag_0.mcap"]
+    assert recorder.bags_needing_reindex(flight) == []
+
+
+def test_the_active_bag_is_synced_periodically_and_at_stop(tmp_path):
+    harness = Harness()
+    synced = []
+    bag = harness.recorder(sync=synced.append, sync_period_s=5.0)
+    bag.start(tmp_path / "flight" / "rosbag", tmp_path / "logs" / "output.log")
+    harness.time += 4.0
+    bag.poll()
+    assert synced == []
+    harness.time += 1.0
+    bag.poll()
+    assert synced == [tmp_path / "flight" / "rosbag"]
+    harness.time += 1.0
+    bag.poll()
+    assert len(synced) == 1
+    bag.stop()
+    assert synced == [tmp_path / "flight" / "rosbag"] * 2
+
+
+def test_an_unexpected_exit_syncs_the_bag(tmp_path):
+    harness = Harness()
+    synced = []
+    bag = harness.recorder(sync=synced.append)
+    bag.start(tmp_path / "flight" / "rosbag", tmp_path / "logs" / "output.log")
+    harness.processes[0].returncode = 1
+    bag.poll()
+    assert synced == [tmp_path / "flight" / "rosbag"]
+
+
+def test_sync_bag_fsyncs_every_file_and_the_folder(tmp_path, monkeypatch):
+    bag_dir = tmp_path / "rosbag"
+    bag_dir.mkdir()
+    (bag_dir / "rosbag_0.mcap").write_bytes(b"x")
+    (bag_dir / "metadata.yaml").write_text("m")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(recorder.os, "fsync", lambda fd: synced.append(os.readlink(f"/proc/self/fd/{fd}")) or real_fsync(fd))
+    recorder.sync_bag(bag_dir)
+    assert sorted(synced) == sorted([str(bag_dir), str(bag_dir / "rosbag_0.mcap"), str(bag_dir / "metadata.yaml")])

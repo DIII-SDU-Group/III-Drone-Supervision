@@ -37,7 +37,7 @@ system daemon:
   assigned by a wrong time;
 - the journal copy (every 30 s and at cuts), retention (at each flight open
   and every few minutes), the storage figures and recovery at daemon start
-  (flights left open closed as cut off, their bags reindexed);
+  (flights left open closed as cut off; bags without metadata reindexed);
 - ``status()``: the daemon's ``flight_data`` object (Runtime API, CLI, GUI).
 
 Nothing here may break the system's boot, start or stop: every failure is
@@ -527,8 +527,10 @@ class FlightDataController:
         self._guard("closing the node logs", self.router.close)
 
     def _recover(self) -> None:
-        """Close flights left open (crash, power loss), reindex their bags,
-        and reopen a flight when the previous daemon had the system booted."""
+        """Close flights left open (crash, power loss), reindex bags without
+        metadata (left open, or the metadata lost to a power loss right after
+        a cut), and reopen a flight when the previous daemon had the system
+        booted."""
         now = self._now()
         booted_before: str | None = None
         previous_id: str | None = None
@@ -544,11 +546,9 @@ class FlightDataController:
         except OSError:
             profiles = []
         for profile_root in profiles:
-            for flight_id in close_stale_open_flights(profile_root, now):
-                path = layout.find_flight(profile_root, flight_id)
-                if path is None:
-                    continue
-                for bag in bags_needing_reindex(path):
+            close_stale_open_flights(profile_root, now)
+            for span in layout.list_flights(profile_root):
+                for bag in bags_needing_reindex(span.path):
                     self._spawn(self._reindex_job, bag)
         if self._profile:
             self._adopt_unsynchronized()
@@ -558,7 +558,7 @@ class FlightDataController:
 
     def _reindex_job(self, bag: Path) -> None:
         if not self._guard(f"reindexing {bag}", self._reindex, bag):
-            self._error(f"bag {bag} has no metadata.yaml and could not be reindexed")
+            self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
 
     def on_boot(self, profile: str) -> None:
         """III boot: open a flight unless one is open for this profile."""
@@ -840,6 +840,7 @@ class FlightDataController:
             "px4_log_download_started": "downloading",
             "px4_log_staged": "staged",
             "px4_log_download_failed": "pending",
+            "px4_log_torn": "pending",
         }.get(name)
         if state and file:
             self._guard("noting the PX4 log", record.set_px4_log, file, size, state,

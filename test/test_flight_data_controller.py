@@ -610,6 +610,25 @@ def test_a_daemon_start_closes_the_flight_a_crash_left_open_and_reopens(tmp_path
     assert harness.record() is reopened
 
 
+def test_a_daemon_start_reindexes_a_closed_flights_bag_a_power_loss_left_without_metadata(tmp_path):
+    profile_root = tmp_path / "flight-data" / "real"
+    landed = FlightRecord.open(profile_root, profile="real", reason="iii_boot", now=START - timedelta(hours=1))
+    landed.rosbag_dir.mkdir()
+    (landed.rosbag_dir / "rosbag_0.mcap").write_bytes(b"mcap")
+    # ros2 bag wrote it at the cut; the power loss kept the file, not its data.
+    (landed.rosbag_dir / "metadata.yaml").write_bytes(b"")
+    landed.close("cut", now=START - timedelta(minutes=50))
+    # A bag the power loss left with nothing recorded is not reindexed.
+    empty = FlightRecord.open(profile_root, profile="real", reason="cut", now=START - timedelta(minutes=50))
+    empty.rosbag_dir.mkdir()
+    (empty.rosbag_dir / "rosbag_0.mcap").write_bytes(b"")
+
+    harness = Harness(tmp_path)
+    harness.controller.start()
+
+    assert harness.reindexed == [landed.rosbag_dir]
+
+
 def test_a_clean_daemon_stop_closes_the_flight_and_the_next_start_reopens(tmp_path):
     harness = booted(tmp_path)
     first = harness.record()

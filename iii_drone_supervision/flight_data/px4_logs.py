@@ -48,19 +48,23 @@ Rules (findings of the Runtime stager, kept):
   partial files found at start are watched the same way before deletion;
 - a log still being written grows between two listings and is not taken;
 - a download goes to ``<name>.part`` and is renamed once its size equals the
-  size PX4 lists;
+  size PX4 lists; the data and then the rename are fsynced before the log
+  counts as staged (the Pi is powered off at the battery: an unsynced rename
+  survives a power loss with its data lost, leaving an empty ``.ulg``);
 - each listing and each download holds the PX4 link's lock (``Px4Link.run``),
   so the clock keeper gets its turn between logs;
 - every staged log is also noted in ``<profile>/.px4_staged.jsonl`` so a log
   whose flight retention or ``iii flight-data clear`` deleted is not
-  downloaded again;
+  downloaded again. A staged log whose file is there but not the noted size
+  (torn by a power loss) is deleted and downloaded again
+  (``px4_log_torn``);
 - failures are recorded and reported and never end the PX4 link.
 
 Events (``on_event(name, flight_id or None, fields)``; ``file`` is relative to
 the flight's or ``unknown``'s ``px4/`` folder): ``px4_log_download_started``
 (``file``, ``size``, ``first``), ``px4_log_staged`` (``file``, ``size``,
 ``seconds``), ``px4_log_download_failed`` (``file``, ``size``, ``error``,
-``cancelled``).
+``cancelled``), ``px4_log_torn`` (``file``, ``size``, ``found_size``).
 """
 
 from __future__ import annotations
@@ -77,7 +81,7 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
-from .layout import PX4_DIRECTORY, UNKNOWN_DIRECTORY, parse_iso8601
+from .layout import PX4_DIRECTORY, UNKNOWN_DIRECTORY, fsync_directory, parse_iso8601
 from .px4_link import Px4LinkUnavailable
 
 # PX4 closes a log at the disarm that cuts the flight, a moment after the cut
@@ -259,19 +263,61 @@ def partial_files(profile_root: Path) -> list[Path]:
     return found
 
 
-def read_ledger(profile_root: Path) -> set[tuple[str, int]]:
-    staged: set[tuple[str, int]] = set()
+def _ledger_rows(profile_root: Path) -> list[dict]:
     try:
         lines = (Path(profile_root) / LEDGER_FILE).read_text(encoding="utf-8").splitlines()
     except OSError:
-        return staged
+        return []
+    rows = []
     for line in lines:
         try:
             row = json.loads(line)
-            staged.add((str(row["file"]), int(row["size"])))
-        except (ValueError, KeyError, TypeError):
+            rows.append({"file": str(row["file"]), "size": int(row["size"]),
+                         "staged_as": str(row.get("staged_as") or row["file"])})
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
-    return staged
+    return rows
+
+
+def read_ledger(profile_root: Path) -> set[tuple[str, int]]:
+    return {(row["file"], row["size"]) for row in _ledger_rows(profile_root)}
+
+
+def torn_logs(profile_root: Path) -> list[tuple[Path, tuple[str, int]]]:
+    """Staged logs whose file is not the size the ledger noted: (file, ledger key).
+
+    A power loss after an unsynced staging keeps the rename but not the data
+    (an empty or short ``.ulg``); PX4 still has the log.
+    """
+    sizes: dict[str, dict[int, tuple[str, int]]] = {}
+    for row in _ledger_rows(profile_root):
+        sizes.setdefault(Path(row["staged_as"]).name, {})[row["size"]] = (row["file"], row["size"])
+    torn = []
+    root = Path(profile_root)
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [name for name in subdirectories if name not in _SKIP_DIRECTORIES]
+        if PX4_DIRECTORY not in Path(directory).relative_to(root).parts:
+            continue
+        for name in files:
+            noted = sizes.get(name)
+            if not noted:
+                continue
+            path = Path(directory) / name
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size not in noted:
+                torn.extend((path, key) for key in noted.values())
+    return torn
+
+
+def _fsync_file(path: Path) -> None:
+    descriptor = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 _ULOG_MAGIC = b"ULog\x01\x12\x35"
@@ -343,10 +389,13 @@ def created_name(entry: "Px4LogEntry", span_seconds: float | None) -> str:
 def _append_ledger(profile_root: Path, row: dict) -> None:
     path = Path(profile_root) / LEDGER_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
+    created = not path.exists()
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
+    if created:
+        fsync_directory(path.parent)
 
 
 # -- the downloader -------------------------------------------------------------------
@@ -841,7 +890,28 @@ class Px4LogDownloader:
 
     def _staged(self) -> set[tuple[str, int]]:
         root = self._root()
-        return staged_index(root) | read_ledger(root)
+        return staged_index(root) | (read_ledger(root) - self._discard_torn(root))
+
+    def _discard_torn(self, root: Path) -> set[tuple[str, int]]:
+        """Delete torn staged logs; their ledger keys, which no longer count as staged."""
+        keys: set[tuple[str, int]] = set()
+        for path, key in torn_logs(root):
+            keys.add(key)
+            try:
+                found_size = path.stat().st_size
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                self._fail(f"cannot delete the torn PX4 log {path}: {exc}")
+                continue
+            fsync_directory(path.parent)
+            px4_dir = next((p for p in path.parents if p.name == PX4_DIRECTORY), path.parent)
+            flight_dir = px4_dir.parent
+            flight_id = None if flight_dir.name == UNKNOWN_DIRECTORY else flight_dir.name
+            self._emit("px4_log_torn", flight_id,
+                       {"file": str(path.relative_to(px4_dir)), "size": key[1], "found_size": found_size})
+        return keys
 
     def _target(self, entry: Px4LogEntry, span: _Span | None) -> _Target:
         root = self._root()
@@ -1015,6 +1085,9 @@ class Px4LogDownloader:
                 {"file": target.file, "size": entry.size, "error": message, "cancelled": False},
             )
             raise RuntimeError(message)
+        # The Pi loses power at the battery: the data must be on the card
+        # before the rename and the ledger say the log is staged.
+        _fsync_file(part)
         # PX4 lists a log with its last-written time; it is named by when
         # it was created (that time minus the log's own span).
         final = path
@@ -1026,6 +1099,7 @@ class Px4LogDownloader:
                 final = path.with_name(f"{Path(name).stem}_{counter}.ulg")
                 counter += 1
         os.replace(part, final)
+        fsync_directory(final.parent)
         staged_file = (str(Path(target.file).with_name(final.name)) if final != path else target.file)
         elapsed = self._monotonic() - started
         at = self._now_iso()

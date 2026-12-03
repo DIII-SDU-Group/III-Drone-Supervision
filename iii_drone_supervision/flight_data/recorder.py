@@ -15,6 +15,11 @@ and, for all-topics manifests, image types and transport topics excluded.
 Each recording runs in its own process group, stopped with SIGINT (ros2 bag
 finalizes the bag), then SIGTERM, then SIGKILL.
 
+The Pi is powered off at the battery, so what ros2 bag wrote must reach the
+card: the active bag is fsynced every ``SYNC_PERIOD_S`` and a stopped bag
+(its ``metadata.yaml`` included) at once. A ``metadata.yaml`` left empty by a
+power loss counts as missing: the bag is reindexed.
+
 Manifest schema (``config/recording/<profile>.yaml``)::
 
     topics: [/abs/topic, ...]   # explicit list (optional)
@@ -41,7 +46,8 @@ API:
   ``build_record_command(manifest, bag_dir, qos_overrides_path=None) -> list[str]``.
 - ``restart_backoff_s(failures) -> float``.
 - ``reindex_bag(bag_dir, *, run=subprocess.run) -> bool``,
-  ``bags_needing_reindex(flight_dir) -> list[Path]``.
+  ``bags_needing_reindex(flight_dir) -> list[Path]`` (recorded data but no
+  usable ``metadata.yaml``), ``sync_bag(bag_dir)``.
 - ``RecorderEvent(name, bag_dir, fields)``: a timeline event (``recording_started``
   / ``recording_stopped``, ``fields`` has ``bag`` = the bag folder name and
   maybe ``error``) for the flight that owns ``bag_dir`` (``bag_dir.parent``).
@@ -99,6 +105,8 @@ DEFAULT_STOP_TIMEOUT_S = 10.0
 TERM_TIMEOUT_S = 2.0
 # A recording that ran this long resets the restart back-off.
 HEALTHY_RECORDING_S = 60.0
+# How often the active bag is fsynced (what a power loss can cost).
+SYNC_PERIOD_S = 5.0
 
 _SUBSCRIBED = re.compile(r"Subscribed to topic '([^']+)'")
 
@@ -292,11 +300,50 @@ def _directory_size(path: Path) -> int:
     return size
 
 
-def _has_bag_files(bag_dir: Path) -> bool:
+def _storage_files(bag_dir: Path) -> list[Path]:
     try:
-        return any(entry.suffix in (".mcap", ".db3") for entry in Path(bag_dir).iterdir())
+        return [entry for entry in Path(bag_dir).iterdir() if entry.suffix in (".mcap", ".db3")]
     except OSError:
-        return False
+        return []
+
+
+def _has_bag_files(bag_dir: Path) -> bool:
+    """Any storage file with data (an empty one, cut by a power loss, holds nothing to reindex)."""
+    for entry in _storage_files(bag_dir):
+        try:
+            if entry.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _needs_metadata(bag_dir: Path) -> bool:
+    """No ``metadata.yaml``, or an empty one (written but not synced before a power loss)."""
+    try:
+        return (Path(bag_dir) / "metadata.yaml").stat().st_size == 0
+    except OSError:
+        return True
+
+
+def sync_bag(bag_dir: Path) -> None:
+    """fsync every file of a bag, then the folder."""
+    try:
+        entries = [entry for entry in Path(bag_dir).iterdir() if entry.is_file()]
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            descriptor = os.open(str(entry), os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    layout.fsync_directory(Path(bag_dir))
 
 
 def bag_directories(flight_dir: Path) -> list[Path]:
@@ -314,18 +361,25 @@ def bag_directories(flight_dir: Path) -> list[Path]:
 
 
 def bags_needing_reindex(flight_dir: Path) -> list[Path]:
-    """The flight's bags with MCAP files but no ``metadata.yaml``."""
-    return [
-        bag for bag in bag_directories(flight_dir)
-        if not (bag / "metadata.yaml").exists() and _has_bag_files(bag)
-    ]
+    """The flight's bags with recorded data but no usable ``metadata.yaml``."""
+    return [bag for bag in bag_directories(flight_dir) if _needs_metadata(bag) and _has_bag_files(bag)]
 
 
 def reindex_bag(bag_dir: Path, *, run: Callable[..., Any] = subprocess.run, timeout_s: float = 900.0) -> bool:
-    """``ros2 bag reindex`` a bag without ``metadata.yaml``; True when rebuilt."""
+    """``ros2 bag reindex`` a bag without a usable ``metadata.yaml``; True when rebuilt.
+
+    Empty leftovers of a power loss (``metadata.yaml``, storage files) are
+    deleted first: they hold nothing, and reindex fails on them.
+    """
     bag_dir = Path(bag_dir)
-    if (bag_dir / "metadata.yaml").exists() or not _has_bag_files(bag_dir):
+    if not _needs_metadata(bag_dir) or not _has_bag_files(bag_dir):
         return False
+    for entry in [bag_dir / "metadata.yaml", *_storage_files(bag_dir)]:
+        try:
+            if entry.stat().st_size == 0:
+                entry.unlink()
+        except OSError:
+            continue
     try:
         result = run(
             ["ros2", "bag", "reindex", str(bag_dir), "-s", STORAGE],
@@ -376,6 +430,7 @@ class _Recording:
     started_mono: float
     log_offset: int
     topics: set[str] = field(default_factory=set)
+    synced_mono: float = 0.0
 
 
 def _default_spawn(function: Callable[..., Any], *args: Any) -> None:
@@ -397,6 +452,8 @@ class BagRecorder:
         stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
         term_timeout_s: float = TERM_TIMEOUT_S,
         healthy_after_s: float = HEALTHY_RECORDING_S,
+        sync_period_s: float = SYNC_PERIOD_S,
+        sync: Callable[[Path], None] = sync_bag,
     ):
         self.manifest = manifest
         self._clock = clock
@@ -409,6 +466,8 @@ class BagRecorder:
         self._stop_timeout_s = stop_timeout_s
         self._term_timeout_s = term_timeout_s
         self._healthy_after_s = healthy_after_s
+        self._sync_period_s = sync_period_s
+        self._sync = sync
         self._lock = Lock()
         self._active: _Recording | None = None
         # Where recording should go while it is wanted: the flight's bag base
@@ -459,6 +518,7 @@ class BagRecorder:
             started_at=self._wall_clock(),
             started_mono=self._clock(),
             log_offset=log_offset,
+            synced_mono=self._clock(),
         )
         self._restart_at = None
         fields: dict[str, Any] = {"bag": bag_dir.name}
@@ -504,7 +564,8 @@ class BagRecorder:
         except OSError:
             pass
         self._read_topics(recording)
-        if not (recording.bag_dir / "metadata.yaml").exists() and _has_bag_files(recording.bag_dir):
+        self._sync(recording.bag_dir)
+        if _needs_metadata(recording.bag_dir) and _has_bag_files(recording.bag_dir):
             self._spawn(self.reindex, recording.bag_dir)
         fields: dict[str, Any] = {"bag": recording.bag_dir.name}
         if error:
@@ -589,7 +650,20 @@ class BagRecorder:
         return events
 
     def poll(self) -> list[RecorderEvent]:
-        """Detect an unexpected exit, restart when the back-off has passed."""
+        """Detect an unexpected exit, restart when the back-off has passed,
+        fsync the active bag every ``sync_period_s``."""
+        to_sync: Path | None = None
+        events = self._poll_locked()
+        with self._lock:
+            recording = self._active
+            if recording is not None and self._clock() - recording.synced_mono >= self._sync_period_s:
+                recording.synced_mono = self._clock()
+                to_sync = recording.bag_dir
+        if to_sync is not None:
+            self._sync(to_sync)
+        return events
+
+    def _poll_locked(self) -> list[RecorderEvent]:
         with self._lock:
             events = self._pending
             self._pending = []
@@ -616,7 +690,8 @@ class BagRecorder:
                         "recording_stopped", recording.bag_dir,
                         {"bag": recording.bag_dir.name, "error": self._error},
                     ))
-                    if not (recording.bag_dir / "metadata.yaml").exists() and _has_bag_files(recording.bag_dir):
+                    self._sync(recording.bag_dir)
+                    if _needs_metadata(recording.bag_dir) and _has_bag_files(recording.bag_dir):
                         self._spawn(self.reindex, recording.bag_dir)
             elif (
                 self._wanted is not None

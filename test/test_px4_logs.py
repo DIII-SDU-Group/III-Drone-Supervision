@@ -214,6 +214,33 @@ def test_skips_logs_staged_anywhere(rig):
     assert (f1.path / "px4" / "2026-12-02_10-20-00Z.ulg").stat().st_size == 8000
 
 
+def test_a_torn_staged_log_is_deleted_and_downloaded_again(rig, monkeypatch):
+    f1 = rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(3, "2026-12-02T10:20:00Z", 8000)
+    # Staged, then a power loss kept the rename but not the data.
+    px4 = f1.path / "px4"
+    px4.mkdir()
+    (px4 / "2026-12-02_10-18-00Z.ulg").write_bytes(b"")
+    (rig.root / LEDGER_FILE).write_text(json.dumps(
+        {"file": "2026-12-02_10-20-00Z.ulg", "size": 8000, "staged_as": "2026-12-02_10-18-00Z.ulg"}) + "\n")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(os.readlink(f"/proc/self/fd/{fd}")) or real_fsync(fd))
+
+    rig.start()
+    assert wait_until(lambda: len(rig.vehicle.downloads) == 1 and rig.status()["state"] == "idle", 5)
+    assert rig.downloaded_ids() == [3]
+    assert not (px4 / "2026-12-02_10-18-00Z.ulg").exists()
+    assert (px4 / "2026-12-02_10-20-00Z.ulg").stat().st_size == 8000
+    torn = [e for e in rig.events if e[0] == "px4_log_torn"]
+    assert torn == [("px4_log_torn", f1.id, {"file": "2026-12-02_10-18-00Z.ulg", "size": 8000, "found_size": 0})]
+    # The data, then the rename, are on the card before the ledger notes the log.
+    part = str(px4 / "2026-12-02_10-20-00Z.ulg.part")
+    ledger = str(rig.root / LEDGER_FILE)
+    assert part in synced and str(px4) in synced and ledger in synced
+    assert synced.index(part) < synced.index(str(px4), synced.index(part)) < synced.index(ledger, synced.index(part))
+
+
 def test_gate_closed_waits_then_resumes(rig):
     rig.flight("2026-12-02T10:00:00Z", None)
     rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
