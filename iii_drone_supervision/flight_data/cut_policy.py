@@ -171,6 +171,10 @@ class CutPolicy:
         def air_events() -> None:
             if in_air is None:
                 return
+            if in_air and armed is False:
+                # A disarmed vehicle is not flying: PX4's landed state can lag
+                # the disarm by a moment, which must not count as a takeoff.
+                return
             first = known.in_air is None
             if in_air and not known.in_air:
                 event("takeoff", **initial({}, first))
@@ -191,6 +195,10 @@ class CutPolicy:
                 self._hold_announced = False
                 self._hold_reason = None
             elif not armed and known.armed:
+                if known.in_air:
+                    # The landing belongs to the flight the disarm closes.
+                    event("landed")
+                    known.in_air = False
                 event("disarmed")
                 disarm_observed = True
             known.armed = armed

@@ -26,6 +26,12 @@ system daemon:
   (``PX4_LOG_DOWNLOAD_IN_PROGRESS``); a running back-fill is paused instead
   and resumed once the aircraft is disarmed and the link nodes stopped again
   (at least ``backfill_resume_after_s`` later) or at the next cut;
+- the onboard clock: a flight opened while chrony has not synchronized the
+  clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
+  is marked ``clock_synchronized: false``; when the clock steps, every such
+  flight's times are shifted by the step and its folder renamed to its true
+  start (``_redate``); PX4 log downloads wait until the clock is trusted and
+  no flight is left to re-date, so no log is assigned by a wrong time;
 - the journal copy (every 30 s and at cuts), retention (at each flight open
   and every few minutes), the storage figures and recovery at daemon start
   (flights left open closed as cut off, their bags reindexed);
@@ -40,7 +46,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -81,6 +87,9 @@ DOWNLOAD_WHEN_LINK_NODES_STOPPED = "link_nodes_stopped"
 LINK_NODES_STOPPED_PROFILES = ("real", "opti_track")
 
 TICK_S = 0.2
+# A change of the wall clock against the monotonic clock this large is a step.
+CLOCK_STEP_S = 1.0
+CLOCK_UNTRUSTED_DETAIL = "waiting for the onboard clock to synchronize"
 # <profile>/current: a link to the open flight, for followers across cuts.
 CURRENT_LINK = "current"
 RECORDER_POLL_S = 1.0
@@ -200,6 +209,7 @@ class FlightDataController:
         tick_s: float = TICK_S,
         backfill_resume_after_s: float = BACKFILL_RESUME_AFTER_S,
         spawn: Callable[..., None] | None = None,
+        clock_state: Callable[[], Any] | None = None,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -225,6 +235,11 @@ class FlightDataController:
         self._tick_s = tick_s
         self._backfill_resume_after_s = backfill_resume_after_s
         self._spawn = spawn or (lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start())
+        if clock_state is None:
+            from .px4_clock import ChronyClockMonitor
+
+            clock_state = ChronyClockMonitor(missing_chrony_settled=True)
+        self._clock_state = clock_state
 
         if fallback_logs_dir is None:
             from ..system_spec import resolve_runtime_dir
@@ -260,6 +275,15 @@ class FlightDataController:
         self._error_times: dict[str, float] = {}
         self._storage_used: int | None = None
         self._flight_ends: dict[str, datetime | None] = {}
+        self._last_closed: FlightRecord | None = None
+        self._last_closed_read = False
+
+        # The onboard clock: wall minus monotonic at the last look, chrony's
+        # verdict, and the flights opened while it was not trusted.
+        self._clock_offset = self._wall_offset()
+        self._clock_trusted: bool | None = None
+        self._clock_detail = ""
+        self._untrusted: list[FlightRecord] = []
 
         self._jobs: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._stop = threading.Event()
@@ -572,6 +596,7 @@ class FlightDataController:
                 self._guard(f"linking {previous_id} to {record.id}", previous.set_next, record.id)
         self._record = record
         self._policy = CutPolicy()
+        self._note_clock(record)
         self._guard("switching the node logs", self.router.switch, record.logs_dir)
         self._guard("pointing current at the flight", self._point_current, record)
         self._start_recording(record)
@@ -623,6 +648,7 @@ class FlightDataController:
         self._guard("closing the flight", record.close, reason, now)
         self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or now)
         self._record = None
+        self._last_closed = record
         self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
         self._guard("removing the current link", self._point_current, None)
         print(f"[flight_data] flight {record.id} closed ({reason})", flush=True)
@@ -633,6 +659,7 @@ class FlightDataController:
             return
         self._guard("noting the rosbag", self._note_rosbag, old)
         self._guard("closing the flight", old.close, "cut", now)
+        self._last_closed = old
         self._jobs.put(lambda: self._journal.copy_into(old.logs_dir, old.started_at or now))
         try:
             new = FlightRecord.open(
@@ -651,6 +678,7 @@ class FlightDataController:
             self._cache(new)
             self._guard(f"linking {old.id} to {new.id}", old.set_next, new.id)
             self._record = new
+            self._note_clock(new)
             try:
                 recorder = self._ensure_recorder()
                 new.set_rosbag(directory=layout.ROSBAG_DIRECTORY, size_bytes=0, topic_count=0, manifest=self._profile)
@@ -750,11 +778,16 @@ class FlightDataController:
             self._keeper_profile = self._profile
             keeper.start()
 
-    def _gate(self) -> bool:
+    def _gate(self) -> bool | str:
         """PX4 log downloads may run (called on the downloader's thread)."""
         link = self._link
         if link is None:
             return False
+        if self._clock_trusted is None:
+            self._guard("reading the onboard clock", self._read_clock)
+        if self._clock_trusted is not True or self._untrusted:
+            # Flights and PX4 logs are matched by time: wait for a true clock.
+            return f"{CLOCK_UNTRUSTED_DETAIL} ({self._clock_detail})" if self._clock_detail else CLOCK_UNTRUSTED_DETAIL
         telemetry = link.telemetry()
         if not telemetry.connected or telemetry.armed is not False:
             return False
@@ -818,6 +851,132 @@ class FlightDataController:
             fields["set_at"] = layout.iso8601(stamp)
         self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
 
+    # -- the onboard clock ----------------------------------------------------------------
+
+    def _wall_offset(self) -> float:
+        return self._now().timestamp() - self._monotonic()
+
+    def _read_clock(self) -> bool:
+        """Ask chrony (cached) whether the clock is trusted."""
+        state = self._clock_state()
+        trusted = (not state.applicable) or bool(state.settled)
+        self._clock_trusted = trusted
+        self._clock_detail = str(state.detail or "")
+        return trusted
+
+    def _note_clock(self, record: FlightRecord) -> None:
+        """Mark a flight opened before the clock is trusted, to re-date it later."""
+        if self._guard("reading the onboard clock", self._read_clock) is not False:
+            return
+        self._guard("marking the clock", record.update, clock_synchronized=False)
+        self._guard("writing clock_unsynchronized", record.event, "clock_unsynchronized",
+                    at=self._now(), detail=self._clock_detail)
+        self._untrusted.append(record)
+        print(f"[flight_data] flight {record.id} opened before the clock is synchronized "
+              f"({self._clock_detail}); it is re-dated once it is", flush=True)
+
+    def _follow_clock(self) -> None:
+        """Re-date flights at a clock step; release them once chrony trusts the clock."""
+        offset = self._wall_offset()
+        step = offset - self._clock_offset
+        self._clock_offset = offset
+        if self._clock_trusted is True and not self._untrusted:
+            return
+        trusted = self._guard("reading the onboard clock", self._read_clock)
+        if not self._untrusted:
+            return
+        with self._lock:
+            if abs(step) >= CLOCK_STEP_S:
+                self._guard("re-dating the flights", self._redate, step)
+            if trusted:
+                self._clock_settled()
+
+    def _redate(self, step: float) -> None:
+        """The clock stepped by ``step`` s: correct the flights opened before.
+
+        A time is moved when it is closer to the old clock than to the new one,
+        so events written after the step keep their time. A flight whose start
+        moves to another second is renamed to its true id; the recording is
+        restarted around the renames (``ros2 bag record`` writes by path).
+        """
+        new_now = self._now()
+        old_now = new_now - timedelta(seconds=step)
+        delta = timedelta(seconds=step)
+
+        def shift(moment: datetime) -> datetime:
+            return moment + delta if abs(moment - old_now) < abs(moment - new_now) else moment
+
+        for record in self._untrusted:
+            record.shift_times(shift)
+            record.update(clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3))
+        moving = [
+            record for record in self._untrusted
+            if record.started_at is not None and layout.flight_id_at(record.started_at) != record.id.split("Z")[0] + "Z"
+        ]
+        if moving:
+            recorder = self._recorder
+            restart = recorder is not None
+            if restart:
+                # Also waits for a cut's background stop into an older flight,
+                # and forgets a pending restart into the old path.
+                self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
+            renamed: dict[str, str] = {}
+            for record in moving:
+                old_id = record.id
+                if self._guard(f"renaming flight {old_id}", self._rename_flight, record) is not None:
+                    renamed[old_id] = record.id
+            self._relink(renamed)
+            record = self._record
+            if record is not None and record in moving:
+                self._guard("switching the node logs", self.router.switch, record.logs_dir)
+                self._guard("pointing current at the flight", self._point_current, record)
+            if restart and self._record is not None:
+                record = self._record
+                self._write_recorder_events(
+                    self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
+                )
+        print(f"[flight_data] the clock stepped by {step:+.1f} s; corrected "
+              + ", ".join(record.id for record in self._untrusted), flush=True)
+
+    def _rename_flight(self, record: FlightRecord) -> str:
+        old_path, old_id = record.path, record.id
+        _, new_path = layout.new_flight_dir(self.profile_root(), record.started_at)
+        os.rename(old_path, new_path)  # replaces the empty folder just claimed
+        layout.fsync_directory(new_path.parent)
+        layout.fsync_directory(old_path.parent)
+        try:
+            old_path.parent.rmdir()  # the stale date folder, when now empty
+        except OSError:
+            pass
+        record.relocate(new_path)
+        record.event("flight_renamed", at=self._now(), previous_id=old_id)
+        with self._records_lock:
+            self._records.pop(old_id, None)
+            self._records[record.id] = record
+        print(f"[flight_data] flight {old_id} renamed to {record.id}", flush=True)
+        return record.id
+
+    def _relink(self, renamed: Mapping[str, str]) -> None:
+        """Point ``previous``/``next`` of the neighbours at the renamed ids."""
+        if not renamed:
+            return
+        for span in layout.list_flights(self.profile_root()):
+            data = layout.read_flight_yaml(span.path)
+            changes = {key: renamed[data[key]] for key in ("previous", "next") if data.get(key) in renamed}
+            if changes:
+                record = self._record_by_path(span.path)
+                if record is not None:
+                    self._guard(f"relinking {record.id}", record.update, **changes)
+
+    def _clock_settled(self) -> None:
+        for record in self._untrusted:
+            self._guard("marking the clock", record.update, clock_synchronized=True)
+            self._guard("writing clock_synchronized", record.event, "clock_synchronized", at=self._now(),
+                        detail=self._clock_detail,
+                        corrected_seconds=record.data.get("clock_corrected_seconds", 0.0))
+        print(f"[flight_data] the clock is synchronized ({self._clock_detail})", flush=True)
+        self._untrusted = []
+
     # -- refusals -----------------------------------------------------------------------
 
     def command_gate(self, command: str) -> dict | None:
@@ -861,7 +1020,8 @@ class FlightDataController:
         return not (running - set(self.keep_running()))
 
     def tick(self) -> None:
-        """One step: cut decisions, arming, recorder, node logs, back-fill resume."""
+        """One step: clock, cut decisions, arming, recorder, node logs, back-fill resume."""
+        self._follow_clock()
         now = self._now()
         telemetry = self._guard("reading the PX4 link", self._telemetry)
         connected = bool(getattr(telemetry, "connected", False))
@@ -997,6 +1157,30 @@ class FlightDataController:
             "gripper_closed": state.get("gripper_closed"),
             "cut_hold": self._policy.hold_reason,
             "flown": data.get("flown"),
+            "clock_synchronized": data.get("clock_synchronized", True) is not False,
+        }
+
+    def _last_flight_status(self) -> dict | None:
+        """The last closed flight, so a status right after a cut shows what was flown."""
+        record = self._last_closed
+        if record is None and not self._last_closed_read and self._profile:
+            self._last_closed_read = True
+            closed = [span for span in layout.list_flights(self.profile_root()) if not span.open]
+            if closed:
+                record = self._last_closed = FlightRecord.load(closed[-1].path)
+        if record is None:
+            return None
+        data = record.data
+        return {
+            "id": record.id,
+            "started_at": data.get("started_at"),
+            "ended_at": data.get("ended_at"),
+            "end_reason": data.get("end_reason") or ("cut off" if data.get("cut_off") else None),
+            "flown": data.get("flown"),
+            "takeoffs": int(data.get("takeoffs") or 0),
+            "airborne_seconds": float(data.get("airborne_seconds") or 0.0),
+            "missions": list(data.get("missions") or []),
+            "px4_logs": [dict(entry) for entry in (data.get("px4_logs") or [])],
         }
 
     def _recording_status(self) -> dict:
@@ -1072,6 +1256,7 @@ class FlightDataController:
             "root": str(self.root),
             "profile": self._profile,
             "flight": part("flight status", self._flight_status, None),
+            "last_flight": part("last flight status", self._last_flight_status, None),
             "recording": part("recording status", self._recording_status, {"active": False, "error": "unavailable"}),
             "px4_link": part("PX4 link status", self._px4_link_status, {"connected": False}),
             "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),

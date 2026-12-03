@@ -181,8 +181,10 @@ class FakeJournal:
 
 
 class Harness:
-    def __init__(self, tmp_path, *, profile="real", auto_stop="1", download_when=None, recorder_factory=None):
+    def __init__(self, tmp_path, *, profile="real", auto_stop="1", download_when=None, recorder_factory=None,
+                 clock_settled=True):
         self.clock = Clock()
+        self.clock_settled = clock_settled
         self.link = FakeLink()
         self.inputs = FakeInputs()
         self.journal = FakeJournal()
@@ -237,6 +239,10 @@ class Harness:
             disk_usage=lambda _path: SimpleNamespace(free=100_000_000_000),
             threads=False,
             spawn=lambda target, *args: target(*args),
+            clock_state=lambda: SimpleNamespace(
+                applicable=True, settled=self.clock_settled,
+                detail="synchronized to ntp" if self.clock_settled else "chrony is not synchronized (Not synchronised)",
+            ),
         )
 
     @property
@@ -318,12 +324,13 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
 
     status = harness.controller.status()
 
-    assert set(status) == {"root", "profile", "flight", "recording", "px4_link", "px4_log", "auto_stop", "storage", "error"}
+    assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log", "auto_stop",
+                           "storage", "error"}
     assert status["root"] == str(harness.root) and status["profile"] == "real"
     assert set(status["flight"]) == {
         "id", "dir", "started_at", "start_reason", "armed", "in_air", "takeoffs", "airborne_seconds",
         "missions", "mission_active", "mission_id", "custom_operation_active", "gripper_closed",
-        "cut_hold", "flown",
+        "cut_hold", "flown", "clock_synchronized",
     }
     assert status["flight"]["armed"] is True
     assert status["flight"]["mission_active"] is True and status["flight"]["mission_id"] == "opti-track-hover"
@@ -711,3 +718,98 @@ def test_current_points_at_the_open_flight_across_cuts(tmp_path):
     assert (tmp_path / "current").resolve() == second.resolve()
     controller._point_current(None)
     assert not (tmp_path / "current").exists()
+
+
+# -- the onboard clock ---------------------------------------------------------------
+
+
+def test_flights_opened_before_the_clock_synchronized_are_re_dated(tmp_path):
+    harness = Harness(tmp_path, clock_settled=False)
+    # The Pi has no RTC: after a power cycle its clock is two months behind.
+    harness.clock.now = datetime(2026, 10, 12, 7, 37, 28, tzinfo=timezone.utc)
+    harness.controller._clock_offset = harness.controller._wall_offset()
+    harness.controller.start()
+    harness.controller.on_boot("real")
+    first = harness.record()
+    assert first.id == "2026-10-12_07-37-28Z"
+    assert flight_yaml(first.path)["clock_synchronized"] is False
+    assert harness.controller._gate() == (
+        "waiting for the onboard clock to synchronize (chrony is not synchronized (Not synchronised))"
+    )
+
+    # A short flight before the clock synchronizes: cut into a second flight.
+    harness.step(armed=True)
+    harness.step(5, in_air=True)
+    harness.step(20, in_air=False)
+    harness.step(1, armed=False)
+    second = harness.record()
+    assert second is not first and second.id == "2026-10-12_07-37-54Z"
+    harness.controller.write_log("mission_executor", b"before\n")
+    harness.step(10)
+
+    # chrony steps the clock to the truth and then reports it synchronized.
+    harness.clock.now = datetime(2026, 12, 2, 11, 13, 0, tzinfo=timezone.utc)
+    harness.clock_settled = True
+    harness.step(0.2)
+
+    profile = harness.root / "real"
+    assert not (profile / "2026-10-12").exists()
+    ids = [span.id for span in harness.flights()]
+    # True starts: the synchronized time minus the monotonic time since each open.
+    assert ids == ["2026-12-02_11-12-23Z", "2026-12-02_11-12-49Z"]
+    first_data = flight_yaml(profile / "2026-12-02" / ids[0])
+    second_data = flight_yaml(profile / "2026-12-02" / ids[1])
+    assert first_data["id"] == ids[0] and first_data["started_at"] == "2026-12-02T11:12:23Z"
+    assert first_data["ended_at"] == "2026-12-02T11:12:49Z" and first_data["next"] == ids[1]
+    assert second_data["previous"] == ids[0]
+    assert first_data["clock_synchronized"] is True and second_data["clock_synchronized"] is True
+    assert first_data["takeoffs"] == 1 and first_data["airborne_seconds"] == 20.0
+    timeline = read_timeline(profile / "2026-12-02" / ids[0] / layout.TIMELINE_FILE)
+    assert timeline[0]["event"] == "flight_opened" and timeline[0]["t"].startswith("2026-12-02T11:12:23")
+    assert all(event["t"].startswith("2026-12-02") for event in timeline)
+    assert [e["event"] for e in timeline][-2:] == ["flight_renamed", "clock_synchronized"]
+
+    # The open flight moved with its node logs, current link and recording.
+    record = harness.record()
+    assert record is second and record.id == ids[1]
+    assert (record.path / "logs" / "mission_executor" / "output.log").read_text() == "before\n"
+    harness.controller.write_log("mission_executor", b"after\n")
+    harness.controller.router.sync()
+    assert (record.path / "logs" / "mission_executor" / "output.log").read_text() == "before\nafter\n"
+    assert (profile / "current").resolve() == record.path.resolve()
+    assert harness.recorder.calls[-2] == ("stop",)
+    assert harness.recorder.calls[-1] == (
+        "start", record.path / "rosbag", record.path / "logs" / "ros2_bag" / "output.log"
+    )
+    assert harness.controller._gate() is True
+    assert harness.controller.status()["flight"]["clock_synchronized"] is True
+
+
+def test_a_synchronized_clock_leaves_flights_alone(tmp_path):
+    harness = booted(tmp_path)
+    record = harness.record()
+    assert "clock_synchronized" not in flight_yaml(record.path)
+    harness.clock.now += timedelta(seconds=30)  # a step after synchronization
+    harness.step()
+    assert harness.record().path == record.path and harness.controller._gate() is True
+
+
+def test_status_shows_the_last_flight_after_a_cut(tmp_path):
+    harness = booted(tmp_path)
+    assert harness.controller.status()["last_flight"] is None
+    flown = harness.record()
+    harness.step(armed=True)
+    harness.step(1, in_air=True)
+    harness.step(25, armed=False)  # disarmed while PX4 still reports in air
+    last = harness.controller.status()["last_flight"]
+    assert last["id"] == flown.id and last["flown"] is True and last["takeoffs"] == 1
+    assert last["airborne_seconds"] == 25.0 and last["end_reason"] == "cut"
+    closing = [name for name in events(flown.path) if name in ("landed", "disarmed", "flight_closed")]
+    assert closing == ["landed", "disarmed", "flight_closed"]
+    harness.step(1)  # the lagging in-air report is no takeoff of the next flight
+    assert harness.controller.status()["flight"]["takeoffs"] == 0
+
+    # A daemon restart reads the last closed flight from disk.
+    again = Harness(tmp_path)
+    again.controller._profile = "real"
+    assert again.controller.status()["last_flight"]["id"] == flown.id

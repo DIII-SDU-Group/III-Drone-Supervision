@@ -33,6 +33,10 @@ API:
   (``pending``, ``downloading``, ``staged``).
 - ``.set_rosbag(**info)``: merge into ``rosbag``.
 - ``.set_next(next_id)``.
+- ``.shift_times(shift)``: rewrite ``started_at``, ``ended_at`` and every
+  timeline time through ``shift`` (the system clock stepped while the flight
+  was open, docs/flight-data.md); ``.relocate(path)``: the folder was renamed
+  to ``path`` (its name is the new id).
 - ``.close(reason, now)``: ``ended_at``/``end_reason``, airborne time up to
   now, ``flown: false`` without a takeoff, ``flight_closed`` event. Once.
 - ``close_stale_open_flights(profile_root, now, *, keep=None) -> list[str]``:
@@ -50,7 +54,7 @@ import os
 from pathlib import Path
 import socket
 from threading import RLock
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -349,6 +353,34 @@ class FlightRecord:
 
     def set_next(self, next_id: str | None) -> None:
         self.update(next=next_id or None)
+
+    def shift_times(self, shift: Callable[[datetime], datetime]) -> None:
+        """Pass every recorded time through ``shift`` (flight.yaml and the timeline)."""
+        self._require_writable()
+        with self._lock:
+            for key in ("started_at", "ended_at"):
+                moment = layout.parse_iso8601(self._data.get(key))
+                if moment is not None:
+                    self._data[key] = layout.iso8601(shift(moment))
+            if self._airborne_since is not None:
+                self._airborne_since = shift(self._airborne_since)
+            self._write()
+            lines = []
+            for entry in read_timeline(self.timeline_path):
+                moment = layout.parse_iso8601(entry.get("t"))
+                if moment is not None:
+                    entry["t"] = event_time(shift(moment))
+                lines.append(json.dumps(entry, default=_json_default, separators=(", ", ": ")) + "\n")
+            layout.write_atomically(self.timeline_path, "".join(lines))
+            self._timeline_checked = True
+
+    def relocate(self, path: Path) -> None:
+        """The flight folder was renamed to ``path``; its name is the flight id."""
+        self._require_writable()
+        with self._lock:
+            self._path = Path(path)
+            self._data["id"] = self._path.name
+            self._write()
 
     def close(self, reason: str, now: datetime | None = None) -> bool:
         """End the flight; False when it was already closed."""

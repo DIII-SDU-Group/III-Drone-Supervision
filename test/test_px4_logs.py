@@ -229,6 +229,20 @@ def test_gate_closed_waits_then_resumes(rig):
     assert wait_until(lambda: rig.downloaded_ids() == [1] and rig.status()["state"] == "idle")
 
 
+def test_a_gate_reason_waits_for_the_clock(rig):
+    rig.flight("2026-12-02T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", 6000)
+    rig.gate_open = "waiting for the onboard clock to synchronize"
+    rig.start()
+    assert wait_until(lambda: rig.status()["state"] == "waiting_for_clock")
+    assert rig.status()["detail"] == "waiting for the onboard clock to synchronize"
+    assert rig.status()["blocking"] is False
+    time.sleep(0.1)
+    assert rig.vehicle.list_calls == 0 and rig.vehicle.downloads == []
+    rig.gate_open = True
+    assert wait_until(lambda: rig.downloaded_ids() == [1] and rig.status()["state"] == "idle")
+
+
 def _slow_backfill(rig, size=2_000_000):
     rig.flight("2026-12-02T10:00:00Z", None)
     rig.vehicle.add_entry(1, "2026-12-02T10:05:00Z", size)

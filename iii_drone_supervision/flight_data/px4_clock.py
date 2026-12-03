@@ -143,8 +143,11 @@ class ChronyClockMonitor:
         tracking: Callable[[], str] = run_chronyc_tracking,
         cache_seconds: float = CHRONY_CACHE_SECONDS,
         monotonic: Callable[[], float] = time.monotonic,
+        missing_chrony_settled: bool = False,
     ):
         self._tracking = tracking
+        # Without chrony (a devcontainer) the clock is the host's: trusted.
+        self._missing_chrony_settled = missing_chrony_settled
         self._cache_seconds = cache_seconds
         self._monotonic = monotonic
         self._cached: tuple[float, ClockSyncState] | None = None
@@ -155,6 +158,11 @@ class ChronyClockMonitor:
             return self._cached[1]
         try:
             state = parse_chronyc_tracking(self._tracking())
+        except FileNotFoundError as exc:
+            if self._missing_chrony_settled:
+                state = ClockSyncState(False, True, "chrony is not installed; the system clock is trusted")
+            else:
+                state = ClockSyncState(True, False, f"chrony tracking unavailable: {exc}")
         except (OSError, subprocess.SubprocessError) as exc:
             state = ClockSyncState(True, False, f"chrony tracking unavailable: {exc}")
         self._cached = (now, state)

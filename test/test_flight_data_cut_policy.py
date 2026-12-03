@@ -54,6 +54,24 @@ def test_arm_takeoff_land_disarm_cuts():
     assert steps[4][-1] == Decision("cut", "cut", {"reason": "disarmed"})
 
 
+def test_a_disarm_reported_in_air_lands_first_and_a_lagging_in_air_is_no_takeoff():
+    policy = CutPolicy()
+    steps = run(
+        policy,
+        {},
+        {"armed": True},
+        {"armed": True, "in_air": True},
+        # PX4's landed state lags the disarm by a moment.
+        {"armed": False, "in_air": True},
+        {"armed": False, "in_air": True},
+        {"armed": False, "in_air": False},
+        {"armed": True, "in_air": True},
+    )
+    assert [names(step) for step in steps] == [
+        [], ["armed"], ["takeoff"], ["landed", "disarmed", "cut"], [], [], ["armed", "takeoff"],
+    ]
+
+
 def test_boot_armed_opens_the_flight_and_cuts_at_the_first_disarm():
     policy = CutPolicy()
     first = policy.update(inputs(armed=True, in_air=True), NOW)

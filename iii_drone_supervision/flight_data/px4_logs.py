@@ -32,9 +32,11 @@ Rules (findings of the Runtime stager, kept):
 
 - downloads run only while ``gate()`` is True (the daemon computes it:
   disarmed, and on ``real``/``opti_track`` also the link nodes stopped,
-  ``III_PX4_LOG_DOWNLOAD_WHEN``) and the PX4 link is connected; the gate
-  closing (arming) or ``cancel()`` cancels the running download. Pending work
-  resumes when the gate opens again;
+  ``III_PX4_LOG_DOWNLOAD_WHEN``, and the onboard clock trusted) and the PX4
+  link is connected; a gate returning a string is closed for that reason
+  (state ``waiting_for_clock``); the gate closing (arming) or ``cancel()``
+  cancels the running download. Pending work resumes when the gate opens
+  again;
 - MAVSDK (v3.17.4) cannot stop a download once started: closing the stream
   only stops the progress reports, ``LOG_REQUEST_END`` is not sent, and
   ``mavsdk_server`` keeps requesting the rest of the log from PX4 (which
@@ -396,7 +398,7 @@ class Px4LogDownloader:
         profile_root: Callable[[], Path],
         flights: Callable[[], list[Any]],
         on_event: Callable[[str, str | None, dict], None] | None = None,
-        gate: Callable[[], bool],
+        gate: Callable[[], bool | str],
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         enabled: bool = True,
@@ -592,11 +594,14 @@ class Px4LogDownloader:
         if not connected:
             return ("idle", "waiting for the PX4 link")
         try:
-            open_ = bool(self._gate())
+            verdict = self._gate()
         except Exception as exc:
-            open_ = False
+            verdict = False
             self._fail(f"the PX4 log download gate failed: {exc}")
-        if open_:
+        if isinstance(verdict, str):
+            # The gate's own reason (the onboard clock is not trusted yet).
+            return ("waiting_for_clock", verdict)
+        if verdict:
             return None
         try:
             armed = self._link.telemetry().armed
@@ -621,7 +626,7 @@ class Px4LogDownloader:
             raise _Interrupted(cancel)
         closed = self._closed_state()
         if closed is not None:
-            raise _Interrupted(closed[1], keep_after_cut=closed[0] == "idle")
+            raise _Interrupted(closed[1], keep_after_cut=closed[0] in ("idle", "waiting_for_clock"))
         if backfill and pause is not None:
             raise _Interrupted(f"back-fill paused: {pause}", keep_after_cut=True)
 
