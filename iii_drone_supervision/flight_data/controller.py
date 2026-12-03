@@ -560,6 +560,7 @@ class FlightDataController:
         for profile_root in profiles:
             close_stale_open_flights(profile_root, now)
             for span in layout.list_flights(profile_root):
+                self._guard(f"summarizing the bags of {span.id}", self._resummarize, span.path)
                 for bag in bags_needing_reindex(span.path):
                     self._spawn(self._reindex_job, bag)
         if self._profile:
@@ -571,6 +572,25 @@ class FlightDataController:
     def _reindex_job(self, bag: Path) -> None:
         if not self._guard(f"reindexing {bag}", self._reindex, bag):
             self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
+            return
+        self._guard(f"summarizing the bags of {bag.parent.name}", self._resummarize, bag.parent)
+
+    def _resummarize(self, path: Path) -> None:
+        """A closed flight's rosbag summary from its bag folders on disk.
+
+        Older daemons noted only ``rosbag`` (``directory``), measured while
+        the bag was still being written (the size at the cut, before ros2
+        bag's last flush).
+        """
+        record = self._record_by_path(path)
+        if record is None or record is self._record:
+            return
+        rosbag = dict(record.data.get("rosbag") or {})
+        directories = [bag.name for bag in bag_directories(path)]
+        size = bags_size(path)
+        if "directory" not in rosbag and rosbag.get("directories") == directories and rosbag.get("size_bytes") == size:
+            return
+        record.set_rosbag(directories=directories, size_bytes=size)
 
     def on_boot(self, profile: str) -> None:
         """III boot: open a flight unless one is open for this profile."""

@@ -636,6 +636,43 @@ def test_a_daemon_start_reindexes_a_closed_flights_bag_a_power_loss_left_without
     assert harness.reindexed == [landed.rosbag_dir]
 
 
+def test_a_daemon_start_rewrites_old_bag_summaries_from_the_bags_on_disk(tmp_path):
+    profile_root = tmp_path / "flight-data" / "real"
+    old = FlightRecord.open(profile_root, profile="real", reason="iii_boot", now=START - timedelta(hours=1))
+    for name, size in (("rosbag", 23_250), ("rosbag_2", 1_486_188)):
+        (old.path / name).mkdir()
+        (old.path / name / f"{name}_0.mcap").write_bytes(b"\0" * size)
+        (old.path / name / "metadata.yaml").write_text("rosbag2_bagfile_information: {}\n")
+    # An older daemon's summary: one folder, measured before the last flush.
+    old.set_rosbag(directory="rosbag", size_bytes=1_318_912, topic_count=29, manifest="real")
+    old.close("cut", now=START - timedelta(minutes=50))
+
+    Harness(tmp_path).controller.start()
+
+    rosbag = flight_yaml(old.path)["rosbag"]
+    metadata = 2 * len("rosbag2_bagfile_information: {}\n")
+    assert rosbag == {"directories": ["rosbag", "rosbag_2"], "size_bytes": 23_250 + 1_486_188 + metadata,
+                      "topic_count": 29, "manifest": "real"}
+
+
+def test_the_summary_takes_the_bag_size_once_its_background_stop_finalized_it(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(in_air=True)
+    harness.step(30.0, in_air=False)
+    harness.step(armed=False)
+    assert harness.record() is not first
+    # Noted at the cut while ros2 bag was still writing; it then flushes the rest.
+    assert flight_yaml(first.path)["rosbag"]["size_bytes"] == 1234
+    with (first.path / "rosbag" / "rosbag_0.mcap").open("ab") as bag:
+        bag.write(b"\0" * 766)
+    harness.step(1.0)  # the next recorder poll reports the background stop
+
+    assert flight_yaml(first.path)["rosbag"]["size_bytes"] == 2000
+    assert flight_yaml(harness.record().path)["rosbag"]["size_bytes"] == 0
+
+
 def test_a_clean_daemon_stop_closes_the_flight_and_the_next_start_reopens(tmp_path):
     harness = booted(tmp_path)
     first = harness.record()

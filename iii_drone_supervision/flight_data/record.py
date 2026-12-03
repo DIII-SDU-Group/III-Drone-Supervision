@@ -347,6 +347,8 @@ class FlightRecord:
         self._require_writable()
         with self._lock:
             rosbag = dict(self._data.get("rosbag") or {})
+            if "directories" in info:
+                rosbag.pop("directory", None)  # the single folder older daemons noted
             rosbag.update(info)
             self._data["rosbag"] = rosbag
             self._write()
