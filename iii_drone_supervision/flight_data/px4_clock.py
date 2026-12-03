@@ -26,7 +26,10 @@ Both sources are UTC. PX4 has no time zone: its clock, log names
 computer's clock and the flight data.
 
 It checks 5 s after the link connects and then every 30 s, on the
-``real`` and ``opti_track`` profiles only. Each check runs through
+``real`` and ``opti_track`` profiles only. After a flight controller reboot
+(the link connects again) it checks at once (``iii px4 reboot`` calls
+``check_now``) and a setting from before the reboot does not hold back a new
+one. Each check runs through
 ``Px4Link.run``, which holds the lock the PX4 log downloader holds for each
 listing and download, so their MAVLink traffic never interleaves. PX4's time
 is read with ``date -u`` in the same shell (PX4 does not stream
@@ -400,10 +403,17 @@ class Px4ClockKeeper:
         )
         with self._lock:
             last = self._last_set
+        try:
+            since = self._link.connected_since()
+        except Exception:
+            since = None
         if (
             decision.set_clock
             and last is not None
             and self._monotonic() - last[0] < RETRY_AFTER_SET_SECONDS
+            # A setting from before PX4 last connected (a reboot since) does
+            # not hold back the new one.
+            and not (since is not None and last[0] < since)
         ):
             decision = ClockDecision(
                 False, "set recently; waiting for PX4 to report the new time", decision.offset_seconds

@@ -33,6 +33,14 @@ class FakeVehicle:
         self.list_calls = 0
         self.fail_list = False
         self.lock = threading.Lock()
+        # Action.reboot: PX4 goes quiet for reboot_down_s, then answers
+        # heartbeats, then parameters after param_delay_s more.
+        self.reboots = 0
+        self.deny_reboot: str | None = None
+        self.reboot_returns = True
+        self.reboot_down_s = 0.2
+        self.param_delay_s = 0.1
+        self.params_ready = True
 
     def add_entry(self, id_: int, date: str, size: int) -> SimpleNamespace:
         entry = SimpleNamespace(id=id_, date=date, size_bytes=size)
@@ -164,6 +172,41 @@ class _LogFiles:
                 threading.Thread(target=keep_sending, daemon=True).start()
 
 
+class _Action:
+    def __init__(self, vehicle: FakeVehicle):
+        self._vehicle = vehicle
+
+    async def reboot(self) -> None:
+        vehicle = self._vehicle
+        vehicle.reboots += 1
+        if vehicle.deny_reboot:
+            raise RuntimeError(vehicle.deny_reboot)
+
+        def cycle() -> None:
+            vehicle.params_ready = False
+            vehicle.connected = False
+            if not vehicle.reboot_returns:
+                return
+            time.sleep(vehicle.reboot_down_s)
+            vehicle.connected = True
+            time.sleep(vehicle.param_delay_s)
+            vehicle.params_ready = True
+
+        threading.Thread(target=cycle, daemon=True).start()
+
+
+class _Param:
+    def __init__(self, vehicle: FakeVehicle):
+        self._vehicle = vehicle
+        self.reads: list[str] = []
+
+    async def get_param_int(self, name: str) -> int:
+        self.reads.append(name)
+        if not self._vehicle.params_ready:
+            raise RuntimeError("PARAM_REQUEST_READ timed out")
+        return 4001
+
+
 class FakeSystem:
     def __init__(self, vehicle: FakeVehicle | None = None):
         self.vehicle = vehicle or FakeVehicle()
@@ -171,6 +214,8 @@ class FakeSystem:
         self.telemetry = _Telemetry(self.vehicle)
         self.shell = _Shell(self.vehicle)
         self.log_files = _LogFiles(self.vehicle)
+        self.action = _Action(self.vehicle)
+        self.param = _Param(self.vehicle)
         self.closed = False
 
     async def close(self) -> None:

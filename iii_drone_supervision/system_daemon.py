@@ -21,6 +21,21 @@ While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
 ``kill_session`` does nothing else: the CLI asks before it kills the tmux
 session.
 
+``{"command": "px4_reboot", "force": false, "check": false}`` reboots the
+flight controller through the PX4 link (``iii px4 reboot``); it answers at
+once and is refused unless PX4 reports disarmed and landed (``force``
+overrides only a state PX4 has not reported), no mission or custom
+operation is active, no PX4 log downloads, no lifecycle command is queued
+or running and III's flight stack is stopped::
+
+    {"ok": true, "result": {"allowed": true, "refusals": [], "px4_reboot": {"state": "sending", ...}}}
+    {"ok": false, "code": "PX4_REBOOT_REFUSED", "error": "...", "refusals": [{"code", "reason", "resolve", "overridable"}]}
+
+``"check": true`` only reports the refusals. ``{"command":
+"px4_reboot_status"}`` follows the reboot (``px4_reboot`` in the
+``flight_data`` status too); ``boot``, ``start`` and ``restart`` are refused
+while it runs (``PX4_REBOOT_IN_PROGRESS``).
+
 It also owns live visualization (``visualization.controller``,
 docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
 ``{"command": "viz_stop"}`` and ``{"command": "viz_status"}``, answered at
@@ -42,7 +57,7 @@ from queue import Empty, Queue
 import signal
 import socketserver
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import traceback
 
 from .system_manager import SystemManager
@@ -153,6 +168,51 @@ def _gate(flight_data, command: str) -> dict | None:
 
 
 VIZ_COMMANDS = ("viz_start", "viz_stop", "viz_status")
+# Commands that change the running system: a flight controller reboot waits
+# for them (queued or running).
+LIFECYCLE_COMMANDS = (
+    "boot", "start", "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
+)
+
+
+def _running_entities(manager) -> list[str]:
+    running = getattr(manager, "running_entities", None)
+    if not callable(running):
+        return []
+    try:
+        return sorted(running())
+    except Exception as exc:  # pragma: no cover - defensive runtime path
+        print(f"[system_daemon] reading the running entities failed: {exc}", flush=True)
+        return []
+
+
+def _px4_reboot(manager, flight_data, request: dict, *, lifecycle=()) -> dict:
+    """``px4_reboot``: answered at once; the reboot runs on its own thread."""
+    if flight_data is None or not hasattr(flight_data, "request_px4_reboot"):
+        return {"ok": False, "code": "PX4_REBOOT_REFUSED",
+                "error": "flight data (which owns the PX4 link) is not running in this daemon"}
+    try:
+        reply = flight_data.request_px4_reboot(
+            force=bool(request.get("force")),
+            check=bool(request.get("check")),
+            lifecycle=list(lifecycle),
+            running=_running_entities(manager),
+        )
+    except Exception as exc:  # never fail the daemon
+        traceback.print_exc()
+        return {"ok": False, "error": f"the PX4 reboot request failed: {exc}"}
+    if not reply.get("ok"):
+        return reply
+    return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
+
+
+def _px4_reboot_status(flight_data) -> dict:
+    if flight_data is None or not hasattr(flight_data, "px4_reboot_status"):
+        return {"ok": True, "result": {"px4_reboot": {"active": False, "state": "unavailable"}}}
+    try:
+        return {"ok": True, "result": {"px4_reboot": flight_data.px4_reboot_status()}}
+    except Exception as exc:  # never fail the daemon
+        return {"ok": False, "error": f"the PX4 reboot status failed: {exc}"}
 
 
 class _DaemonHandler(socketserver.StreamRequestHandler):
@@ -173,6 +233,19 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = _kill_session(self.server.flight_data)  # type: ignore[attr-defined]
         elif command == "flight_data_px4_download":
             response = _px4_download(self.server.flight_data, request)  # type: ignore[attr-defined]
+        elif command == "px4_reboot":
+            runtime = getattr(self.server, "runtime", None)
+            if runtime is None:
+                response = _px4_reboot(self.server.manager, self.server.flight_data, request)  # type: ignore[attr-defined]
+            else:
+                # Atomic against a lifecycle command being queued meanwhile.
+                with runtime.lifecycle_lock:
+                    response = _px4_reboot(
+                        self.server.manager, self.server.flight_data, request,  # type: ignore[attr-defined]
+                        lifecycle=runtime.lifecycle_commands(),
+                    )
+        elif command == "px4_reboot_status":
+            response = _px4_reboot_status(self.server.flight_data)  # type: ignore[attr-defined]
         elif command in VIZ_COMMANDS:
             # Answered at once, not behind a running lifecycle command.
             response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
@@ -202,9 +275,18 @@ class _DaemonRuntime:
         self.visualization = None
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
+        # Lifecycle commands queued or running, for the PX4 reboot's refusal.
+        self.lifecycle_lock = Lock()
+        self._lifecycle: list[str] = []
+
+    def lifecycle_commands(self) -> list[str]:
+        return list(self._lifecycle)
 
     def dispatch(self, request: dict) -> dict:
         queued = _QueuedRequest(request=request, done=Event())
+        if request.get("command") in LIFECYCLE_COMMANDS:
+            with self.lifecycle_lock:
+                self._lifecycle.append(str(request.get("command")))
         self._requests.put(queued)
         timeout_sec = float(
             request.get("daemon_timeout_sec")
@@ -227,9 +309,16 @@ class _DaemonRuntime:
                 except Empty:
                     break
 
-                queued.response = await _handle_request(
-                    self.manager, queued.request, self.flight_data, visualization=self.visualization
-                )
+                try:
+                    queued.response = await _handle_request(
+                        self.manager, queued.request, self.flight_data, visualization=self.visualization
+                    )
+                finally:
+                    command = queued.request.get("command")
+                    if command in LIFECYCLE_COMMANDS:
+                        with self.lifecycle_lock:
+                            if command in self._lifecycle:
+                                self._lifecycle.remove(command)
                 queued.done.set()
                 processed = True
 
@@ -321,6 +410,10 @@ async def _handle_request(manager: SystemManager, request: dict, flight_data=Non
             return {"ok": True, "result": {"allowed": True}}
         if command == "flight_data_px4_download":
             return _px4_download(flight_data, request)
+        if command == "px4_reboot":
+            return _px4_reboot(manager, flight_data, request)
+        if command == "px4_reboot_status":
+            return _px4_reboot_status(flight_data)
         if command == "runtime_status":
             return {"ok": True, "result": manager.runtime_snapshot()}
         if command == "list_nodes":
@@ -388,6 +481,7 @@ def serve(socket_path: Path) -> None:
             traceback.print_exc()
         server = _DaemonServer(str(socket_path), manager, flight_data, viz)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
+        server.runtime = runtime  # type: ignore[attr-defined]
         server_thread = Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
         )

@@ -25,6 +25,14 @@ system daemon:
   a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
   ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
   stop the arming check that keeps the aircraft on the ground meanwhile;
+  while the flight controller reboots, ``boot``, ``start`` and ``restart``
+  are refused (``PX4_REBOOT_IN_PROGRESS``);
+- the flight controller reboot (``request_px4_reboot``, ``iii px4 reboot``,
+  ``px4_reboot.Px4Rebooter``): refused unless PX4 reports disarmed and
+  landed, no mission or custom operation is active, no PX4 log downloads, no
+  lifecycle command runs and III's flight stack is stopped; sent through the
+  PX4 link and followed until PX4's parameters answer again, with
+  ``px4_reboot`` events in the open flight and a clock check after it;
 - the onboard clock: a flight opened while chrony has not synchronized the
   clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
   is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
@@ -66,6 +74,7 @@ from .cut_policy import CutInputs, CutPolicy
 from .arming_lock import DownloadArmingLock
 from .journal import COPY_PERIOD_S, JournalCopier
 from .node_logs import FlightLogRouter
+from . import px4_reboot
 from .record import CUT_OFF_REASON, FlightRecord, close_stale_open_flights
 from .recorder import (
     BagRecorder,
@@ -212,6 +221,7 @@ class FlightDataController:
         spawn: Callable[..., None] | None = None,
         clock_state: Callable[[], Any] | None = None,
         boot_id: Callable[[], str] = read_boot_id,
+        rebooter_factory: Callable[..., Any] | None = None,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -265,6 +275,8 @@ class FlightDataController:
         self._keeper: Any = None
         self._keeper_profile: str | None = None
         self._downloader: Any = None
+        self._rebooter_factory = rebooter_factory
+        self._rebooter: Any = None
 
         self._last_armed: bool | None = None
         self.arming_lock = DownloadArmingLock(lambda: self._ros_inputs)
@@ -1050,7 +1062,18 @@ class FlightDataController:
     # -- refusals -----------------------------------------------------------------------
 
     def command_gate(self, command: str) -> dict | None:
-        """A refusal while a PX4 log downloads (III's arming check must keep running)."""
+        """A refusal while a PX4 log downloads (III's arming check must keep running)
+        or while the flight controller reboots (no PX4 to start III against)."""
+        rebooter = self._rebooter
+        if command in px4_reboot.GATED_COMMANDS and rebooter is not None and rebooter.active:
+            status = rebooter.status()
+            return {
+                "ok": False,
+                "code": px4_reboot.PX4_REBOOT_IN_PROGRESS,
+                "error": f"the flight controller is rebooting ({status.get('detail') or status.get('state')}); "
+                         "try again once it is back ('iii px4 reboot' reports it)",
+                "px4_reboot": status,
+            }
         if command not in GATED_COMMANDS:
             return None
         downloader = self._downloader
@@ -1069,6 +1092,101 @@ class FlightDataController:
                 "px4_log": status,
             }
         return None
+
+    # -- the flight controller reboot -----------------------------------------------------
+
+    def _ensure_rebooter(self) -> Any:
+        if self._rebooter is None and self._link is not None:
+            options = dict(on_event=self._on_reboot_event, after_return=self._after_reboot)
+            factory = self._rebooter_factory or px4_reboot.Px4Rebooter
+            self._rebooter = factory(self._link, **options)
+        return self._rebooter
+
+    def _on_reboot_event(self, name: str, fields: dict) -> None:
+        self.event(name, **fields)
+
+    def _after_reboot(self) -> dict | None:
+        """PX4 is back: the clock keeper checks (and sets) PX4's clock at once."""
+        keeper = self._keeper
+        if keeper is None or not getattr(keeper, "enabled", False):
+            return {"source": "not managed", "detail": "this profile's PX4 keeps its own clock"}
+        keeper.check_now()
+        state = keeper.status()
+        return {key: state.get(key) for key in ("source", "detail", "offset_seconds", "last_set_at", "last_error")}
+
+    def px4_reboot_status(self) -> dict:
+        rebooter = self._rebooter
+        if rebooter is None:
+            return {"active": False, "state": "idle", "id": None}
+        return rebooter.status()
+
+    def px4_reboot_refusals(
+        self, *, lifecycle: Sequence[str] = (), running: Sequence[str] = ()
+    ) -> list[px4_reboot.Refusal]:
+        """Why the flight controller must not reboot now (read right before sending)."""
+        link = self._link
+        telemetry = self._guard("reading the PX4 link", self._telemetry)
+        link_error = None
+        if link is not None:
+            status = self._guard("reading the PX4 link", link.status) or {}
+            link_error = status.get("last_error")
+        else:
+            link_error = "the system daemon has no PX4 link"
+        inputs = self._ros_inputs
+        snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
+        downloader = self._downloader
+        px4_log = self._guard("reading the PX4 log download", downloader.status) if downloader is not None else None
+        return px4_reboot.refusals(
+            telemetry=telemetry,
+            link_error=link_error,
+            inputs=snapshot,
+            px4_log=px4_log,
+            px4_log_message=px4_log_download_message,
+            lifecycle=lifecycle,
+            running=running,
+            reboot=self.px4_reboot_status(),
+        )
+
+    def request_px4_reboot(
+        self,
+        *,
+        force: bool = False,
+        check: bool = False,
+        lifecycle: Sequence[str] = (),
+        running: Sequence[str] = (),
+    ) -> dict:
+        """The daemon's ``px4_reboot`` command, answered at once.
+
+        ``check``: only the refusals (``iii px4 reboot --dry-run`` and the
+        CLI's look before it stops III). Otherwise the reboot starts unless a
+        refusal ``force`` does not override remains; ``px4_reboot_status()``
+        follows it.
+        """
+        found = self.px4_reboot_refusals(lifecycle=lifecycle, running=running)
+        remaining = px4_reboot.blocking(found, force=force)
+        reply: dict[str, Any] = {
+            "refusals": [refusal.as_dict() for refusal in found],
+            "blocking": [refusal.code for refusal in remaining],
+            "iii_running": sorted(running),
+            "px4_reboot": self.px4_reboot_status(),
+        }
+        if check:
+            return {"ok": True, "allowed": not remaining, **reply}
+        if remaining:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED,
+                    "error": px4_reboot.describe(remaining), **reply}
+        rebooter = self._ensure_rebooter()
+        if rebooter is None:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED,
+                    "error": "the system daemon has no PX4 link", **reply}
+        overridden = [refusal.code for refusal in found if refusal not in remaining]
+        try:
+            status = rebooter.start(forced=bool(overridden), overridden=overridden)
+        except RuntimeError as exc:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED, "error": str(exc), **reply}
+        print("[flight_data] flight controller reboot requested" + (f" (--force: {', '.join(overridden)})" if overridden else ""),
+              flush=True)
+        return {"ok": True, "allowed": True, **reply, "px4_reboot": status}
 
     # -- the tick -----------------------------------------------------------------------
 
@@ -1318,5 +1436,6 @@ class FlightDataController:
             "px4_link": part("PX4 link status", self._px4_link_status, {"connected": False}),
             "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),
             "storage": part("storage status", self._storage_status, {}),
+            "px4_reboot": part("PX4 reboot status", self.px4_reboot_status, {"active": False, "state": "unknown"}),
             "error": self._last_error,
         }

@@ -314,7 +314,8 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     status = harness.controller.status()
 
     assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log",
-                           "storage", "error"}
+                           "storage", "px4_reboot", "error"}
+    assert status["px4_reboot"] == {"active": False, "state": "idle", "id": None}
     assert status["root"] == str(harness.root) and status["profile"] == "real"
     assert set(status["flight"]) == {
         "id", "dir", "started_at", "start_reason", "armed", "in_air", "takeoffs", "airborne_seconds",

@@ -94,6 +94,27 @@ def test_sets_a_clock_that_is_off_without_gps(link):
     assert "recently" in decision.reason
 
 
+def test_a_reboot_lifts_the_pause_after_a_setting(link):
+    vehicle = link.system.vehicle
+    vehicle.clock_offset = -3600.0
+    keeper = _keeper(link)
+    assert keeper.check_now().set_clock
+    # PX4 reboots (the link drops and connects again) and restores an old time.
+    vehicle.connected = False
+    assert wait_until(lambda: link.connected_since() is None)
+    vehicle.connected = True
+    assert wait_until(lambda: link.connected_since() is not None)
+    # The fake streams only changes: report the disarmed state again.
+    vehicle.armed = True
+    assert wait_until(lambda: link.telemetry().armed is True)
+    vehicle.armed = False
+    assert wait_until(lambda: link.telemetry().armed is False)
+    vehicle.clock_offset = -600.0
+    decision = keeper.check_now()
+    assert decision is not None and decision.set_clock
+    assert abs(vehicle.clock_offset) < 2.0
+
+
 @pytest.mark.parametrize(
     "change, reason",
     [
