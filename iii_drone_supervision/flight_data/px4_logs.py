@@ -7,7 +7,7 @@ disarm, then from each arm until disarm), so a log is closed at a disarm.
 After a cut the daemon calls ``request_after_cut(flight_id)``. The downloader
 lists PX4's logs until the newest one held still (name and size equal across
 two listings ``STABLE_SECONDS`` apart), then downloads it FIRST into the flight
-that just ended (``<flight>/px4/<UTC start>Z.ulg``). While that runs
+that just ended (``<flight>/px4/<UTC creation>Z.ulg``). While that runs
 ``status()['blocking']`` is True: the daemon refuses boot, start, restart,
 shutdown and kill-session and the CLI refuses deploys, parameter baselines,
 flight controller reboots and mission starts. Then the back-fill starts:
@@ -15,11 +15,13 @@ every closed log not staged anywhere under the profile's tree (by name and
 size; ``<profile>/**/px4/`` including ``unknown/px4/``), newest first, one at a
 time, into:
 
-- the flight whose span contains the log's start;
-- else, for a log that started before a flight (PX4 booted before III), the
-  first flight after its start that it runs into (its end, estimated by the
-  next log's start, is after that flight's start);
-- else ``<profile>/unknown/px4/<UTC start>Z.ulg``; an undated log (PX4 had no
+- the flight in which it ended: PX4 lists a log with its last-written time,
+  which is the disarm that closed it. That disarm is also the cut, so the
+  log closes a moment after the next flight opened; the flight that contains
+  the listed time minus ``CLOSE_GRACE_SECONDS`` is the one it belongs to. A
+  log PX4 started before III booted ends in the first flight like any other;
+- else (it ended outside every flight, e.g. before this tree existed)
+  ``<profile>/unknown/px4/<UTC creation>Z.ulg``; an undated log (PX4 had no
   clock, year < 2000) goes to ``unknown/px4/undated/log_id<id>_<size>.ulg``.
 
 The back-fill never blocks: ``pause_backfill(reason)`` stops it (a refused
@@ -61,7 +63,6 @@ the flight's or ``unknown``'s ``px4/`` folder): ``px4_log_download_started``
 
 from __future__ import annotations
 
-import bisect
 import contextlib
 import asyncio
 from dataclasses import dataclass
@@ -77,6 +78,15 @@ from typing import Any, Callable, Iterable
 from .layout import PX4_DIRECTORY, UNKNOWN_DIRECTORY, parse_iso8601
 from .px4_link import Px4LinkUnavailable
 
+# PX4 closes a log at the disarm that cuts the flight, a moment after the cut
+# opened the next flight; a log is assigned by its listed (last-written) time
+# minus this.
+CLOSE_GRACE_SECONDS = 5.0
+# Attempts at the newest log after a cut (a listing can time out while
+# mavsdk_server still finishes a cancelled transfer) before the back-fill
+# takes it.
+AFTER_CUT_ATTEMPTS = 3
+AFTER_CUT_RETRY_SECONDS = 5.0
 # A log whose size and date held still across this long is closed.
 STABLE_SECONDS = 3.0
 # Listings of the newest log after a cut before giving up on it closing.
@@ -160,20 +170,6 @@ def chronological(entry: Px4LogEntry) -> tuple[int, datetime, int]:
     return (1, when, entry.id)
 
 
-def next_starts(entries: Iterable[Px4LogEntry]) -> Callable[[Px4LogEntry], datetime | None]:
-    """A log's end is estimated by the next log's start (None for the newest)."""
-    starts = sorted({when for when in (entry.when for entry in entries) if when is not None})
-
-    def next_start(entry: Px4LogEntry) -> datetime | None:
-        when = entry.when
-        if when is None:
-            return None
-        index = bisect.bisect_right(starts, when)
-        return starts[index] if index < len(starts) else None
-
-    return next_start
-
-
 # -- flights ------------------------------------------------------------------------
 
 
@@ -211,17 +207,19 @@ def flight_spans(flights: Iterable[Any]) -> list[_Span]:
     return spans
 
 
-def assign_flight(entry: Px4LogEntry, end: datetime | None, spans: list[_Span]) -> _Span | None:
-    """The flight a log belongs to; None: ``unknown``."""
-    start = entry.when
-    if start is None:
+def assign_flight(entry: Px4LogEntry, spans: list[_Span]) -> _Span | None:
+    """The flight a log ended in; None: ``unknown``.
+
+    ``entry.when`` is PX4's listed time, when the log was last written: the
+    disarm that closed it, which is also the cut that opened the next flight.
+    """
+    closed = entry.when
+    if closed is None:
         return None
+    at = closed - timedelta(seconds=CLOSE_GRACE_SECONDS)
     for span in spans:
-        if span.start <= start and (span.end is None or start < span.end):
+        if span.start <= at and (span.end is None or at < span.end):
             return span
-    later = [span for span in spans if span.start > start]
-    if later and (end is None or end > later[0].start):
-        return later[0]
     return None
 
 
@@ -411,6 +409,8 @@ class Px4LogDownloader:
         drain_stall_s: float = DRAIN_STALL_SECONDS,
         min_download_rate_bps: float = MIN_DOWNLOAD_RATE_BPS,
         download_timeout_margin_s: float = DOWNLOAD_TIMEOUT_MARGIN_SECONDS,
+        after_cut_attempts: int = AFTER_CUT_ATTEMPTS,
+        after_cut_retry_s: float = AFTER_CUT_RETRY_SECONDS,
     ):
         self._link = link
         self._profile_root = profile_root
@@ -429,6 +429,8 @@ class Px4LogDownloader:
         self._drain_stall = drain_stall_s
         self._min_rate = min_download_rate_bps
         self._timeout_margin = download_timeout_margin_s
+        self._after_cut_attempts = max(1, after_cut_attempts)
+        self._after_cut_retry = after_cut_retry_s
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -438,6 +440,8 @@ class Px4LogDownloader:
         self._after_cut: str | None = None
         self._cancel_reason: str | None = None
         self._pause_reason: str | None = None
+        # Failed attempts at a cut's newest log, by flight (the worker's).
+        self._after_cut_failures: dict[str, int] = {}
         # The worker's state.
         self._state = "idle" if enabled else "disabled"
         self._blocking = False
@@ -673,12 +677,13 @@ class Px4LogDownloader:
             return True
         if self._drains:
             names = ", ".join(drain.path.name for drain in self._drains)
-            self._set(
-                "draining",
+            sending = (
                 f"PX4 is still sending the cancelled log ({names}); MAVSDK cannot stop a "
-                "download, waiting for it to finish",
-                blocking=after_cut is not None,
+                "download, waiting for it to finish"
             )
+            if after_cut is not None:
+                sending = f"flight {after_cut} ended: its PX4 log downloads once {sending[0].lower()}{sending[1:]}"
+            self._set("draining", sending, blocking=after_cut is not None)
             return owed
         if after_cut is not None:
             try:
@@ -686,13 +691,31 @@ class Px4LogDownloader:
             except _Interrupted as interrupted:
                 self._interrupted(interrupted, after_cut=True)
             except Exception as exc:
+                message = f"downloading the newest PX4 log of flight {after_cut} failed: {exc}"
+                self._fail(message)
+                attempts = self._after_cut_failures.get(after_cut, 0) + 1
+                self._after_cut_failures[after_cut] = attempts
+                if attempts < self._after_cut_attempts:
+                    # Still refusing commands: a listing can time out while
+                    # mavsdk_server finishes a cancelled transfer.
+                    self._set(
+                        "waiting_for_log_close",
+                        f"{message}; retrying ({attempts + 1}/{self._after_cut_attempts})",
+                        blocking=True,
+                    )
+                    self._stop.wait(self._after_cut_retry)
+                    return True
                 # Never keep refusing commands over a failing download: the
-                # back-fill retries the log.
-                self._fail(f"downloading the newest PX4 log of flight {after_cut} failed: {exc}")
+                # back-fill takes the log into the flight it ended in.
+                self._after_cut_failures.pop(after_cut, None)
+                self._emit("error", after_cut, {"detail": f"{message}; left to the back-fill"})
                 with self._lock:
                     if self._after_cut == after_cut:
                         self._after_cut = None
+                    self._blocking = False
                 self._set("idle", "the newest PX4 log failed; left to the back-fill", blocking=False)
+            else:
+                self._after_cut_failures.pop(after_cut, None)
             return True
         if owed and paused is None:
             try:
@@ -846,7 +869,7 @@ class Px4LogDownloader:
             span = next((span for span in flight_spans(self._flights()) if span.id == flight_id), None)
             if span is None and newest.when is not None:
                 spans = flight_spans(self._flights())
-                span = assign_flight(newest, None, spans)
+                span = assign_flight(newest, spans)
             target = self._target(newest, span)
             self._download(newest, closed[newest], target, first=True)
             done_detail = f"downloaded {target.file} first"
@@ -869,14 +892,13 @@ class Px4LogDownloader:
         )
         with self._lock:
             self._pending_count = len(missing)
-        end_of = next_starts(listed)
         for entry in missing:
             with self._lock:
                 if self._after_cut is not None:
                     return False  # the newest log of a cut goes first
             self._wait_for_drains(backfill=True, blocking=False)
             self._check(backfill=True)
-            span = assign_flight(entry, end_of(entry), flight_spans(self._flights()))
+            span = assign_flight(entry, flight_spans(self._flights()))
             target = self._target(entry, span)
             try:
                 self._download(entry, closed[entry], target, first=False)

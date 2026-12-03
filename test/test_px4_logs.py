@@ -13,7 +13,6 @@ from iii_drone_supervision.flight_data.px4_logs import (
     Px4LogEntry,
     assign_flight,
     flight_spans,
-    next_starts,
 )
 from px4_fakes import FakeSystem, Flight, wait_until
 
@@ -107,23 +106,21 @@ def test_entries_and_assignment_rules():
     assert spans[1].end == utc("2026-12-02T11:00:00Z")  # cut off: ends at the next start
     assert spans[2].end is None
 
-    def assign(start: str, end: str | None):
-        span = assign_flight(Px4LogEntry(1, start, 1), utc(end) if end else None, spans)
+    def assign(closed: str):
+        # PX4 lists a log with its last-written time: when it was closed.
+        span = assign_flight(Px4LogEntry(1, closed, 1), spans)
         return span.id if span else None
 
-    assert assign("2026-12-02T10:10:00Z", None) == "f1"
-    assert assign("2026-12-02T10:45:00Z", None) == "f2"
-    assert assign("2026-12-02T12:00:00Z", None) == "f3"
-    # PX4 booted before III: the first flight it runs into.
-    assert assign("2026-12-02T09:55:00Z", "2026-12-02T10:40:00Z") == "f1"
-    # Ended (next log started) before any flight: unknown.
-    assert assign("2026-12-02T09:00:00Z", "2026-12-02T09:55:00Z") is None
-    assert assign_flight(undated, None, spans) is None
-
-    entries = [Px4LogEntry(1, "2026-12-02T09:00:00Z", 1), Px4LogEntry(2, "2026-12-02T10:00:00Z", 1)]
-    end_of = next_starts(entries)
-    assert end_of(entries[0]) == utc("2026-12-02T10:00:00Z")
-    assert end_of(entries[1]) is None
+    assert assign("2026-12-02T10:10:00Z") == "f1"
+    assert assign("2026-12-02T10:45:00Z") == "f2"
+    assert assign("2026-12-02T12:00:00Z") == "f3"
+    # Closed by the disarm that cut f1 at 10:30:00, a moment after f2 opened.
+    assert assign("2026-12-02T10:30:00Z") == "f1"
+    assert assign("2026-12-02T10:30:02Z") == "f1"
+    # Closed before any flight (e.g. yesterday's last log): unknown, not f1.
+    assert assign("2026-12-02T09:55:00Z") is None
+    assert assign("2026-12-01T12:58:45Z") is None
+    assert assign_flight(undated, spans) is None
 
 
 def test_newest_first_after_a_cut_then_back_fill(rig):
@@ -132,9 +129,9 @@ def test_newest_first_after_a_cut_then_back_fill(rig):
     rig.flight("2026-12-02T11:00:00Z", None)
     v = rig.vehicle
     v.add_entry(0, "2026-12-02T09:00:00Z", 5000)   # before any flight -> unknown
-    v.add_entry(1, "2026-12-02T09:55:00Z", 6000)   # PX4 boot log -> f1
+    v.add_entry(1, "2026-12-02T10:05:00Z", 6000)   # PX4 boot log, closed in f1 -> f1
     v.add_entry(2, "2026-12-02T10:10:00Z", 7000)   # -> f1
-    v.add_entry(3, "2026-12-02T10:40:00Z", 400_000)  # the cut's log -> f2, first
+    v.add_entry(3, "2026-12-02T11:00:01Z", 400_000)  # closed at f2's cut -> f2, first
     v.add_entry(4, "1970-01-01T00:00:00Z", 3000)   # undated -> unknown/px4/undated
 
     # The cut: disarmed, but the link nodes are still stopping.
@@ -152,7 +149,7 @@ def test_newest_first_after_a_cut_then_back_fill(rig):
     status = rig.status()
     assert set(status) == STATUS_KEYS
     assert status["blocking"] is True
-    assert status["file"] == "2026-12-02_10-40-00Z.ulg"
+    assert status["file"] == "2026-12-02_11-00-01Z.ulg"
     assert status["flight_id"] == f2.id
     assert status["size_bytes"] == 400_000
 
@@ -160,9 +157,9 @@ def test_newest_first_after_a_cut_then_back_fill(rig):
     assert rig.downloaded_ids() == [3, 2, 1, 0, 4]
     assert rig.status()["blocking"] is False
     assert rig.status()["pending_count"] == 0
-    assert rig.staged("2026-12-02_10-40-00Z.ulg") == [f"2026-12-02/{f2.id}/px4/2026-12-02_10-40-00Z.ulg"]
+    assert rig.staged("2026-12-02_11-00-01Z.ulg") == [f"2026-12-02/{f2.id}/px4/2026-12-02_11-00-01Z.ulg"]
     assert rig.staged("2026-12-02_10-10-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_10-10-00Z.ulg"]
-    assert rig.staged("2026-12-02_09-55-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_09-55-00Z.ulg"]
+    assert rig.staged("2026-12-02_10-05-00Z.ulg") == [f"2026-12-02/{f1.id}/px4/2026-12-02_10-05-00Z.ulg"]
     assert rig.staged("2026-12-02_09-00-00Z.ulg") == ["unknown/px4/2026-12-02_09-00-00Z.ulg"]
     assert rig.staged("log_id4_3000.ulg") == ["unknown/px4/undated/log_id4_3000.ulg"]
     assert (rig.root / "unknown/px4/undated/log_id4_3000.ulg").stat().st_size == 3000
@@ -171,14 +168,14 @@ def test_newest_first_after_a_cut_then_back_fill(rig):
     started = [e for e in rig.events if e[0] == "px4_log_download_started"]
     assert started[0] == (
         "px4_log_download_started", f2.id,
-        {"file": "2026-12-02_10-40-00Z.ulg", "size": 400_000, "first": True},
+        {"file": "2026-12-02_11-00-01Z.ulg", "size": 400_000, "first": True},
     )
     assert all(e[2]["first"] is False for e in started[1:])
     staged = [e for e in rig.events if e[0] == "px4_log_staged"]
     assert [(e[1], e[2]["file"]) for e in staged] == [
-        (f2.id, "2026-12-02_10-40-00Z.ulg"),
+        (f2.id, "2026-12-02_11-00-01Z.ulg"),
         (f1.id, "2026-12-02_10-10-00Z.ulg"),
-        (f1.id, "2026-12-02_09-55-00Z.ulg"),
+        (f1.id, "2026-12-02_10-05-00Z.ulg"),
         (None, "2026-12-02_09-00-00Z.ulg"),
         (None, "undated/log_id4_3000.ulg"),
     ]
@@ -338,12 +335,17 @@ def test_a_failing_listing_never_keeps_blocking(rig):
     f1 = rig.flight("2026-12-02T10:00:00Z", "2026-12-02T10:30:00Z")
     rig.vehicle.fail_list = True
     rig.gate_open = False
-    downloader = rig.start()
+    downloader = rig.start(after_cut_attempts=3, after_cut_retry_s=0.05)
     downloader.request_after_cut(f1.id)
     assert rig.status()["blocking"] is True
     rig.gate_open = True
     assert wait_until(lambda: rig.status()["last_error"] is not None and not rig.status()["blocking"], 5)
     assert "LOG_REQUEST_LIST" in rig.status()["last_error"]
+    # Retried, then left to the back-fill with an error on the flight's timeline.
+    assert rig.vehicle.list_calls >= 3
+    errors = [e for e in rig.events if e[0] == "error"]
+    assert errors and errors[0][1] == f1.id
+    assert "left to the back-fill" in errors[0][2]["detail"]
 
 
 def test_disabled():
