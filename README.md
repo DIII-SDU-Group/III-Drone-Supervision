@@ -179,7 +179,7 @@ Responsibility split:
   Owns operator presentation only.
 
 - `system_manager.py`
-  Owns process runtime, daemon-managed services, lifecycle orchestration, status, and the auto stop.
+  Owns process runtime, daemon-managed services, lifecycle orchestration and status.
 
 - `flight_data/`
   Owns flight data ([`docs/flight-data.md`](../../docs/flight-data.md)): flights and their cuts, the per-flight rosbag, node logs, the journal copy, the PX4 link, clock and log downloads, retention ([`flight_data/controller.py`](iii_drone_supervision/flight_data/controller.py) wires it into the daemon).
@@ -209,11 +209,11 @@ Node output is flight data ([`docs/flight-data.md`](../../docs/flight-data.md)).
 
 ROS's own log files are disabled (`--disable-external-lib-logs` on every launched node, the wrapped `ros2 run` commands and the daemon itself) and launched processes neither write the launch log file nor the screen: the captured output holds the same lines. Without an open flight (before boot, after shutdown) output goes to `<runtime dir>/logs/<entity>/output.log`. `III_FLIGHT_DATA_ROOT` moves the tree for isolated harnesses.
 
-The daemon's `log_dir` returns `<open flight>/logs/<entity>`; `status`, `runtime_status` and `boot` report the open flight as `log_session_id` (its id) and `log_session_dir` (its `logs/` folder), null without a flight. `{"command": "flight_data_status"}` (answered at once) and `flight_data` in the `status` reply carry the open flight, recording, PX4 link, PX4 log download, auto stop and storage.
+The daemon's `log_dir` returns `<open flight>/logs/<entity>`; `status`, `runtime_status` and `boot` report the open flight as `log_session_id` (its id) and `log_session_dir` (its `logs/` folder), null without a flight. `{"command": "flight_data_status"}` (answered at once) and `flight_data` in the `status` reply carry the open flight, recording, PX4 link, PX4 logs and storage. `{"command": "flight_data_px4_download", "flights": [...]}` (answered at once; `iii flight-data pull`) downloads those flights' PX4 logs still on PX4, refused (`PX4_LOG_DOWNLOAD_REFUSED`) unless the aircraft is disarmed and landed and III's PX4 arming check in the mission executor confirms it refuses arming meanwhile (`flight_data/arming_lock.py`).
 
-While the PX4 log closed at the last cut downloads, `boot`, `start`, `restart`, `shutdown` and `kill_session` are refused with `{"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "<file, progress, time left>", "px4_log": {...}}`; `kill_session` exists only for this check (the CLI asks before it kills the tmux session). A back-fill of older logs is paused instead and the command proceeds.
+While a PX4 log downloads, `boot`, `start`, `restart`, `shutdown` and `kill_session` are refused with `{"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "<file, progress, time left>", "px4_log": {...}}` (they would stop the arming check that holds the aircraft on the ground); `kill_session` exists only for this check (the CLI asks before it kills the tmux session).
 
-**Auto stop.** With `III_AUTO_STOP_AFTER_FLIGHT=1` (provisioned on `real` and `opti_track`), a flight cut stops every managed node and service outside the profile's `keep_running_on_auto_stop` (`system_spec.py`) through the normal stop path (reason `auto stop after flight`); `iii system start` brings them back. A cold full `restart` keeps the open flight; `shutdown` closes it; the daemon's stop closes it as `daemon_stop` and its next start opens a `daemon_start` flight.
+**After a flight** III keeps running: a cut only lists PX4's logs into the flight that ended (`on_px4`). A cold full `restart` keeps the open flight; `shutdown` closes it; the daemon's stop closes it as `daemon_stop` and its next start opens a `daemon_start` flight.
 
 The CLI uses daemon-reported log directories for:
 

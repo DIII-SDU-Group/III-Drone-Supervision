@@ -86,7 +86,7 @@ It provides:
 - a long-lived background process owned by systemd
 - Unix-socket request/response handling
 - JSON commands such as `boot`, `start`, `status`, `restart`, `service_start`, `service_stop`, `service_restart`, `log_dir` and `flight_data_status`
-- the flight data module (`flight_data/controller.py`, [`docs/flight-data.md`](../../../docs/flight-data.md)): flights from III boot to shutdown cut at each disarm without a hold, the per-flight rosbag, node output into `<flight>/logs/<entity>/output.log`, the journal copy, the PX4 link client, clock and log downloads, the auto stop after a flight, retention; while the newest PX4 log downloads it refuses `boot`, `start`, `restart`, `shutdown` and `kill_session` (`PX4_LOG_DOWNLOAD_IN_PROGRESS`)
+- the flight data module (`flight_data/controller.py`, [`docs/flight-data.md`](../../../docs/flight-data.md)): flights from III boot to shutdown cut at each disarm without a hold, the per-flight rosbag, node output into `<flight>/logs/<entity>/output.log`, the journal copy, the PX4 link client and clock, PX4's logs (listed at each cut, downloaded on `iii flight-data pull` under III's PX4 arming check), retention; while a PX4 log downloads it refuses `boot`, `start`, `restart`, `shutdown` and `kill_session` (`PX4_LOG_DOWNLOAD_IN_PROGRESS`)
 
 The daemon is intentionally not exposed as a ROS service/action API. This reduces the CLI’s dependency on ROS transport details and keeps the same systemd-owned control surface for native onboard deployment and the devcontainer.
 
