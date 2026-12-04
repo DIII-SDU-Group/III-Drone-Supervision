@@ -44,8 +44,12 @@ system daemon:
   until the clock is trusted and no flight is left to re-date, so no log is
   assigned by a wrong time;
 - the journal copy (every 30 s and at cuts), retention (at each flight open
-  and every few minutes), the storage figures and recovery at daemon start
-  (flights left open closed as cut off; bags without metadata reindexed);
+  and every few minutes; on the aircraft profiles never an unpulled flight),
+  the storage figures and warning, the recording's hard floor (below
+  ``retention.hard_floor_bytes()`` free no bag records; it resumes in the open
+  flight above the floor plus ``FLOOR_RESUME_MARGIN_BYTES``) and recovery at
+  daemon start (flights left open closed as cut off; bags without metadata
+  reindexed);
 - ``status()``: the daemon's ``flight_data`` object (Runtime API, CLI, GUI).
 
 Nothing here may break the system's boot, start or stop: every failure is
@@ -106,6 +110,7 @@ CLOCK_REFERENCE = "clock_reference"
 QUIET_EVENTS = frozenset({
     "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
     "clock_unsynchronized", "clock_synchronized", "px4_clock_set", "px4_log_listing", "px4_sd_card",
+    "storage_warning", "storage_recovered",
 })
 # The PX4 log downloader's events about PX4 rather than one log: noted in the
 # open flight.
@@ -116,7 +121,13 @@ CURRENT_LINK = "current"
 RECORDER_POLL_S = 1.0
 LOG_SYNC_S = 1.0
 RETENTION_PERIOD_S = 300.0
+# While storage is short, retention runs this often (a pull frees space soon).
+RETENTION_SHORT_PERIOD_S = 60.0
 STORAGE_PERIOD_S = 60.0
+# The free space is checked against the hard floor this often.
+FLOOR_CHECK_PERIOD_S = 5.0
+# Recording resumes once the free space is this far above the hard floor.
+FLOOR_RESUME_MARGIN_BYTES = 500_000_000
 ROSBAG_INFO_PERIOD_S = 60.0
 # The same error is written to the timeline at most this often.
 ERROR_REPEAT_S = 60.0
@@ -287,6 +298,10 @@ class FlightDataController:
         self._last_error: str | None = None
         self._error_times: dict[str, float] = {}
         self._storage_used: int | None = None
+        # The last retention pass and the recording's hard-floor stop (its detail).
+        self._retention: retention.Retention | None = None
+        self._recording_blocked: str | None = None
+        self._storage_warning_kind: str | None = None
         self._flight_ends: dict[str, datetime | None] = {}
         self._last_closed: FlightRecord | None = None
         self._last_closed_read = False
@@ -305,6 +320,7 @@ class FlightDataController:
         self._next_journal = 0.0
         self._next_retention = 0.0
         self._next_storage = 0.0
+        self._next_floor_check = 0.0
         self._next_rosbag_info = 0.0
         self._closed = False
 
@@ -637,6 +653,9 @@ class FlightDataController:
         try:
             recorder = self._ensure_recorder()
             record.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
+            if self._below_floor():
+                self._error(f"not recording flight {record.id}: {self._recording_blocked}")
+                return
             self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
         except Exception as exc:
             self._error(f"cannot start recording flight {record.id}: {exc}")
@@ -701,7 +720,11 @@ class FlightDataController:
             try:
                 recorder = self._ensure_recorder()
                 new.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
-                self._write_recorder_events(recorder.handover(new.rosbag_dir, self._output_log(new), wait=False))
+                if self._below_floor():
+                    self._write_recorder_events(recorder.stop())
+                    self._error(f"not recording flight {new.id}: {self._recording_blocked}")
+                else:
+                    self._write_recorder_events(recorder.handover(new.rosbag_dir, self._output_log(new), wait=False))
             except Exception as exc:
                 self._error(f"cannot hand the recording over to flight {new.id}: {exc}")
             self._guard("switching the node logs", self.router.switch, new.logs_dir)
@@ -1275,17 +1298,131 @@ class FlightDataController:
         if not self._profile:
             return
         record = self._record
-        deleted = retention.enforce(
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        result = retention.enforce(
             self.profile_root(),
             open_flight_id=record.id if record is not None else None,
+            keep_unpulled=keep_unpulled,
+            free_space_floor=free_space_floor,
             disk_usage=self._disk_usage,
         )
-        if deleted:
+        if result.deleted:
             with self._records_lock:
-                for flight_id in deleted:
+                for flight_id in result.deleted:
                     self._records.pop(flight_id, None)
-            print(f"[flight_data] retention deleted: {', '.join(deleted)}", flush=True)
+            print(f"[flight_data] retention deleted: {', '.join(result.deleted)}", flush=True)
+        if result.kept_unpulled:
+            print(f"[flight_data] retention kept {len(result.kept_unpulled)} unpulled flight(s) "
+                  f"({result.kept_unpulled_bytes / 1e9:.1f} GB): {', '.join(result.kept_unpulled)}", flush=True)
+        self._retention = result
         self._storage_used = retention.profile_usage(self.profile_root())
+        self._note_storage_warning()
+
+    # -- storage ----------------------------------------------------------------------------
+
+    def _free_bytes(self) -> int | None:
+        probe = self.root
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            return int(self._disk_usage(str(probe)).free)
+        except Exception:
+            return None
+
+    def _below_floor(self) -> bool:
+        """Free space below the hard floor (with hysteresis): no bag records."""
+        free = self._free_bytes()
+        if free is None:
+            return self._recording_blocked is not None
+        floor = retention.hard_floor_bytes()
+        if self._recording_blocked is not None:
+            if free < floor + FLOOR_RESUME_MARGIN_BYTES:
+                self._recording_blocked = self._floor_detail(free, floor)
+                return True
+            self._recording_blocked = None
+            return False
+        if free < floor:
+            self._recording_blocked = self._floor_detail(free, floor)
+            return True
+        return False
+
+    def _floor_detail(self, free: int, floor: int) -> str:
+        keep_unpulled, _ = retention.policy(self._profile)
+        return (f"recording stopped: {free / 1e9:.2f} GB free on the flight data disk, below the hard floor of "
+                f"{floor / 1e9:.1f} GB" + ("; no unpulled flight is deleted: pull the flights "
+                                           "(iii flight-data pull --all) or free space" if keep_unpulled
+                                           else "; free space on this computer")
+                + f"; recording resumes above {(floor + FLOOR_RESUME_MARGIN_BYTES) / 1e9:.1f} GB free")
+
+    def _check_floor(self) -> None:
+        """Stop the bag below the hard floor; record again in the open flight above it."""
+        with self._lock:  # not across a cut's handover
+            self._check_floor_locked()
+
+    def _check_floor_locked(self) -> None:
+        was_blocked = self._recording_blocked is not None
+        blocked = self._below_floor()
+        recorder = self._recorder
+        if blocked and not was_blocked:
+            if recorder is not None and recorder.status().get("active"):
+                self._write_recorder_events(recorder.stop())
+            self._error(self._recording_blocked or "recording stopped: free space below the hard floor")
+            self._note_storage_warning()
+        elif was_blocked and not blocked:
+            print("[flight_data] free space is above the hard floor again: recording resumes", flush=True)
+            record = self._record
+            if record is not None:
+                try:
+                    recorder = self._ensure_recorder()
+                    if not recorder.status().get("active"):
+                        self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
+                except Exception as exc:
+                    self._error(f"cannot resume recording flight {record.id}: {exc}")
+            self._note_storage_warning()
+
+    def _storage_warning(self) -> tuple[str | None, str | None]:
+        """``(kind, text)`` of the storage warning: ``floor``, ``unpulled``, ``low_space`` or none."""
+        if self._recording_blocked is not None:
+            return "floor", self._recording_blocked[0].upper() + self._recording_blocked[1:]
+        if not self._profile:
+            return None, None
+        budget, min_free = retention.retention_limits()
+        floor = retention.hard_floor_bytes()
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        free = self._free_bytes()
+        result = self._retention
+        if keep_unpulled and result is not None and result.kept_unpulled and (result.over_budget or result.low_space):
+            reasons = []
+            if result.low_space:
+                reasons.append(f"{(free if free is not None else result.free_bytes or 0) / 1e9:.1f} GB free, "
+                               f"below the {min_free / 1e9:.1f} GB kept free")
+            if result.over_budget:
+                reasons.append(f"{result.total_bytes / 1e9:.1f} GB of flight data, over the "
+                               f"{budget / 1e9:.1f} GB budget")
+            count = len(result.kept_unpulled)
+            return "unpulled", (
+                f"Flight data storage is short ({'; '.join(reasons)}) and the {count} oldest "
+                f"flight{'s' if count != 1 else ''} ({result.kept_unpulled_bytes / 1e9:.1f} GB) "
+                f"{'are' if count != 1 else 'is'} not pulled, so nothing is deleted. Pull them "
+                f"(iii flight-data pull --all); recording continues down to {floor / 1e9:.1f} GB free, then stops")
+        if not free_space_floor and free is not None and free < min_free:
+            return "low_space", (
+                f"{free / 1e9:.1f} GB free on this computer, below {min_free / 1e9:.1f} GB; {self._profile} "
+                f"flight data is not deleted for free space; recording stops below {floor / 1e9:.1f} GB free")
+        return None, None
+
+    def _note_storage_warning(self) -> None:
+        """A timeline event when the storage warning starts, changes kind or ends."""
+        kind, text = self._storage_warning()
+        if kind == self._storage_warning_kind:
+            return
+        previous, self._storage_warning_kind = self._storage_warning_kind, kind
+        if kind is not None:
+            print(f"[flight_data] storage warning: {text}", flush=True)
+            self.event("storage_warning", kind=kind, detail=text)
+        elif previous is not None:
+            print("[flight_data] storage warning cleared", flush=True)
+            self.event("storage_recovered", previous=previous)
 
     def housekeeping(self) -> None:
         """Queued jobs, the journal copy, retention, storage, rosbag size."""
@@ -1300,8 +1437,13 @@ class FlightDataController:
         if record is not None and now >= self._next_journal:
             self._next_journal = now + COPY_PERIOD_S
             self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or self._now())
+        if now >= self._next_floor_check:
+            self._next_floor_check = now + FLOOR_CHECK_PERIOD_S
+            if self._profile:
+                self._guard("checking the free space", self._check_floor)
         if now >= self._next_retention:
-            self._next_retention = now + RETENTION_PERIOD_S
+            short = self._storage_warning_kind is not None
+            self._next_retention = now + (RETENTION_SHORT_PERIOD_S if short else RETENTION_PERIOD_S)
             self._guard("enforcing retention", self._retention_job)
         if now >= self._next_storage:
             self._next_storage = now + STORAGE_PERIOD_S
@@ -1378,7 +1520,8 @@ class FlightDataController:
             "size_bytes": status.get("size_bytes", 0),
             "topic_count": status.get("topic_count", 0),
             "started_at": status.get("started_at"),
-            "error": status.get("error"),
+            "error": self._recording_blocked or status.get("error"),
+            "blocked": self._recording_blocked is not None,
         }
 
     def _px4_link_status(self) -> dict:
@@ -1422,19 +1565,21 @@ class FlightDataController:
 
     def _storage_status(self) -> dict:
         budget, min_free = retention.retention_limits()
-        free = None
-        probe = self.root
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
-        try:
-            free = int(self._disk_usage(str(probe)).free)
-        except Exception:
-            free = None
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        result = self._retention
+        kind, warning = self._storage_warning()
         return {
             "used_bytes": self._storage_used,
             "budget_bytes": budget,
-            "min_free_bytes": min_free,
-            "free_bytes": free,
+            "min_free_bytes": min_free if free_space_floor else None,
+            "free_bytes": self._free_bytes(),
+            "hard_floor_bytes": retention.hard_floor_bytes(),
+            "keeps_unpulled": keep_unpulled,
+            "unpulled_kept_count": len(result.kept_unpulled) if result is not None else 0,
+            "unpulled_kept_bytes": result.kept_unpulled_bytes if result is not None else 0,
+            "recording_blocked": self._recording_blocked is not None,
+            "warning_kind": kind,
+            "warning": warning,
         }
 
     def status(self) -> dict:

@@ -4,6 +4,7 @@ ROS, the recorder and the journal (docs/flight-data.md)."""
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from iii_drone_supervision.flight_data import layout
+from iii_drone_supervision.flight_data import layout, retention
 from iii_drone_supervision.flight_data.controller import (
     PX4_LOG_DOWNLOAD_IN_PROGRESS,
     FlightDataController,
@@ -197,6 +198,7 @@ class Harness:
         self.recorders = []
         self.downloaders = []
         self.reindexed = []
+        self.free = 100_000_000_000
         environ = {}
         if profile:
             environ["III_SYSTEM_PROFILE"] = profile
@@ -228,7 +230,7 @@ class Harness:
             source=lambda: "v1-test",
             host="iii",
             reindex=lambda bag: self.reindexed.append(Path(bag)) or True,
-            disk_usage=lambda _path: SimpleNamespace(free=100_000_000_000),
+            disk_usage=lambda _path: SimpleNamespace(free=self.free),
             threads=False,
             spawn=lambda target, *args: target(*args),
             clock_state=lambda: SimpleNamespace(
@@ -329,12 +331,16 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     assert status["flight"]["armed"] is True
     assert status["flight"]["mission_active"] is True and status["flight"]["mission_id"] == "opti-track-hover"
     assert status["flight"]["missions"] == ["opti-track-hover"]
-    assert set(status["recording"]) == {"active", "pid", "bag_dir", "size_bytes", "topic_count", "started_at", "error"}
+    assert set(status["recording"]) == {"active", "pid", "bag_dir", "size_bytes", "topic_count", "started_at", "error",
+                                        "blocked"}
     assert status["recording"]["active"] is True
     assert set(status["px4_link"]) == {"connected", "armed", "in_air", "landed_state", "error"}
     assert status["px4_log"]["state"] == "idle"
-    assert set(status["storage"]) == {"used_bytes", "budget_bytes", "min_free_bytes", "free_bytes"}
+    assert set(status["storage"]) == {"used_bytes", "budget_bytes", "min_free_bytes", "free_bytes", "hard_floor_bytes",
+                                      "keeps_unpulled", "unpulled_kept_count", "unpulled_kept_bytes",
+                                      "recording_blocked", "warning_kind", "warning"}
     assert status["storage"]["free_bytes"] == 100_000_000_000
+    assert status["storage"]["keeps_unpulled"] is True and status["storage"]["warning"] is None
 
     # The Runtime API's contract reads it as is.
     contracts = pytest.importorskip("iii_drone_contracts")
@@ -799,6 +805,11 @@ def test_without_a_profile_no_flight_opens_until_boot(tmp_path):
     assert harness.downloaders and harness.record() is not None
 
 
+def _mark_pulled(folder):
+    files = sorted(retention.flight_files(folder).items())
+    (folder / ".pulled.json").write_text(json.dumps({"pulled_at": "2026-12-04T20:00:00Z", "files": files}))
+
+
 def test_retention_runs_at_each_open_and_never_takes_the_open_flight(tmp_path, monkeypatch):
     monkeypatch.setenv("III_FLIGHT_DATA_MAX_BYTES", "1")
     harness = booted(tmp_path)
@@ -806,12 +817,94 @@ def test_retention_runs_at_each_open_and_never_takes_the_open_flight(tmp_path, m
     harness.step(armed=False)
     first, second = harness.flights()
     (first.path / "big.bin").write_bytes(b"x" * 1000)
+    _mark_pulled(first.path)
 
     harness.controller.housekeeping()
 
     remaining = [span.id for span in harness.flights()]
     assert remaining == [second.id]
     assert harness.controller.status()["storage"]["used_bytes"] is not None
+
+
+def test_unpulled_flights_are_kept_with_a_warning_in_status_and_timeline(tmp_path, monkeypatch):
+    monkeypatch.setenv("III_FLIGHT_DATA_MIN_FREE_BYTES", "15e9")
+    harness = booted(tmp_path, profile="hil")
+    harness.step(armed=True)
+    harness.step(armed=False)
+    first, second = harness.flights(profile="hil")
+    harness.free = 10_000_000_000  # another process filled the disk
+
+    harness.controller.housekeeping()
+
+    assert [span.id for span in harness.flights(profile="hil")] == [first.id, second.id]
+    storage = harness.controller.status()["storage"]
+    assert storage["warning_kind"] == "unpulled" and storage["unpulled_kept_count"] == 1
+    assert "10.0 GB free, below the 15.0 GB kept free" in storage["warning"]
+    assert "not pulled, so nothing is deleted" in storage["warning"] and "iii flight-data pull --all" in storage["warning"]
+    assert harness.controller.status()["recording"]["active"] is True  # above the hard floor: still recording
+    warnings = [e for e in harness.record().timeline() if e.get("event") == "storage_warning"]
+    assert len(warnings) == 1 and warnings[0]["kind"] == "unpulled"
+
+    # Pulled: the next pass deletes it and the warning ends.
+    _mark_pulled(first.path)
+    harness.clock.advance(61)
+    harness.controller.housekeeping()
+    assert [span.id for span in harness.flights(profile="hil")] == [second.id]
+    harness.free = 20_000_000_000
+    harness.clock.advance(61)
+    harness.controller.housekeeping()
+    assert harness.controller.status()["storage"]["warning"] is None
+    assert [e["event"] for e in harness.record().timeline() if e.get("event", "").startswith("storage_")] == [
+        "storage_warning", "storage_recovered"]
+
+
+def test_sim_never_deletes_for_free_space(tmp_path, monkeypatch):
+    monkeypatch.setenv("III_FLIGHT_DATA_MIN_FREE_BYTES", "15e9")
+    harness = booted(tmp_path, profile="sim")
+    harness.step(armed=True)
+    harness.step(armed=False)
+    harness.free = 5_000_000_000
+
+    harness.controller.housekeeping()
+
+    assert len(harness.flights(profile="sim")) == 2
+    storage = harness.controller.status()["storage"]
+    assert storage["keeps_unpulled"] is False and storage["min_free_bytes"] is None
+    assert storage["warning_kind"] == "low_space" and "not deleted for free space" in storage["warning"]
+
+
+def test_below_the_hard_floor_recording_stops_and_resumes_in_the_open_flight(tmp_path):
+    harness = booted(tmp_path)
+    record = harness.record()
+    assert harness.recorder.active is not None
+    harness.free = 1_500_000_000
+
+    harness.clock.advance(6)
+    harness.controller.housekeeping()
+
+    assert harness.recorder.active is None and harness.recorder.calls[-1] == ("stop",)
+    status = harness.controller.status()
+    assert status["recording"]["blocked"] is True and "below the hard floor of 2.0 GB" in status["recording"]["error"]
+    assert status["storage"]["recording_blocked"] is True and status["storage"]["warning_kind"] == "floor"
+    assert status["storage"]["warning"].startswith("Recording stopped: 1.50 GB free")
+    assert any(e.get("event") == "error" and "hard floor" in e.get("detail", "") for e in record.timeline())
+    assert [span.id for span in harness.flights()] == [record.id]  # nothing deleted
+
+    # A cut meanwhile opens the next flight without a bag.
+    harness.step(armed=True)
+    harness.step(armed=False)
+    assert harness.record().id != record.id and harness.recorder.active is None
+
+    # Within the resume margin: still stopped; above it: a bag in the open flight.
+    harness.free = 2_300_000_000
+    harness.clock.advance(6)
+    harness.controller.housekeeping()
+    assert harness.recorder.active is None
+    harness.free = 3_000_000_000
+    harness.clock.advance(6)
+    harness.controller.housekeeping()
+    assert harness.recorder.active is not None and harness.recorder.active.parent == harness.record().path
+    assert harness.controller.status()["recording"]["blocked"] is False
 
 
 def test_px4_log_download_message_names_file_progress_and_time_left():
