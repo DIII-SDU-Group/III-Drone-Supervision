@@ -1,0 +1,192 @@
+# RViz configuration of the visualization profile `perception` (../perception.yaml).
+# Every display's topic and QoS match the profile; docs/live-visualization.md.
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+- Class: rviz_common/Views
+  Name: Views
+- Class: rviz_common/Time
+  Name: Time
+  SyncMode: 0
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Alpha: 0.5
+    Cell Size: 1
+    Class: rviz_default_plugins/Grid
+    Color: 160; 160; 164
+    Enabled: true
+    Name: Grid
+    Plane: XY
+    Plane Cell Count: 20
+    Reference Frame: <Fixed Frame>
+    Value: true
+  - Class: rviz_default_plugins/TF
+    Enabled: true
+    Frame Timeout: 15
+    Frames:
+      All Enabled: true
+    Marker Scale: 1
+    Name: TF
+    Show Arrows: true
+    Show Axes: true
+    Show Names: true
+    Update Interval: 0
+    Value: true
+  - Class: rviz_default_plugins/Image
+    Enabled: true
+    Max Value: 1
+    Median window: 5
+    Min Value: 0
+    Name: Cable camera
+    Normalize Range: true
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /sensor/cable_camera/image_raw/compressed
+    Value: true
+  - Alpha: 1
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 255; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Name: mmWave points
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.05
+    Style: Spheres
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /sensor/mmwave/points
+    Use Fixed Frame: true
+    Value: true
+  - Alpha: 1
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 170; 0
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Name: Power lines (estimate)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.15
+    Style: Spheres
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/points_est
+    Use Fixed Frame: true
+    Value: true
+  - Alpha: 1
+    Class: rviz_default_plugins/PointCloud2
+    Color: 0; 255; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: false
+    Name: Radar points (transformed)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.05
+    Style: Spheres
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/transformed_points
+    Use Fixed Frame: true
+    Value: false
+  - Alpha: 1
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 0; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: false
+    Name: Radar points (projected)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.05
+    Style: Spheres
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/projected_points
+    Use Fixed Frame: true
+    Value: false
+  - Alpha: 1
+    Axes Length: 1
+    Axes Radius: 0.1
+    Class: rviz_default_plugins/Pose
+    Color: 255; 25; 0
+    Enabled: true
+    Head Length: 0.3
+    Head Radius: 0.1
+    Name: Power-line direction
+    Shaft Length: 1
+    Shaft Radius: 0.05
+    Shape: Arrow
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /perception/pl_dir_computer/powerline_direction_pose
+    Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: drone
+    Frame Rate: 30
+  Name: root
+  Tools:
+  - Class: rviz_default_plugins/Interact
+    Hide Inactive Objects: true
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  - Class: rviz_default_plugins/FocusCamera
+  - Class: rviz_default_plugins/Measure
+    Line color: 128; 128; 0
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 12
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.5
+      Target Frame: drone
+      Value: Orbit (rviz)
+      Yaw: 2.4
+    Saved: null
+Window Geometry:
+  Height: 1000
+  Width: 1600
+  Hide Left Dock: false
+  Hide Right Dock: true

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 import os
+import shlex
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -14,8 +15,35 @@ from launch_ros.actions import Node
 from iii_drone_configuration.schema_utils import resolve_active_parameter_file, seed_runtime_configuration
 
 
-LaunchFactory = Callable[[str], Node]
+
+LaunchFactory = Callable[..., Node]
 ServiceCommandFactory = Callable[[str], str]
+
+# `opti_track` is the reduced "flight basics" profile for the OptiTrack lab,
+# which has no cable: payload, perception and overview entities run only in
+# the cable profiles. The payload may still be mounted; its drivers never start.
+_CABLE_PROFILES = ("sim", "real", "hil")
+
+# Capabilities: what a mission may need beyond flight control. An entity with
+# a capability is optional: when it fails to configure or activate, the start
+# continues without it (and without the entities that depend on it), the
+# system reports itself degraded with the entity and the reason, and only the
+# missions that declare the capability are refused. Control entities (no
+# capability) stay required: their failure fails the start as before.
+CAPABILITY_PAYLOAD = "payload"
+CAPABILITY_PERCEPTION = "perception"
+CAPABILITY_OVERVIEW = "overview"
+CAPABILITIES = (CAPABILITY_PAYLOAD, CAPABILITY_PERCEPTION, CAPABILITY_OVERVIEW)
+
+# ROS's own log files are disabled: the daemon captures each node's output
+# into the open flight's logs/<node>/output.log (docs/flight-data.md).
+DISABLE_ROS_FILE_LOGGING = "--disable-external-lib-logs"
+
+
+def captured_output() -> dict[str, list[str]]:
+    """Launch output config for daemon-launched processes: no launch log
+    file and no screen; the daemon receives the output as process I/O events."""
+    return {"stdout": [], "stderr": []}
 
 
 @dataclass(frozen=True)
@@ -61,7 +89,7 @@ class SystemServiceSpec:
     restart_delay_sec: float = 2.0
     stop_timeout_sec: float = 5.0
     ready_timeout_sec: float = 5.0
-    profiles: tuple[str, ...] = ("sim", "real", "opti_track")
+    profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil")
 
     def command(self, profile_name: str) -> str:
         return self.command_factory(profile_name)
@@ -79,7 +107,13 @@ class SystemEntitySpec:
     managed_node: ManagedNodeSpec | None = None
     service_depend: dict[str, str] = field(default_factory=dict)
     respawn: bool = True
-    profiles: tuple[str, ...] = ("sim", "real", "opti_track")
+    profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil")
+    # The mission capability this entity provides; None for required entities.
+    capability: str | None = None
+
+    @property
+    def optional(self) -> bool:
+        return self.capability is not None
 
 
 @dataclass(frozen=True)
@@ -95,6 +129,24 @@ class SystemProfileSpec:
 
     def managed_entities(self) -> tuple[SystemEntitySpec, ...]:
         return tuple(entity for entity in self.entities if entity.managed_node is not None)
+
+    def capability_lifecycle_nodes(self) -> tuple[str, ...]:
+        """``capability=/namespace/node`` for every optional lifecycle entity.
+
+        The mission executor watches these nodes: a capability is active while
+        every node that provides it is ACTIVE. A capability no entity of the
+        profile provides (payload in HIL, simulated on the workstation) is not
+        listed and the executor treats it as available.
+        """
+        entries = []
+        for entity in self.managed_entities():
+            managed = entity.managed_node
+            assert managed is not None
+            if entity.capability is None:
+                continue
+            namespace = managed.node_namespace.rstrip("/")
+            entries.append(f"{entity.capability}={namespace}/{managed.node_name}")
+        return tuple(sorted(entries))
 
     def entity_map(self) -> dict[str, SystemEntitySpec]:
         return {entity.entity_id: entity for entity in self.entities}
@@ -125,6 +177,9 @@ class SystemProfileSpec:
                 node_entry["config_depend"] = dict(managed.config_depend)
             if managed.active_depend:
                 node_entry["active_depend"] = dict(managed.active_depend)
+            if entity.capability is not None:
+                node_entry["optional"] = True
+                node_entry["capability"] = entity.capability
             managed_nodes[entity.entity_id] = node_entry
         return {
             "monitor_period_ms": self.monitor_period_ms,
@@ -154,46 +209,68 @@ def resolve_runtime_dir() -> Path:
     return Path.home() / ".cache" / "iii_drone" / "runtime"
 
 
-def resolve_log_base_dir(profile_name: str) -> Path:
-    base = os.environ.get("ROS_LOG_DIR_BASE")
-    if base:
-        return Path(base).expanduser() / profile_name
-    return resolve_runtime_dir() / "logs" / profile_name
-
-
-def entity_log_dir(profile_name: str, entity_id: str) -> Path:
-    return resolve_log_base_dir(profile_name) / entity_id
-
-
 def resolve_ros_params_file(profile_name: str) -> str:
     seed_runtime_configuration(profile_name)
     return str(resolve_active_parameter_file(profile_name))
 
 
 def resolve_node_management_config(filename: str) -> str:
-    config_dir = os.environ.get("NODE_MANAGEMENT_CONFIG_DIR")
-    if config_dir:
-        configured = Path(config_dir).expanduser() / filename
-        if configured.exists():
-            return str(configured)
+    """The installed copy of a node-management file: the one authoritative path.
 
-    workspace_root = _workspace_root_from_env()
-    if workspace_root is not None:
-        source_copy = workspace_root / "src" / "III-Drone-Supervision" / "node_management_config" / filename
-        if source_copy.exists():
-            return str(source_copy)
-
+    ``share/iii_drone_supervision/node_management_config/`` is what every host
+    runs from. On the Pi, ``iii deploy dev --build`` installs it (a copy); in a
+    ``--symlink-install`` development build it links to the source file, so an
+    edit in ``src/`` is live there too (a new file needs a build to be
+    installed). The source tree and ``NODE_MANAGEMENT_CONFIG_DIR`` are no longer
+    consulted: they made the workstation read ``src/`` while the Pi read
+    ``install/``. The wrapper re-reads this file on every start of its process.
+    """
     package_share = Path(get_package_share_directory("iii_drone_supervision"))
     return str(package_share / "node_management_config" / filename)
 
 
+def _micro_ros_agent_binary() -> str:
+    """Resolve the normal developer-installed Micro XRCE agent binary."""
+    binary = os.environ.get("III_MICRO_ROS_AGENT_BINARY")
+    if binary:
+        return binary
+    # The field image keeps the provisioned tool under /opt.  The fast
+    # developer deployment instead synchronizes the workstation-built agent
+    # into the editable workspace install, so it remains part of the same
+    # atomic rsync and never needs a second image/provisioning step.
+    for candidate in (
+        Path("/opt/iii/tools/micro-xrce-agent/bin/MicroXRCEAgent"),
+        Path("/home/iii/ws/install/bin/MicroXRCEAgent"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "MicroXRCEAgent"
+
+
 def _micro_ros_agent_command(profile_name: str) -> str:
-    del profile_name
     override = os.environ.get("III_MICRO_ROS_AGENT_COMMAND")
     if override:
         return override
-    port = os.environ.get("III_MICRO_ROS_AGENT_UDP_PORT", "8888")
-    return f"ros2 run micro_ros_agent micro_ros_agent udp4 --port {port}"
+    # The HIL agent owns only PX4 SITL traffic (UDP 8890). The physical PX4
+    # transport is deliberately not run in the HIL profile, so the mission
+    # graph is never affected by a physical PX4 reconnect.
+    port = os.environ.get("III_MICRO_ROS_AGENT_UDP_PORT", "8890" if profile_name == "hil" else "8888")
+    # MicroXRCEAgent's -d option starts an XRCE discovery server; it is not a
+    # ROS domain selector. DDS domain selection belongs to ROS_DOMAIN_ID on the
+    # Pi and UXRCE_DDS_DOM_ID on PX4, so leave the agent in its normal direct
+    # UDP mode.
+    return f"{_micro_ros_agent_binary()} udp4 -p {port}"
+
+
+def _opti_track_pose_relay_command(profile_name: str) -> str:
+    # A service inherits the daemon's environment, not an entity's launch
+    # environment (no III_SYSTEM_PARAMETER_FILE), so pass the profile
+    # parameter file explicitly, resolved exactly as for the entities.
+    params_file = shlex.quote(resolve_ros_params_file(profile_name))
+    return (
+        f"ros2 run iii_drone_core opti_track_pose_relay --ros-args {DISABLE_ROS_FILE_LOGGING} "
+        f"--params-file {params_file}"
+    )
 
 
 def _node_entity(
@@ -207,22 +284,30 @@ def _node_entity(
     ros_arguments: Iterable[str] = (),
     managed_node: ManagedNodeSpec | None = None,
     service_depend: dict[str, str] | None = None,
-    profiles: tuple[str, ...] = ("sim", "real", "opti_track"),
+    profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil"),
     respawn: bool = True,
+    sim_time: bool = True,
+    capability: str | None = None,
+    extra_parameters: Callable[[str], dict] | None = None,
 ) -> SystemEntitySpec:
-    def factory(profile_name: str) -> Node:
+    def factory(profile_name: str, output: str | dict = "") -> Node:
+        extra = extra_parameters(profile_name) if extra_parameters is not None else {}
         return Node(
             package=package,
             executable=executable,
             namespace=namespace,
             name=name,
             arguments=list(arguments),
-            ros_arguments=list(ros_arguments),
+            ros_arguments=[*ros_arguments, DISABLE_ROS_FILE_LOGGING],
             parameters=[
                 resolve_ros_params_file(profile_name),
-                {"use_sim_time": profile_name == "sim"},
+                # SIM only: in HIL the onboard nodes run on wall time as on
+                # the real drone (Gazebo's real-time factor is 1.0), instead
+                # of each taking the 250 Hz /clock (4-5 % of a Pi core apiece).
+                {"use_sim_time": sim_time and profile_name == "sim"},
+                *([extra] if extra else []),
             ],
-            output="log",
+            output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
         )
@@ -234,6 +319,7 @@ def _node_entity(
         service_depend=dict(service_depend or {}),
         respawn=respawn,
         profiles=profiles,
+        capability=capability,
     )
 
 
@@ -244,15 +330,17 @@ def _managed_wrapper_entity(
     managed_node: ManagedNodeSpec,
     profiles: tuple[str, ...],
     respawn: bool = True,
+    capability: str | None = None,
 ) -> SystemEntitySpec:
-    def factory(profile_name: str) -> Node:
+    def factory(profile_name: str, output: str | dict = "") -> Node:
         del profile_name
         return Node(
             package="iii_drone_supervision",
             executable="managed_node_wrapper",
             arguments=[resolve_node_management_config(config_file)],
+            ros_arguments=[DISABLE_ROS_FILE_LOGGING],
             parameters=[],
-            output="log",
+            output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
         )
@@ -264,7 +352,16 @@ def _managed_wrapper_entity(
         service_depend={},
         respawn=respawn,
         profiles=profiles,
+        capability=capability,
     )
+
+
+def _mission_executor_parameters(profile_name: str) -> dict:
+    """The executor's capability watch list, from the profile's entities."""
+    nodes = get_system_profile(profile_name).capability_lifecycle_nodes()
+    # An empty list has no ROS parameter type; without the parameter the
+    # executor watches nothing and refuses no mission for capabilities.
+    return {"capability_lifecycle_nodes": list(nodes)} if nodes else {}
 
 
 def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
@@ -294,6 +391,10 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_name="configuration_server",
             node_namespace="/configuration/configuration_server",
         ),
+        # Wall time: its only timer is the 2 s reconcile and its stamps are
+        # wall-clock. Sim time made rclpy handle every /clock message
+        # (125 Hz in HIL) in Python, ~13 % of a Pi core.
+        sim_time=False,
     ),
     _node_entity(
         "charger_gripper",
@@ -305,7 +406,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_name="charger_gripper",
             node_namespace="/payload/charger_gripper",
         ),
-        profiles=("real", "opti_track"),
+        profiles=("real",),
+        capability=CAPABILITY_PAYLOAD,
     ),
     _node_entity(
         "hough_transformer",
@@ -318,6 +420,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_namespace="/perception/hough_transformer",
             active_depend={"tf": "active"},
         ),
+        profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "pl_dir_computer",
@@ -330,6 +434,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_namespace="/perception/pl_dir_computer",
             active_depend={"hough_transformer": "active", "tf": "active"},
         ),
+        profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "pl_mapper",
@@ -343,6 +449,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             config_depend={"pl_dir_computer": "config"},
             active_depend={"pl_dir_computer": "active", "tf": "active"},
         ),
+        profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_PERCEPTION,
     ),
     _node_entity(
         "trajectory_generator",
@@ -367,9 +475,10 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             config_depend={
                 "trajectory_generator": "active",
             },
+            # Control only: the cable maneuvers read pl_mapper's powerline
+            # topic when they run, and refuse without it.
             active_depend={
                 "trajectory_generator": "active",
-                "pl_mapper": "active",
                 "tf": "active",
             },
         ),
@@ -385,6 +494,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_namespace="/mission/powerline_overview_provider",
             active_depend={"pl_mapper": "active", "tf": "active"},
         ),
+        profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_OVERVIEW,
     ),
     _node_entity(
         "pylon_overview_provider",
@@ -396,17 +507,8 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             node_name="pylon_overview_provider",
             node_namespace="/mission/pylon_overview_provider",
         ),
-    ),
-    _node_entity(
-        "rosbag_recorder",
-        package="iii_drone_mission",
-        executable="rosbag_recorder",
-        namespace="/mission/rosbag_recorder",
-        name="rosbag_recorder",
-        managed_node=ManagedNodeSpec(
-            node_name="rosbag_recorder",
-            node_namespace="/mission/rosbag_recorder",
-        ),
+        profiles=_CABLE_PROFILES,
+        capability=CAPABILITY_OVERVIEW,
     ),
     _node_entity(
         "mission_executor",
@@ -417,16 +519,16 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         managed_node=ManagedNodeSpec(
             node_name="mission_executor",
             node_namespace="/mission/mission_executor",
+            # Control only, so missions, custom operations and III Mission
+            # come up without payload, perception or overviews. Each mission
+            # declares the capabilities it needs; the executor refuses one
+            # whose capabilities are not active (capability_lifecycle_nodes).
             config_depend={
                 "maneuver_controller": "active",
-                "pl_mapper": "active",
-                "charger_gripper": "active",
-                "powerline_overview_provider": "active",
-                "pylon_overview_provider": "active",
-                "rosbag_recorder": "active",
             },
             service_depend={"micro_ros_agent": "ready"},
         ),
+        extra_parameters=_mission_executor_parameters,
     ),
 )
 
@@ -435,13 +537,10 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
     SystemServiceSpec(
         service_id="micro_ros_agent",
         command_factory=_micro_ros_agent_command,
+        # vehicle_status (a few Hz) proves the PX4 bridge forwards. The
+        # ~100 Hz vehicle_odometry heartbeat was deserialized in Python for
+        # the daemon's whole lifetime and kept a core ~30 % busy on the Pi.
         readiness_topics=(
-            TopicReadinessSpec(
-                topic="/fmu/out/vehicle_odometry",
-                message_type="px4_msgs/msg/VehicleOdometry",
-                timeout_sec=5.0,
-                stable_for_sec=2.0,
-            ),
             TopicReadinessSpec(
                 topic="/fmu/out/vehicle_status_v1",
                 message_type="px4_msgs/msg/VehicleStatus",
@@ -449,13 +548,34 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
                 stable_for_sec=2.0,
             ),
         ),
-        px4_message_format_readiness=(
-            Px4MessageFormatReadinessSpec(
-                topic_name="/fmu/in/register_ext_component_request",
-                timeout_sec=60.0,
+        # Mission/custom-operation activation performs the authoritative PX4
+        # message-format and registration checks.  Do not create a competing
+        # readiness writer here: Micro XRCE-DDS can stop forwarding subsequent
+        # request writers after the probe succeeds, which prevents the real
+        # mode registration gate from completing.
+        px4_message_format_readiness=(),
+        ready_timeout_sec=120.0,
+    ),
+    SystemServiceSpec(
+        service_id="opti_track_pose_relay",
+        command_factory=_opti_track_pose_relay_command,
+        # Ready while the relay's 2 Hz heartbeat arrives; the relay publishes it
+        # only while it forwards fresh poses to PX4 (Header has no `timestamp`,
+        # so readiness is arrival-based). Watching the visual odometry itself
+        # (50 Hz by default) would cost the daemon Python deserialization for
+        # its whole lifetime. The relay needs nothing from the agent to
+        # publish, and the agent picks the odometry topic up whenever it
+        # (re)starts, so the two need no start order.
+        readiness_topics=(
+            TopicReadinessSpec(
+                topic="/opti_track/pose_relay/fresh",
+                message_type="std_msgs/msg/Header",
+                timeout_sec=2.0,
+                stable_for_sec=2.0,
             ),
         ),
         ready_timeout_sec=120.0,
+        profiles=("opti_track",),
     ),
 )
 
@@ -479,6 +599,8 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("sim",),
+            # The simulated cable world the sim perception sees.
+            capability=CAPABILITY_PERCEPTION,
         ),
         _node_entity(
             "charger_gripper",
@@ -489,6 +611,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/payload/charger_gripper",
             ),
             profiles=("sim",),
+            capability=CAPABILITY_PAYLOAD,
         ),
         _custom_operation_entity(profiles=("sim",)),
     ),
@@ -500,7 +623,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_name="tf_real_launch_manager",
                 node_namespace="/managed_nodes",
             ),
-            profiles=("real", "opti_track"),
+            profiles=("real",),
         ),
         _managed_wrapper_entity(
             "cable_camera",
@@ -509,7 +632,8 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_name="cable_camera_manager",
                 node_namespace="/managed_nodes",
             ),
-            profiles=("real", "opti_track"),
+            profiles=("real",),
+            capability=CAPABILITY_PERCEPTION,
         ),
         _node_entity(
             "mmwave",
@@ -521,14 +645,66 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_name="mmwave",
                 node_namespace="/sensor/mmwave",
             ),
-            profiles=("real", "opti_track"),
+            profiles=("real",),
+            capability=CAPABILITY_PERCEPTION,
         ),
-        _custom_operation_entity(profiles=("real", "opti_track")),
+        _custom_operation_entity(profiles=("real",)),
+    ),
+    "opti_track": (
+        # Reduced "flight basics" graph: control, mission and runtime only.
+        # The Pi owns world->drone from PX4 odometry, which PX4 fuses from
+        # the opti_track_pose_relay service's motion-capture pose.
+        _managed_wrapper_entity(
+            "tf",
+            config_file="tf_real_launch.yaml",
+            managed_node=ManagedNodeSpec(
+                node_name="tf_real_launch_manager",
+                node_namespace="/managed_nodes",
+            ),
+            profiles=("opti_track",),
+        ),
+        _custom_operation_entity(profiles=("opti_track",)),
+    ),
+    "hil": (
+        # HIL sensors and payload statics are workstation-owned DDS peers.
+        # The Pi owns the dynamic world->drone transform sourced from PX4
+        # odometry; the workstation's Gazebo ground-truth copy is disabled.
+        _managed_wrapper_entity(
+            "tf",
+            config_file="tf_real_launch.yaml",
+            managed_node=ManagedNodeSpec(
+                node_name="tf_real_launch_manager",
+                node_namespace="/managed_nodes",
+            ),
+            profiles=("hil",),
+        ),
+        _custom_operation_entity(profiles=("hil",)),
     ),
 }
 
 
 def _validate_profile(profile: SystemProfileSpec) -> None:
+    managed_ids = {entity.entity_id for entity in profile.managed_entities()}
+    entity_map = profile.entity_map()
+    for entity in profile.managed_entities():
+        managed = entity.managed_node
+        assert managed is not None
+        if entity.capability is not None and entity.capability not in CAPABILITIES:
+            raise ValueError(f"Entity '{entity.entity_id}' has unknown capability '{entity.capability}'.")
+        for dependency_id in (*managed.config_depend, *managed.active_depend):
+            if dependency_id not in managed_ids:
+                raise ValueError(
+                    f"Entity '{entity.entity_id}' depends on lifecycle node "
+                    f"'{dependency_id}', which profile '{profile.name}' does not run."
+                )
+            # A required entity on an optional one would let a missing
+            # peripheral fail the start again.
+            if not entity.optional and entity_map[dependency_id].optional:
+                raise ValueError(
+                    f"Required entity '{entity.entity_id}' depends on optional entity "
+                    f"'{dependency_id}' ({entity_map[dependency_id].capability}) in profile '{profile.name}'."
+                )
+
     service_ids = set(profile.service_map())
     for node_id, dependencies in profile.service_dependencies().items():
         for service_id, required_state in dependencies.items():
@@ -543,7 +719,7 @@ def _validate_profile(profile: SystemProfileSpec) -> None:
 
 def get_system_profile(profile_name: str) -> SystemProfileSpec:
     normalized = profile_name.strip().lower()
-    if normalized not in {"sim", "real", "opti_track"}:
+    if normalized not in {"sim", "real", "opti_track", "hil"}:
         raise ValueError(f"Unknown system profile: {profile_name}")
 
     entities = list(_COMMON_ENTITIES)
@@ -554,12 +730,35 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active", "sim_assets": "active"}},
             "pl_mapper": {"active_depend": {"pl_dir_computer": "active", "tf": "active", "sim_assets": "active"}},
         }
-    else:
+    elif normalized == "real":
         entities.extend(_PROFILE_ENTITIES["real"])
         entity_overrides = {
             "hough_transformer": {"active_depend": {"cable_camera": "active", "tf": "active"}},
             "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
             "pl_mapper": {"active_depend": {"pl_dir_computer": "active", "tf": "active", "mmwave": "active"}},
+        }
+    elif normalized == "opti_track":
+        entities.extend(_PROFILE_ENTITIES["opti_track"])
+        # The executor starts only once PX4 is fed motion-capture poses.
+        # custom_operation activates through the executor, so it shares the
+        # gate; otherwise starting it would pull the executor in ungated, and
+        # a relay restart would leave it active on a stopped executor.
+        pose_gate = {"micro_ros_agent": "ready", "opti_track_pose_relay": "ready"}
+        entity_overrides = {
+            # No perception, payload or overview entities run here.
+            "mission_executor": {
+                "service_depend": pose_gate,
+            },
+            "custom_operation": {"service_depend": pose_gate},
+        }
+    else:
+        entities.extend(_PROFILE_ENTITIES["hil"])
+        entity_overrides = {
+            # HIL sensor publishers are workstation-owned; aircraft TF is
+            # managed on the Pi from PX4 odometry like other aircraft profiles.
+            "hough_transformer": {"active_depend": {"tf": "active"}},
+            "pl_dir_computer": {"active_depend": {"hough_transformer": "active", "tf": "active"}},
+            "pl_mapper": {"active_depend": {"pl_dir_computer": "active", "tf": "active"}},
         }
 
     entities = [
@@ -578,12 +777,13 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                     launch_factory=entity.launch_factory,
                     respawn=entity.respawn,
                     profiles=entity.profiles,
+                    capability=entity.capability,
                     managed_node=ManagedNodeSpec(
                         node_name=managed.node_name,
                         node_namespace=managed.node_namespace,
-                        config_depend=dict(managed.config_depend),
-                        active_depend=override["active_depend"],
-                        service_depend=dict(managed.service_depend),
+                        config_depend=dict(override.get("config_depend", managed.config_depend)),
+                        active_depend=dict(override.get("active_depend", managed.active_depend)),
+                        service_depend=dict(override.get("service_depend", managed.service_depend)),
                     ),
                     service_depend=dict(entity.service_depend),
                 )
@@ -596,26 +796,34 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
         if normalized in service.profiles
     )
 
-    profile = SystemProfileSpec(name=normalized, entities=tuple(adjusted_entities), services=services)
+    profile = SystemProfileSpec(
+        name=normalized,
+        entities=tuple(adjusted_entities),
+        services=services,
+    )
     _validate_profile(profile)
     return profile
 
 
 def build_system_launch_description(profile_name: str) -> LaunchDescription:
+    """The whole graph as one launch description, for a direct ``ros2 launch``.
+
+    Only the system daemon captures node output into flight data; a direct
+    launch shows it on the screen.
+    """
     profile = get_system_profile(profile_name)
-    launch_entities = []
-    for entity in profile.entities:
-        launch_entities.append(build_entity_launch_group(profile.name, entity))
-    return LaunchDescription(launch_entities)
+    return LaunchDescription(
+        [build_entity_launch_group(profile.name, entity, output="screen") for entity in profile.entities]
+    )
 
 
-def build_entity_launch_group(profile_name: str, entity: SystemEntitySpec) -> GroupAction:
-    log_dir = entity_log_dir(profile_name, entity.entity_id)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    action = entity.launch_factory(profile_name)
+def build_entity_launch_group(
+    profile_name: str, entity: SystemEntitySpec, *, output: str | dict = ""
+) -> GroupAction:
+    action = entity.launch_factory(profile_name, output=output) if output else entity.launch_factory(profile_name)
     active_parameter_file = resolve_ros_params_file(profile_name)
     environment_actions = [
-        SetEnvironmentVariable("ROS_LOG_DIR", str(log_dir)),
+        SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
         SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
     ]
     if profile_name == "sim":

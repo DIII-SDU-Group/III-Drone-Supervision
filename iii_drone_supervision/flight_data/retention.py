@@ -1,0 +1,262 @@
+"""Flight data retention (docs/flight-data.md "Retention").
+
+Whole flights go, oldest first, while the profile's flight data exceeds
+``max_bytes`` or the file system's free space is below ``min_free_bytes``;
+never the open flight. PX4 logs no flight claims (``unknown/px4/*.ulg``)
+count towards the total and go in the same oldest-first order (``.part``
+downloads in progress stay). Emptied date folders are removed.
+
+On the aircraft profiles (every profile but ``sim``) a flight that has not
+been pulled is never deleted: ``iii flight-data pull`` writes ``.pulled.json``
+(the pulled files and their sizes) into a flight once its copy matches the
+host's, and a flight counts as pulled while its files still match that list
+(``unknown/.pulled.json`` for the unclaimed PX4 logs). Flights retention
+would delete but keeps unpulled are reported (``Retention.kept_unpulled``);
+the controller turns them into a storage warning. In ``sim`` (a workstation,
+nothing to pull) only the size cap applies: free space never deletes a
+flight, so other processes filling the disk never cost flight data.
+
+Below ``hard_floor_bytes`` of free space the controller stops recording new
+bags instead (``III_FLIGHT_DATA_HARD_FLOOR_BYTES``, default 2e9).
+
+API:
+
+- ``retention_limits() -> (max_bytes, min_free_bytes)`` from
+  ``III_FLIGHT_DATA_MAX_BYTES`` (default 40e9) and
+  ``III_FLIGHT_DATA_MIN_FREE_BYTES`` (default 15e9); invalid values fall back.
+- ``hard_floor_bytes() -> int``.
+- ``policy(profile) -> (keep_unpulled, free_space_floor)``: both true except in ``sim``.
+- ``enforce(profile_root, *, open_flight_id, max_bytes=None, min_free_bytes=None,
+  keep_unpulled=True, free_space_floor=True, disk_usage=shutil.disk_usage) -> Retention``.
+- ``flight_files(path) -> dict[str, int]``: a flight's files (``.part`` downloads and
+  the marker left out), as the pull compares them.
+- ``is_pulled(path) -> bool``; ``unknown_log_pulled(profile_root, log) -> bool``.
+- ``profile_usage(profile_root) -> int``: bytes of the profile's flights and
+  unclaimed PX4 logs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+from typing import Any, Callable
+
+from . import layout
+
+
+MAX_BYTES_ENVIRONMENT = "III_FLIGHT_DATA_MAX_BYTES"
+MIN_FREE_BYTES_ENVIRONMENT = "III_FLIGHT_DATA_MIN_FREE_BYTES"
+DEFAULT_MAX_BYTES = 40_000_000_000
+DEFAULT_MIN_FREE_BYTES = 15_000_000_000
+HARD_FLOOR_BYTES_ENVIRONMENT = "III_FLIGHT_DATA_HARD_FLOOR_BYTES"
+DEFAULT_HARD_FLOOR_BYTES = 2_000_000_000
+# Written by ``iii flight-data pull`` into a flight it copied completely.
+PULLED_MARKER = ".pulled.json"
+PARTIAL_SUFFIXES = (".part", ".part.cancelled")
+# Profiles on a workstation: nothing is pulled, only the size cap applies.
+WORKSTATION_PROFILES = frozenset({"sim"})
+
+
+def _configured_bytes(name: str, default: int) -> int:
+    try:
+        value = int(float(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def retention_limits() -> tuple[int, int]:
+    return (
+        _configured_bytes(MAX_BYTES_ENVIRONMENT, DEFAULT_MAX_BYTES),
+        _configured_bytes(MIN_FREE_BYTES_ENVIRONMENT, DEFAULT_MIN_FREE_BYTES),
+    )
+
+
+def hard_floor_bytes() -> int:
+    return _configured_bytes(HARD_FLOOR_BYTES_ENVIRONMENT, DEFAULT_HARD_FLOOR_BYTES)
+
+
+def policy(profile: str | None) -> tuple[bool, bool]:
+    """``(keep_unpulled, free_space_floor)`` for a runtime profile."""
+    aircraft = (profile or "").strip().lower() not in WORKSTATION_PROFILES
+    return aircraft, aircraft
+
+
+@dataclass
+class Retention:
+    """What one ``enforce`` did and left."""
+
+    deleted: list[str] = field(default_factory=list)
+    # Flights (and unclaimed PX4 logs) the limits would delete, kept because
+    # they have not been pulled; oldest first.
+    kept_unpulled: list[str] = field(default_factory=list)
+    kept_unpulled_bytes: int = 0
+    total_bytes: int = 0
+    free_bytes: int | None = None
+    over_budget: bool = False
+    low_space: bool = False
+
+
+def flight_files(path: Path) -> dict[str, int]:
+    files: dict[str, int] = {}
+    for directory, _, names in os.walk(path):
+        for name in names:
+            if name.endswith(PARTIAL_SUFFIXES) or name in (PULLED_MARKER, PULLED_MARKER + ".tmp"):
+                continue
+            full = os.path.join(directory, name)
+            try:
+                files[os.path.relpath(full, path)] = os.lstat(full).st_size
+            except OSError:
+                continue
+    return files
+
+
+def _pulled_files(directory: Path) -> dict[str, int] | None:
+    try:
+        data = json.loads((Path(directory) / PULLED_MARKER).read_text(encoding="utf-8"))
+        return {str(name): int(size) for name, size in data["files"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def is_pulled(path: Path) -> bool:
+    """The flight's files are those a pull copied (``.pulled.json``)."""
+    pulled = _pulled_files(path)
+    return pulled is not None and pulled == flight_files(path)
+
+
+def unknown_log_pulled(profile_root: Path, log: Path) -> bool:
+    """An unclaimed PX4 log was pulled with ``<profile>/unknown`` as it is now."""
+    unknown = Path(profile_root) / layout.UNKNOWN_DIRECTORY
+    pulled = _pulled_files(unknown)
+    if pulled is None:
+        return False
+    try:
+        size = os.lstat(log).st_size
+    except OSError:
+        return False
+    return pulled.get(os.path.relpath(log, unknown)) == size
+
+
+def _size(path: Path) -> int:
+    if path.is_file() or path.is_symlink():
+        try:
+            return os.lstat(path).st_size
+        except OSError:
+            return 0
+    size = 0
+    for directory, _, names in os.walk(path):
+        for name in names:
+            try:
+                size += os.lstat(os.path.join(directory, name)).st_size
+            except OSError:
+                continue
+    return size
+
+
+def _unknown_px4_logs(profile_root: Path) -> list[tuple[datetime, str, Path]]:
+    directory = layout.unknown_px4_dir(profile_root)
+    found = []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_file() or entry.name.endswith(".part"):
+            continue
+        start = layout.flight_id_start(entry.name.split(".", 1)[0])
+        if start is None:
+            try:
+                start = datetime.fromtimestamp(entry.stat().st_mtime, timezone.utc)
+            except OSError:
+                continue
+        found.append((start, f"{layout.UNKNOWN_DIRECTORY}/{layout.PX4_DIRECTORY}/{entry.name}", entry))
+    return found
+
+
+def _candidates(profile_root: Path) -> list[tuple[datetime, str, Path]]:
+    candidates = []
+    for folder in layout.flight_folders(profile_root):
+        start = layout.flight_id_start(folder.name)
+        if start is not None:
+            candidates.append((start, folder.name, folder))
+    candidates += _unknown_px4_logs(profile_root)
+    # Stable: flights keep their clash-suffix order at equal starts.
+    return sorted(candidates, key=lambda item: item[0])
+
+
+def profile_usage(profile_root: Path) -> int:
+    return sum(_size(path) for _, _, path in _candidates(Path(profile_root)))
+
+
+def _free_bytes(profile_root: Path, disk_usage: Callable[[str], Any]) -> int | None:
+    probe = Path(profile_root)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        return int(disk_usage(str(probe)).free)
+    except OSError:
+        return None
+
+
+def enforce(
+    profile_root: Path,
+    *,
+    open_flight_id: str | None,
+    max_bytes: int | None = None,
+    min_free_bytes: int | None = None,
+    keep_unpulled: bool = True,
+    free_space_floor: bool = True,
+    disk_usage: Callable[[str], Any] = shutil.disk_usage,
+) -> Retention:
+    profile_root = Path(profile_root)
+    default_max, default_min_free = retention_limits()
+    max_bytes = default_max if max_bytes is None else max_bytes
+    min_free_bytes = default_min_free if min_free_bytes is None else min_free_bytes
+
+    candidates = [(start, name, path, _size(path)) for start, name, path in _candidates(profile_root)]
+    result = Retention(total_bytes=sum(size for *_, size in candidates))
+    free = _free_bytes(profile_root, disk_usage)
+
+    def needed() -> tuple[bool, bool]:
+        over_total = result.total_bytes > max_bytes
+        low_space = free_space_floor and free is not None and free < min_free_bytes
+        return over_total, low_space
+
+    for _, name, path, size in candidates:
+        if not any(needed()):
+            break
+        if name == open_flight_id:
+            continue
+        if keep_unpulled:
+            unknown_log = name.startswith(f"{layout.UNKNOWN_DIRECTORY}/")
+            pulled = unknown_log_pulled(profile_root, path) if unknown_log else is_pulled(path)
+            if not pulled:
+                result.kept_unpulled.append(name)
+                result.kept_unpulled_bytes += size
+                continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        if path.exists():
+            continue
+        result.deleted.append(name)
+        result.total_bytes -= size
+        if free is not None:
+            free += size
+        if path.parent.parent == profile_root and layout.DATE_FOLDER.match(path.parent.name):
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+    result.free_bytes = free
+    result.over_budget, result.low_space = needed()
+    return result

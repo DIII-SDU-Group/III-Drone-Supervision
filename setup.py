@@ -18,6 +18,11 @@ setup(
         (os.path.join('share', package_name), ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
         (os.path.join('share', package_name, 'node_management_config'), glob('node_management_config/*.yaml')),
+        # Rosbag topic selection of each runtime profile (flight_data.recorder).
+        (os.path.join('share', package_name, 'config', 'recording'), glob('config/recording/*.yaml')),
+        # Live visualization profiles and their RViz configurations (iii viz).
+        (os.path.join('share', package_name, 'config', 'visualization'), glob('config/visualization/*.yaml')),
+        (os.path.join('share', package_name, 'config', 'visualization', 'rviz'), glob('config/visualization/rviz/*.rviz')),
     ],
     install_requires=['setuptools'],
     tests_require=['pytest'],

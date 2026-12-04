@@ -54,14 +54,14 @@ def get_tmux_session_spec(profile_name: str) -> TmuxSessionSpec:
         if panes:
             windows.append(TmuxWindowSpec(name=name, layout=layout, panes=panes))
 
-    logs_window("services", "even-horizontal", "micro_ros_agent")
+    logs_window("services", "even-horizontal", "micro_ros_agent", "opti_track_pose_relay")
     logs_window("background", "even-horizontal", "tf")
     logs_window("configuration", "even-horizontal", "configuration_server")
     logs_window("sim assets", "even-horizontal", "sim_assets", "cable_camera", "mmwave")
     logs_window("payload", "even-horizontal", "charger_gripper")
     logs_window("perception", "tiled", "hough_transformer", "pl_dir_computer", "pl_mapper")
     logs_window("control", "even-horizontal", "trajectory_generator", "maneuver_controller")
-    logs_window("mission", "even-horizontal", "mission_executor", "powerline_overview_provider", "pylon_overview_provider", "rosbag_recorder")
+    logs_window("mission", "even-horizontal", "mission_executor", "powerline_overview_provider", "pylon_overview_provider")
 
     return TmuxSessionSpec(
         session_name=os.environ.get("III_SYSTEM_TMUX_SESSION", f"iii_{profile.name}"),

@@ -22,7 +22,7 @@ This package is responsible for five related concerns:
    The canonical process/node set for each runtime profile is declared in [`iii_drone_supervision/system_spec.py`](iii_drone_supervision/system_spec.py).
 
 2. `Daemon-managed services`
-   Non-lifecycle services such as `micro_ros_agent` are declared in the system specification and owned directly by the daemon.
+   Non-lifecycle services such as `micro_ros_agent` (and, in `opti_track`, `opti_track_pose_relay`) are declared in the system specification and owned directly by the daemon.
 
 3. `Lifecycle orchestration`
    Dependency-aware configure/activate/deactivate/cleanup behavior is handled by the supervision logic in [`iii_drone_supervision/supervisor.py`](iii_drone_supervision/supervisor.py).
@@ -116,6 +116,9 @@ That path launches the canonical process graph, but it does not provide the daem
 
 - `node_management_config/*.yaml`
   Command/monitor definitions for wrapped processes such as TF bringup and simulation sensors.
+  The wrapper reads the installed copy (`share/iii_drone_supervision/node_management_config/`)
+  and re-reads it before every start of the managed process, so a warm or cold restart of
+  the entity uses the current file (see the workspace `docs/supervision-and-process-management.md`).
 
 ### Operator View Definition
 
@@ -149,9 +152,16 @@ Profiles currently supported:
 
 - `sim`
 - `real`
-- `opti_track`
+- `hil`
+- `opti_track`: the reduced "flight basics" graph for the OptiTrack lab, which
+  has no cable. It runs the configuration server, TF, trajectory generator,
+  maneuver controller, mission executor, and custom operations, plus the `micro_ros_agent` and `opti_track_pose_relay` services.
+  Payload, perception, sensor, and corridor overview entities never start,
+  whether or not the payload is mounted.
 
-Profile-specific differences are encoded as conditional entities and dependency overrides inside the canonical system specification instead of separate top-level launch descriptions.
+Profile-specific differences are encoded as conditional entities and dependency overrides (lifecycle and service dependencies) inside the canonical system specification instead of separate top-level launch descriptions.
+
+**Optional capability entities.** Payload (`charger_gripper`), perception (`cable_camera`, `mmwave`, `sim_assets`, `hough_transformer`, `pl_dir_computer`, `pl_mapper`) and overview (`powerline_overview_provider`, `pylon_overview_provider`) entities carry a `capability` and are optional; control entities are required, and a required entity may not depend on an optional one. The mission executor depends only on `maneuver_controller` (which depends on `trajectory_generator` and `tf`), so missions, custom operations and III Mission come up without any peripheral. When an optional entity fails to configure or activate, or never offers its lifecycle services, the supervisor skips it and the optional entities that depend on it, records each with its capability and reason (`Supervisor.degraded_nodes()`), and the start succeeds. `iii system status`, the start result (`degraded_entities`), the runtime snapshot (`managed_nodes` label `degraded`) and `/supervision/system_health` (`SYSTEM_STATE_DEGRADED`, still `system_active`) report them; the next `iii system start` retries them. The executor receives the profile's optional lifecycle nodes as `capability_lifecycle_nodes` and refuses only the missions that need a capability that is down.
 
 ### 2. Process-wrapper configuration
 
@@ -172,7 +182,10 @@ Responsibility split:
   Owns operator presentation only.
 
 - `system_manager.py`
-  Owns process runtime, daemon-managed services, lifecycle orchestration, status, and log-directory bookkeeping.
+  Owns process runtime, daemon-managed services, lifecycle orchestration and status.
+
+- `flight_data/`
+  Owns flight data ([`docs/flight-data.md`](../../docs/flight-data.md)): flights and their cuts, the per-flight rosbag, node logs, the journal copy, the PX4 link, clock and log downloads, retention ([`flight_data/controller.py`](iii_drone_supervision/flight_data/controller.py) wires it into the daemon).
 
 - `tools/III-Drone-CLI`
   Owns the terminal UI surface and tmux session creation.
@@ -187,12 +200,30 @@ This separation is intentional:
 
 ## Logs And Visibility
 
-Each launched entity and daemon-managed service gets its own log directory under the resolved runtime/log base path. The CLI uses daemon-reported log directories for:
+Node output is flight data ([`docs/flight-data.md`](../../docs/flight-data.md)). From III boot to shutdown a flight is always open, and the daemon writes each entity's and service's captured output (with `RUN START`/`RUN END` separators) into it, switching to the next flight at each cut:
+
+```text
+<workspace>/flight-data/<profile>/<UTC date>/<flight id>/
+  flight.yaml, timeline.jsonl, rosbag/, px4/
+  logs/<entity>/output.log      every III node's and service's output (bounded)
+  logs/ros2_bag/output.log      the flight's ros2 bag record
+  logs/journal/runtime_api.log, logs/journal/system_daemon.log
+```
+
+ROS's own log files are disabled (`--disable-external-lib-logs` on every launched node, the wrapped `ros2 run` commands and the daemon itself) and launched processes neither write the launch log file nor the screen: the captured output holds the same lines. Without an open flight (before boot, after shutdown) output goes to `<runtime dir>/logs/<entity>/output.log`. `III_FLIGHT_DATA_ROOT` moves the tree for isolated harnesses.
+
+The daemon's `log_dir` returns `<open flight>/logs/<entity>`; `status`, `runtime_status` and `boot` report the open flight as `log_session_id` (its id) and `log_session_dir` (its `logs/` folder), null without a flight. `{"command": "flight_data_status"}` (answered at once) and `flight_data` in the `status` reply carry the open flight, recording, PX4 link, PX4 logs and storage. `{"command": "flight_data_px4_download", "flights": [...]}` (answered at once; `iii flight-data pull`) downloads those flights' PX4 logs still on PX4, refused (`PX4_LOG_DOWNLOAD_REFUSED`) unless the aircraft is disarmed and landed and III's PX4 arming check in the mission executor confirms it refuses arming meanwhile (`flight_data/arming_lock.py`). `{"command": "px4_reboot", "force": false, "check": false}` (answered at once; `iii px4 reboot`) reboots the flight controller through the PX4 link (`flight_data/px4_reboot.py`), refused (`PX4_REBOOT_REFUSED`, with each refusal's code, reason and resolution) unless PX4 reports disarmed and landed (`force` overrides only a state PX4 has not reported), no mission or custom operation is active, no PX4 log downloads, no lifecycle command is queued or running and III's flight stack is stopped; `px4_reboot_status` (and `px4_reboot` in the flight data status) follows it, and `boot`, `start` and `restart` are refused while it runs (`PX4_REBOOT_IN_PROGRESS`).
+
+While a PX4 log downloads, `boot`, `start`, `restart`, `shutdown` and `kill_session` are refused with `{"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "<file, progress, time left>", "px4_log": {...}}` (they would stop the arming check that holds the aircraft on the ground); `kill_session` exists only for this check (the CLI asks before it kills the tmux session).
+
+**After a flight** III keeps running: a cut only lists PX4's logs into the flight that ended (`on_px4`). A cold full `restart` keeps the open flight; `shutdown` closes it; the daemon's stop closes it as `daemon_stop` and its next start opens a `daemon_start` flight.
+
+The CLI uses daemon-reported log directories for:
 
 - `iii system logs <entity_id>`
 - tmux panes that follow per-entity logs
 
-Each pane observes daemon-owned runtime logs instead of spawning a node directly. Service logs use the same `current.log` and `process.log` convention as launched entities.
+Each pane observes daemon-owned runtime logs instead of spawning a node directly.
 
 ## Development Notes
 

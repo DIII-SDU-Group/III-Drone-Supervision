@@ -7,8 +7,8 @@ from iii_drone_supervision.system_daemon import _handle_request
 class _FakeManager:
     booted = False
 
-    def boot(self, profile):
-        return {"profile": profile}
+    def boot(self, profile, reason=None):
+        return {"profile": profile} if reason is None else {"profile": profile, "reason": reason}
 
     def start(self, **kwargs):
         return kwargs
@@ -110,3 +110,71 @@ def test_blocking_start_does_not_starve_daemon_asyncio_loop():
 
     assert loop_delay < 0.1
     assert response["ok"] is True
+
+
+class _FlightData:
+    def __init__(self, blocking=False):
+        self.blocking = blocking
+        self.gated = []
+
+    def status(self):
+        return {"root": "/x", "profile": "sim", "flight": None}
+
+    def command_gate(self, command):
+        self.gated.append(command)
+        if self.blocking and command in ("boot", "start", "restart", "shutdown", "kill_session"):
+            return {"ok": False, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "PX4 log still downloading", "px4_log": {}}
+        return None
+
+
+def test_daemon_reports_flight_data_in_status_and_on_its_own():
+    manager = _FakeManager()
+    flight_data = _FlightData()
+
+    status = asyncio.run(_handle_request(manager, {"command": "status"}, flight_data))["result"]
+    assert status == {
+        "booted": False,
+        "flight_data": {"root": "/x", "profile": "sim", "flight": None},
+        # Live visualization (iii viz) is reported beside it; off without the module.
+        "visualization": {"forwarding": False, "available": False},
+    }
+    response = asyncio.run(_handle_request(manager, {"command": "flight_data_status"}, flight_data))
+    assert response == {"ok": True, "result": {"flight_data": flight_data.status()}}
+    # Without the module the status says so instead of failing.
+    assert asyncio.run(_handle_request(manager, {"command": "status"}))["result"]["flight_data"]["available"] is False
+
+
+def test_daemon_refuses_gated_commands_while_the_newest_px4_log_downloads():
+    from iii_drone_supervision.system_daemon import _kill_session
+
+    manager = _FakeManager()
+    flight_data = _FlightData(blocking=True)
+
+    response = asyncio.run(_handle_request(manager, {"command": "boot", "profile": "sim"}, flight_data))
+    assert response["ok"] is False and response["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+    assert _kill_session(flight_data)["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+    # Stops are never refused.
+    stop = {"command": "stop", "cleanup": False, "select_nodes": [], "include_dependencies": False}
+    assert asyncio.run(_handle_request(manager, stop, flight_data))["ok"] is True
+
+    flight_data.blocking = False
+    assert _kill_session(flight_data) == {"ok": True, "result": {"allowed": True}}
+
+
+def test_daemon_answers_a_px4_log_download_request_at_once():
+    class _FlightData:
+        def request_px4_download(self, flights, *, all_flights=False):
+            if all_flights:
+                return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
+            return {"ok": True, "request": {"id": "1", "flights": flights, "state": "queued"}}
+
+        def command_gate(self, command):
+            return None
+
+    request = {"command": "flight_data_px4_download", "flights": ["2026-12-02_14-02-10Z"]}
+    response = asyncio.run(_handle_request(_FakeManager(), request, _FlightData()))
+    assert response == {"ok": True, "result": {"request": {"id": "1", "flights": ["2026-12-02_14-02-10Z"],
+                                                           "state": "queued"}}}
+    refused = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download", "all": True},
+                                          _FlightData()))
+    assert refused == {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}

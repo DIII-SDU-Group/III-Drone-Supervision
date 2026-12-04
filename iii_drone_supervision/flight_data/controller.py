@@ -1,0 +1,1604 @@
+"""The system daemon's flight data module (docs/flight-data.md).
+
+``FlightDataController`` wires the building blocks of this package to the
+system daemon:
+
+- the open flight (``FlightRecord``) from III boot (``iii_boot``), from a
+  daemon start that finds the previous daemon booted (``daemon_start``) or
+  from the previous cut (``cut``), to the next cut, the shutdown
+  (``shutdown``) or the daemon's stop (``daemon_stop``);
+- the cut decision (``CutPolicy``), fed about 5 times a second from the PX4
+  link's telemetry and the ROS inputs (``RosInputs``);
+- at a cut: the journal copied into the closing flight, the old flight closed,
+  the next one opened (``previous``/``next`` linked), the recording handed
+  over (``BagRecorder.handover``: the new bag starts before the old one
+  stops), the node logs switched (``FlightLogRouter.switch``) and PX4's logs
+  listed (``Px4LogDownloader.request_listing``): the flight that ended notes
+  its PX4 log(s) as ``on_px4``. III keeps running;
+- the PX4 link (``Px4Link``), clock (``Px4ClockKeeper``) and PX4 logs
+  (``Px4LogDownloader``) for the daemon's whole life. PX4 logs are downloaded
+  only on request (``request_px4_download``, ``iii flight-data pull``):
+  refused unless the aircraft is disarmed and landed, the onboard clock is
+  trusted and III's PX4 arming check confirms it refuses arming
+  (``DownloadArmingLock``); arming cancels a download all the same;
+- refusals (``command_gate``): while a PX4 log downloads (or PX4 still sends
+  a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
+  ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
+  stop the arming check that keeps the aircraft on the ground meanwhile;
+  while the flight controller reboots, ``boot``, ``start`` and ``restart``
+  are refused (``PX4_REBOOT_IN_PROGRESS``);
+- the flight controller reboot (``request_px4_reboot``, ``iii px4 reboot``,
+  ``px4_reboot.Px4Rebooter``): refused unless PX4 reports disarmed and
+  landed, no mission or custom operation is active, no PX4 log downloads, no
+  lifecycle command runs and III's flight stack is stopped; sent through the
+  PX4 link and followed until PX4's parameters answer again, with
+  ``px4_reboot`` events in the open flight, then PX4's logs listed (unless
+  the listing when the link returned succeeded) and a clock check;
+- the onboard clock: a flight opened while chrony has not synchronized the
+  clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
+  is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
+  boot id and wall minus monotonic time); when the clock steps, every such
+  flight's times are shifted by the step and its folder renamed to its true
+  start (``_redate``). The reference is on disk, so a daemon restarted in the
+  same boot re-dates the flights its predecessor left; PX4 log downloads wait
+  until the clock is trusted and no flight is left to re-date, so no log is
+  assigned by a wrong time;
+- the journal copy (every 30 s and at cuts), retention (at each flight open
+  and every few minutes; on the aircraft profiles never an unpulled flight),
+  the storage figures and warning, the recording's hard floor (below
+  ``retention.hard_floor_bytes()`` free no bag records; it resumes in the open
+  flight above the floor plus ``FLOOR_RESUME_MARGIN_BYTES``) and recovery at
+  daemon start (flights left open closed as cut off; bags without metadata
+  reindexed);
+- ``status()``: the daemon's ``flight_data`` object (Runtime API, CLI, GUI).
+
+Nothing here may break the system's boot, start or stop: every failure is
+caught, printed, written to the open flight's timeline as ``error`` and kept
+in ``status()['error']``.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import contextlib
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from . import layout, retention
+from .cut_policy import CutInputs, CutPolicy
+from .arming_lock import DownloadArmingLock
+from .journal import COPY_PERIOD_S, JournalCopier
+from .node_logs import FlightLogRouter
+from . import px4_reboot
+from .record import CUT_OFF_REASON, FlightRecord, close_stale_open_flights
+from .recorder import (
+    BagRecorder,
+    RecorderEvent,
+    bag_directories,
+    bags_needing_reindex,
+    bags_size,
+    load_manifest_or_fallback,
+    reindex_bag,
+)
+from ..log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes
+
+
+PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
+PX4_LOG_DOWNLOAD_REFUSED = "PX4_LOG_DOWNLOAD_REFUSED"
+# Daemon commands refused while a PX4 log downloads.
+GATED_COMMANDS = ("boot", "start", "restart", "shutdown", "kill_session")
+
+PROFILE_ENVIRONMENT = "III_SYSTEM_PROFILE"
+
+TICK_S = 0.2
+# A change of the wall clock against the monotonic clock this large is a step.
+CLOCK_STEP_S = 1.0
+CLOCK_UNTRUSTED_DETAIL = "waiting for the onboard clock to synchronize"
+CLOCK_REFERENCE = "clock_reference"
+# Timeline events of a flight in which nothing ran yet (no node, no arm):
+# its bag from before a clock step is dropped.
+QUIET_EVENTS = frozenset({
+    "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
+    "clock_unsynchronized", "clock_synchronized", "px4_clock_set", "px4_log_listing", "px4_sd_card",
+    "storage_warning", "storage_recovered",
+})
+# The PX4 log downloader's events about PX4 rather than one log: noted in the
+# open flight.
+OPEN_FLIGHT_PX4_EVENTS = frozenset({"px4_log_listing", "px4_sd_card"})
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+# <profile>/current: a link to the open flight, for followers across cuts.
+CURRENT_LINK = "current"
+RECORDER_POLL_S = 1.0
+LOG_SYNC_S = 1.0
+RETENTION_PERIOD_S = 300.0
+# While storage is short, retention runs this often (a pull frees space soon).
+RETENTION_SHORT_PERIOD_S = 60.0
+STORAGE_PERIOD_S = 60.0
+# The free space is checked against the hard floor this often.
+FLOOR_CHECK_PERIOD_S = 5.0
+# Recording resumes once the free space is this far above the hard floor.
+FLOOR_RESUME_MARGIN_BYTES = 500_000_000
+ROSBAG_INFO_PERIOD_S = 60.0
+# The same error is written to the timeline at most this often.
+ERROR_REPEAT_S = 60.0
+RECORD_CACHE_SIZE = 16
+
+
+def read_boot_id() -> str:
+    """This boot's id: the monotonic clock is only comparable within one boot."""
+    try:
+        return BOOT_ID_PATH.read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def workspace_source() -> str:
+    """``git describe`` of the workspace when cheaply available, else ""."""
+    root = layout._workspace_root()
+    if root is None or not (root / ".git").exists() or shutil.which("git") is None:
+        return ""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "describe", "--always", "--dirty", "--tags"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def last_timeline_time(flight_dir: Path) -> datetime | None:
+    """When a cut-off flight really ended: its last event before the
+    recovery marked it cut off (reads the timeline's tail only)."""
+    path = Path(flight_dir) / layout.TIMELINE_FILE
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 8192))
+            tail = stream.read()
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            if event.get("event") == "flight_closed" and event.get("reason") == CUT_OFF_REASON:
+                continue
+            if event.get("event") == "error" and "cut off" in str(event.get("detail", "")):
+                continue
+            moment = layout.parse_iso8601(event.get("t"))
+            if moment is not None:
+                return moment
+    return None
+
+
+def px4_log_download_message(px4_log: Mapping[str, Any]) -> str:
+    """'PX4 log still downloading: <file>, 40 % of 16.0 MB, about 42 s left; ...'."""
+    parts = []
+    if px4_log.get("file"):
+        parts.append(str(px4_log["file"]))
+    progress = px4_log.get("progress")
+    if isinstance(progress, (int, float)):
+        text = f"{progress * 100:.0f} %"
+        size = px4_log.get("size_bytes")
+        if isinstance(size, (int, float)) and size > 0:
+            text += f" of {size / 1e6:.1f} MB"
+        parts.append(text)
+    eta = px4_log.get("eta_seconds")
+    if isinstance(eta, (int, float)) and eta >= 0:
+        parts.append(f"about {int(round(eta))} s left")
+    elif px4_log.get("detail"):
+        parts.append(str(px4_log["detail"]))
+    detail = "PX4 log still downloading"
+    if parts:
+        detail += ": " + ", ".join(parts)
+    return detail + "; try again once it is done ('iii flight-data status')"
+
+
+class FlightDataController:
+    def __init__(
+        self,
+        *,
+        root: Path | None = None,
+        environ: Mapping[str, str] | None = None,
+        link: Any = None,
+        link_factory: Callable[[], Any] | None = None,
+        clock_keeper_factory: Callable[..., Any] | None = None,
+        downloader_factory: Callable[..., Any] | None = None,
+        recorder_factory: Callable[[Any], Any] = BagRecorder,
+        manifest_loader: Callable[[str], tuple[Any, str | None]] = load_manifest_or_fallback,
+        ros_inputs: Any = None,
+        journal: Any = None,
+        fallback_logs_dir: Path | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        monotonic: Callable[[], float] = time.monotonic,
+        source: Callable[[], str] = workspace_source,
+        host: str | None = None,
+        reindex: Callable[[Path], bool] = reindex_bag,
+        disk_usage: Callable[[str], Any] = shutil.disk_usage,
+        threads: bool = True,
+        tick_s: float = TICK_S,
+        spawn: Callable[..., None] | None = None,
+        clock_state: Callable[[], Any] | None = None,
+        boot_id: Callable[[], str] = read_boot_id,
+        rebooter_factory: Callable[..., Any] | None = None,
+    ):
+        self._environ = environ if environ is not None else os.environ
+        self.root = Path(root) if root is not None else layout.flight_data_root()
+        self._link = link
+        self._link_factory = link_factory
+        self._clock_keeper_factory = clock_keeper_factory
+        self._downloader_factory = downloader_factory
+        self._recorder_factory = recorder_factory
+        self._manifest_loader = manifest_loader
+        self._ros_inputs = ros_inputs
+        self._journal = journal if journal is not None else JournalCopier()
+        self._now = now
+        self._monotonic = monotonic
+        self._source_fn = source
+        self._source: str | None = None
+        self._host = host if host is not None else socket.gethostname()
+        self._reindex = reindex
+        self._disk_usage = disk_usage
+        self._threads_enabled = threads
+        self._tick_s = tick_s
+        self._spawn = spawn or (lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start())
+        if clock_state is None:
+            from .px4_clock import ChronyClockMonitor
+
+            clock_state = ChronyClockMonitor(missing_chrony_settled=True)
+        self._clock_state = clock_state
+        self._boot_id = boot_id
+
+        if fallback_logs_dir is None:
+            from ..system_spec import resolve_runtime_dir
+
+            fallback_logs_dir = resolve_runtime_dir() / "logs"
+        self._fallback_logs_dir = Path(fallback_logs_dir)
+        self.router = FlightLogRouter(
+            self._fallback_logs_dir,
+            max_bytes_per_file=configured_max_bytes(
+                "III_SYSTEM_ENTITY_LOG_MAX_BYTES", DEFAULT_ENTITY_LOG_MAX_BYTES
+            ),
+        )
+
+        self._lock = threading.RLock()
+        self._records_lock = threading.Lock()
+        self._records: OrderedDict[str, FlightRecord] = OrderedDict()
+        self._record: FlightRecord | None = None
+        self._policy = CutPolicy()
+        self._profile: str | None = (self._environ.get(PROFILE_ENVIRONMENT) or "").strip().lower() or None
+        self._booted_profile: str | None = None
+
+        self._recorder: Any = None
+        self._recorder_profile: str | None = None
+        self._keeper: Any = None
+        self._keeper_profile: str | None = None
+        self._downloader: Any = None
+        self._rebooter_factory = rebooter_factory
+        self._rebooter: Any = None
+
+        self._last_armed: bool | None = None
+        self.arming_lock = DownloadArmingLock(lambda: self._ros_inputs)
+        self._last_error: str | None = None
+        self._error_times: dict[str, float] = {}
+        self._storage_used: int | None = None
+        # The last retention pass and the recording's hard-floor stop (its detail).
+        self._retention: retention.Retention | None = None
+        self._recording_blocked: str | None = None
+        self._storage_warning_kind: str | None = None
+        self._flight_ends: dict[str, datetime | None] = {}
+        self._last_closed: FlightRecord | None = None
+        self._last_closed_read = False
+
+        # The onboard clock: chrony's verdict and the flights opened while it
+        # was not trusted (by this daemon or an earlier one in this boot).
+        self._clock_trusted: bool | None = None
+        self._clock_detail = ""
+        self._untrusted: list[FlightRecord] = []
+
+        self._jobs: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._next_recorder_poll = 0.0
+        self._next_log_sync = 0.0
+        self._next_journal = 0.0
+        self._next_retention = 0.0
+        self._next_storage = 0.0
+        self._next_floor_check = 0.0
+        self._next_rosbag_info = 0.0
+        self._closed = False
+
+    # -- configuration --------------------------------------------------------------
+
+    @property
+    def profile(self) -> str | None:
+        return self._profile
+
+    def profile_root(self) -> Path:
+        return layout.profile_root(self._profile or "", self.root)
+
+    def _source_text(self) -> str:
+        if self._source is None:
+            try:
+                self._source = self._source_fn() or ""
+            except Exception:
+                self._source = ""
+        return self._source
+
+    # -- errors -----------------------------------------------------------------------
+
+    def _error(self, detail: str) -> None:
+        self._last_error = detail
+        print(f"[flight_data] {detail}", flush=True)
+        now = self._monotonic()
+        last = self._error_times.get(detail)
+        if last is not None and now - last < ERROR_REPEAT_S:
+            return
+        self._error_times[detail] = now
+        record = self._record
+        if record is not None:
+            try:
+                record.event("error", at=self._now(), detail=detail)
+            except Exception:
+                pass
+
+    def _guard(self, what: str, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return function(*args, **kwargs)
+        except Exception as exc:
+            self._error(f"{what} failed: {type(exc).__name__}: {exc}")
+            return None
+
+    # -- records ------------------------------------------------------------------------
+
+    def _cache(self, record: FlightRecord) -> FlightRecord:
+        with self._records_lock:
+            self._records[record.id] = record
+            self._records.move_to_end(record.id)
+            while len(self._records) > RECORD_CACHE_SIZE:
+                oldest = next(iter(self._records))
+                if self._record is not None and oldest == self._record.id:
+                    self._records.move_to_end(oldest)
+                    continue
+                del self._records[oldest]
+        return record
+
+    def _record_by_id(self, flight_id: str | None) -> FlightRecord | None:
+        if not flight_id:
+            return None
+        record = self._record
+        if record is not None and record.id == flight_id:
+            return record
+        with self._records_lock:
+            cached = self._records.get(flight_id)
+        if cached is not None:
+            return cached
+        path = layout.find_flight(self.profile_root(), flight_id)
+        if path is None:
+            return None
+        return self._cache(FlightRecord.attach(path))
+
+    def _record_by_path(self, path: Path) -> FlightRecord | None:
+        path = Path(path)
+        record = self._record
+        if record is not None and record.path == path:
+            return record
+        with self._records_lock:
+            for cached in self._records.values():
+                if cached.path == path:
+                    return cached
+        if not (path / layout.FLIGHT_FILE).exists():
+            return None
+        return self._cache(FlightRecord.attach(path))
+
+    def _write_recorder_events(self, events: Iterable[RecorderEvent]) -> None:
+        for event in events or ():
+            record = self._record_by_path(event.bag_dir.parent)
+            if record is None:
+                continue
+            self._guard(f"writing {event.name} into {record.id}", record.event, event.name, at=self._now(), **event.fields)
+            if event.name == "recording_stopped":
+                # The bag is finalized: its final size.
+                self._guard("noting the rosbag", self._note_rosbag, record)
+                if event.fields.get("error"):
+                    self._last_error = str(event.fields["error"])
+
+    def event(self, name: str, **fields: Any) -> None:
+        """A timeline event in the open flight (node starts and stops, ...)."""
+        record = self._record
+        if record is None:
+            return
+        self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
+
+    # -- logs ---------------------------------------------------------------------------
+
+    def write_log(self, entity_id: str, text: str | bytes) -> None:
+        try:
+            self.router.write(entity_id, text)
+        except Exception:
+            pass
+
+    def log_dir(self, entity_id: str) -> str:
+        # Through the profile's ``current`` link while a flight is open, so a
+        # follower (``tail -F``) moves to the next flight at each cut.
+        if self._record is not None:
+            return str(self.profile_root() / CURRENT_LINK / layout.LOGS_DIRECTORY / entity_id)
+        return str(self.router.log_path(entity_id).parent)
+
+    def _point_current(self, record: FlightRecord | None) -> None:
+        """Point ``<profile>/current`` at the open flight (or remove it)."""
+        link = self.profile_root() / CURRENT_LINK
+        if record is None:
+            link.unlink(missing_ok=True)
+            return
+        staging = self.profile_root() / f".{CURRENT_LINK}.tmp"
+        staging.unlink(missing_ok=True)
+        os.symlink(os.path.relpath(record.path, self.profile_root()), staging)
+        os.replace(staging, link)
+
+    def logs_dir(self) -> str:
+        return str(self.router.logs_dir)
+
+    def open_flight(self) -> tuple[str, str] | None:
+        """(id, logs dir) of the open flight, or None."""
+        record = self._record
+        if record is None:
+            return None
+        return record.id, str(record.logs_dir)
+
+    # -- lifecycle ----------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Daemon start: PX4 link, ROS inputs, recovery, maybe a daemon_start flight."""
+        if self._link is None:
+            self._link = self._guard("starting the PX4 link", self._make_link)
+        if self._link is not None:
+            self._guard("starting the PX4 link", self._link.start)
+        if self._ros_inputs is None:
+            self._ros_inputs = self._guard("creating the ROS inputs", self._make_ros_inputs)
+        if self._ros_inputs is not None:
+            self._guard("starting the ROS inputs", self._ros_inputs.start)
+        self._guard("recovering the flight data tree", self._recover)
+        if self._profile:
+            self._guard("starting the PX4 log download and clock", self._ensure_px4)
+        if self._threads_enabled:
+            for name, target in (("flight-data-tick", self._tick_loop), ("flight-data-housekeeping", self._housekeeping_loop)):
+                thread = threading.Thread(target=target, name=name, daemon=True)
+                thread.start()
+                self._threads.append(thread)
+
+    def _make_link(self) -> Any:
+        if self._link_factory is not None:
+            return self._link_factory()
+        from .px4_link import Px4Link
+
+        return Px4Link()
+
+    def _make_ros_inputs(self) -> Any:
+        from .ros_inputs import RosInputs
+
+        return RosInputs()
+
+    def stop_inputs(self) -> None:
+        """Stop the ROS inputs (before the daemon shuts rclpy down)."""
+        inputs = self._ros_inputs
+        if inputs is not None:
+            self._guard("stopping the ROS inputs", inputs.stop)
+
+    def close(self, reason: str = "daemon_stop") -> None:
+        """Daemon stop: close the open flight and stop every thread."""
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout=5.0)
+        self._threads = []
+        with self._lock:
+            self._close_flight(reason)
+        self.stop_inputs()
+        for component, what in ((self._downloader, "PX4 log downloads"), (self._keeper, "PX4 clock")):
+            if component is not None:
+                self._guard(f"stopping the {what}", component.stop)
+        if self._link is not None:
+            self._guard("stopping the PX4 link", self._link.stop)
+        self._guard("closing the node logs", self.router.close)
+
+    def _recover(self) -> None:
+        """Close flights left open (crash, power loss), reindex bags without
+        metadata (left open, or the metadata lost to a power loss right after
+        a cut), and reopen a flight when the previous daemon had the system
+        booted."""
+        now = self._now()
+        booted_before: str | None = None
+        previous_id: str | None = None
+        if self._profile:
+            flights = layout.list_flights(self.profile_root())
+            if flights:
+                last = flights[-1]
+                previous_id = last.id
+                if last.open or last.cut_off or last.end_reason == "daemon_stop":
+                    booted_before = last.id
+        try:
+            profiles = [entry for entry in self.root.iterdir() if entry.is_dir() and not entry.name.startswith(".")]
+        except OSError:
+            profiles = []
+        for profile_root in profiles:
+            close_stale_open_flights(profile_root, now)
+            for span in layout.list_flights(profile_root):
+                self._guard(f"summarizing the bags of {span.id}", self._resummarize, span.path)
+                for bag in bags_needing_reindex(span.path):
+                    self._spawn(self._reindex_job, bag)
+        if self._profile:
+            self._adopt_unsynchronized()
+        if booted_before is not None:
+            with self._lock:
+                self._open_flight("daemon_start", previous_id=previous_id)
+
+    def _reindex_job(self, bag: Path) -> None:
+        if not self._guard(f"reindexing {bag}", self._reindex, bag):
+            self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
+            return
+        self._guard(f"summarizing the bags of {bag.parent.name}", self._resummarize, bag.parent)
+
+    def _resummarize(self, path: Path) -> None:
+        """A closed flight's rosbag summary from its bag folders on disk.
+
+        Older daemons noted only ``rosbag`` (``directory``), measured while
+        the bag was still being written (the size at the cut, before ros2
+        bag's last flush).
+        """
+        record = self._record_by_path(path)
+        if record is None or record is self._record:
+            return
+        rosbag = dict(record.data.get("rosbag") or {})
+        directories = [bag.name for bag in bag_directories(path)]
+        size = bags_size(path)
+        if "directory" not in rosbag and rosbag.get("directories") == directories and rosbag.get("size_bytes") == size:
+            return
+        record.set_rosbag(directories=directories, size_bytes=size)
+
+    def on_boot(self, profile: str) -> None:
+        """III boot: open a flight unless one is open for this profile."""
+        profile = (profile or "").strip().lower()
+        with self._lock:
+            self._booted_profile = profile
+            if self._record is not None and self._profile == profile:
+                return
+            if self._record is not None:
+                self._error(
+                    f"booting profile {profile} while flight {self._record.id} of profile "
+                    f"{self._profile} is open; closing it"
+                )
+                self._close_flight("shutdown")
+            self._profile = profile
+            previous = layout.list_flights(self.profile_root()) if self.profile_root().exists() else []
+            self._open_flight("iii_boot", previous_id=previous[-1].id if previous else None)
+        self._guard("starting the PX4 log download and clock", self._ensure_px4)
+
+    def on_shutdown(self) -> None:
+        """III shutdown: close the open flight."""
+        with self._lock:
+            self._booted_profile = None
+            self._close_flight("shutdown")
+
+    # -- flights ------------------------------------------------------------------------
+
+    def _open_flight(self, reason: str, *, previous_id: str | None) -> FlightRecord | None:
+        profile = self._profile
+        if not profile:
+            self._error("no runtime profile: no flight opened")
+            return None
+        now = self._now()
+        try:
+            record = FlightRecord.open(
+                self.profile_root(),
+                profile=profile,
+                reason=reason,
+                previous_id=previous_id,
+                source=self._source_text(),
+                host=self._host,
+                now=now,
+            )
+        except Exception as exc:
+            self._error(f"cannot open a flight in {self.profile_root()}: {exc}")
+            return None
+        self._cache(record)
+        if previous_id:
+            previous = self._guard("reading the previous flight", self._record_by_id, previous_id)
+            if previous is not None:
+                self._guard(f"linking {previous_id} to {record.id}", previous.set_next, record.id)
+        self._record = record
+        self._policy = CutPolicy()
+        self._note_clock(record)
+        self._guard("switching the node logs", self.router.switch, record.logs_dir)
+        self._guard("pointing current at the flight", self._point_current, record)
+        self._start_recording(record)
+        self._next_journal = 0.0
+        self._jobs.put(self._retention_job)
+        print(f"[flight_data] flight {record.id} opened ({reason}): {record.path}", flush=True)
+        return record
+
+    def _ensure_recorder(self) -> Any:
+        profile = self._profile or ""
+        if self._recorder is not None and self._recorder_profile == profile:
+            return self._recorder
+        manifest, error = self._manifest_loader(profile)
+        if error:
+            self._error(error)
+        self._recorder = self._recorder_factory(manifest)
+        self._recorder_profile = profile
+        return self._recorder
+
+    def _output_log(self, record: FlightRecord) -> Path:
+        return record.logs_dir / layout.ROS2_BAG_LOG_ENTITY / layout.OUTPUT_LOG
+
+    def _start_recording(self, record: FlightRecord) -> None:
+        try:
+            recorder = self._ensure_recorder()
+            record.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
+            if self._below_floor():
+                self._error(f"not recording flight {record.id}: {self._recording_blocked}")
+                return
+            self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
+        except Exception as exc:
+            self._error(f"cannot start recording flight {record.id}: {exc}")
+
+    def _note_rosbag(self, record: FlightRecord) -> None:
+        """Every bag folder of the flight (a recorder restart adds ``rosbag_2``, ...)."""
+        info: dict[str, Any] = {
+            "directories": [bag.name for bag in bag_directories(record.path)],
+            "size_bytes": bags_size(record.path),
+        }
+        recorder = self._recorder
+        status = recorder.status() if recorder is not None else {}
+        if status.get("bag_dir") and Path(status["bag_dir"]).parent == record.path:
+            noted = int((record.data.get("rosbag") or {}).get("topic_count") or 0)
+            info["topic_count"] = max(noted, int(status.get("topic_count") or 0))
+        record.set_rosbag(**info)
+
+    def _close_flight(self, reason: str) -> None:
+        record = self._record
+        if record is None:
+            return
+        self._guard("noting the rosbag", self._note_rosbag, record)
+        if self._recorder is not None:
+            # The bag is finalized inside the flight it belongs to.
+            events = self._guard("stopping the recording", self._recorder.stop)
+            self._write_recorder_events(events or ())
+        now = self._now()
+        self._guard("closing the flight", record.close, reason, now)
+        self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or now)
+        self._record = None
+        self._last_closed = record
+        self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
+        self._guard("removing the current link", self._point_current, None)
+        print(f"[flight_data] flight {record.id} closed ({reason})", flush=True)
+
+    def _cut(self, now: datetime, fields: dict) -> None:
+        old = self._record
+        if old is None:
+            return
+        self._guard("noting the rosbag", self._note_rosbag, old)
+        self._guard("closing the flight", old.close, "cut", now)
+        self._last_closed = old
+        self._jobs.put(lambda: self._journal.copy_into(old.logs_dir, old.started_at or now))
+        try:
+            new = FlightRecord.open(
+                self.profile_root(),
+                profile=self._profile or "",
+                reason="cut",
+                previous_id=old.id,
+                source=self._source_text(),
+                host=self._host,
+                now=now,
+            )
+        except Exception as exc:
+            self._error(f"cannot open the flight after {old.id}: {exc}")
+            new = None
+        if new is not None:
+            self._cache(new)
+            self._guard(f"linking {old.id} to {new.id}", old.set_next, new.id)
+            self._record = new
+            self._note_clock(new)
+            try:
+                recorder = self._ensure_recorder()
+                new.set_rosbag(directories=[], size_bytes=0, topic_count=0, manifest=self._profile)
+                if self._below_floor():
+                    self._write_recorder_events(recorder.stop())
+                    self._error(f"not recording flight {new.id}: {self._recording_blocked}")
+                else:
+                    self._write_recorder_events(recorder.handover(new.rosbag_dir, self._output_log(new), wait=False))
+            except Exception as exc:
+                self._error(f"cannot hand the recording over to flight {new.id}: {exc}")
+            self._guard("switching the node logs", self.router.switch, new.logs_dir)
+            self._guard("pointing current at the flight", self._point_current, new)
+            self._next_journal = self._monotonic() + COPY_PERIOD_S
+            self._jobs.put(self._retention_job)
+        else:
+            self._record = None
+            if self._recorder is not None:
+                self._write_recorder_events(self._guard("stopping the recording", self._recorder.stop) or ())
+            self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
+            self._guard("removing the current link", self._point_current, None)
+        print(
+            f"[flight_data] cut ({fields.get('reason', 'disarmed')}): flight {old.id} closed"
+            + (f", flight {new.id} opened" if new is not None else ""),
+            flush=True,
+        )
+        downloader = self._downloader
+        if downloader is not None:
+            # Only a listing: the flight notes its PX4 log(s) as on PX4.
+            self._guard("listing PX4's logs", downloader.request_listing, f"flight {old.id} ended")
+
+    # -- PX4 -------------------------------------------------------------------------------
+
+    def _ensure_px4(self) -> None:
+        link = self._link
+        if link is None or not self._profile:
+            return
+        if self._downloader is None:
+            options = dict(
+                profile_root=self.profile_root,
+                flights=self._flights,
+                on_event=self._on_px4_log_event,
+                gate=self._gate,
+                vehicle_refusal=self.vehicle_refusal,
+                arming_lock=self.arming_lock,
+            )
+            if self._downloader_factory is not None:
+                downloader = self._downloader_factory(link, **options)
+            else:
+                from .px4_logs import Px4LogDownloader
+
+                downloader = Px4LogDownloader(link, **options)
+            self._downloader = downloader
+            downloader.start()
+        if self._keeper is None or self._keeper_profile != self._profile:
+            if self._keeper is not None:
+                self._guard("stopping the PX4 clock", self._keeper.stop)
+            if self._clock_keeper_factory is not None:
+                keeper = self._clock_keeper_factory(link, self._profile, on_event=self._on_clock_event)
+            else:
+                from .px4_clock import Px4ClockKeeper
+
+                keeper = Px4ClockKeeper(link, self._profile, on_event=self._on_clock_event)
+            self._keeper = keeper
+            self._keeper_profile = self._profile
+            keeper.start()
+
+    def _gate(self) -> bool | str:
+        """PX4's logs may be listed and downloaded (called on the downloader's thread)."""
+        link = self._link
+        if link is None:
+            return False
+        if self._clock_trusted is None:
+            self._guard("reading the onboard clock", self._read_clock)
+        if self._clock_trusted is not True or self._untrusted:
+            # Flights and PX4 logs are matched by time: wait for a true clock.
+            return f"{CLOCK_UNTRUSTED_DETAIL} ({self._clock_detail})" if self._clock_detail else CLOCK_UNTRUSTED_DETAIL
+        telemetry = link.telemetry()
+        return bool(telemetry.connected and telemetry.armed is False)
+
+    def vehicle_refusal(self) -> str | None:
+        """Why no PX4 log may be downloaded now: the aircraft must be disarmed and landed."""
+        link = self._link
+        if link is None:
+            return "the system daemon has no PX4 link"
+        telemetry = link.telemetry()
+        if not telemetry.connected:
+            return "the PX4 link is not connected"
+        if telemetry.armed is not False:
+            return "the aircraft is armed" if telemetry.armed else "the aircraft's arming state is unknown"
+        landed = str(getattr(telemetry, "landed_state", "") or "UNKNOWN").upper()
+        if telemetry.in_air is not False or landed not in ("ON_GROUND", "UNKNOWN"):
+            return f"the aircraft is not landed ({landed.lower().replace('_', ' ')})"
+        return None
+
+    def request_px4_download(self, flights: Sequence[str] | None = None, *, all_flights: bool = False) -> dict:
+        """Download the PX4 logs still on PX4 of ``flights`` (or of every flight).
+
+        The daemon's ``flight_data_px4_download`` command. The reply comes at
+        once; ``status()['px4_log']['request']`` follows the download.
+        """
+        downloader = self._downloader
+        if downloader is None:
+            return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
+                    "error": "PX4 log downloads are not running (no runtime profile or no PX4 link)"}
+        known = {span.id: span for span in layout.list_flights(self.profile_root())}
+        if all_flights:
+            wanted = [span.id for span in known.values()]
+        else:
+            wanted, unknown = [], []
+            for flight_id in flights or []:
+                (wanted if flight_id in known else unknown).append(flight_id)
+            if unknown:
+                return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
+                        "error": f"no flight {', '.join(unknown)} on this host"}
+        from .px4_logs import flight_px4_logs, waiting_logs
+
+        def wants(span: Any) -> bool:
+            if waiting_logs(span.path):
+                return True
+            # Cut moments ago: the disarm closed a PX4 log the listing has not
+            # noted yet; the download lists PX4 first and takes it.
+            return span.end_reason == "cut" and not flight_px4_logs(span.path)
+
+        open_id = self._record.id if self._record is not None else None
+        chosen = [flight_id for flight_id in wanted if flight_id != open_id and wants(known[flight_id])]
+        if not chosen:
+            return {"ok": True, "request": None, "detail": "no PX4 log of these flights is still on PX4"}
+        return downloader.request_download(chosen)
+
+    def _flights(self) -> list[Any]:
+        """The profile's flights for the downloader; a cut-off flight ends at its last event."""
+        spans = []
+        for span in layout.list_flights(self.profile_root()):
+            if span.cut_off and span.ended_at is None:
+                if span.id not in self._flight_ends:
+                    self._flight_ends[span.id] = last_timeline_time(span.path)
+                end = self._flight_ends[span.id]
+                if end is not None:
+                    span = replace(span, ended_at=end)
+            spans.append(span)
+        return spans
+
+    def _on_px4_log_event(self, name: str, flight_id: str | None, fields: dict) -> None:
+        try:
+            # A listing's or SD card read's outcome goes to the open flight.
+            record = self._record if flight_id is None and name in OPEN_FLIGHT_PX4_EVENTS else (
+                self._record_by_id(flight_id))
+        except Exception:
+            record = None
+        if record is None:
+            if name == "px4_log_download_failed":
+                self._last_error = f"PX4 log {fields.get('file')}: {fields.get('error')}"
+            return
+        file = str(fields.get("file") or "")
+        size = int(fields.get("size") or 0)
+        self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
+        state = {
+            "px4_log_listed": "on_px4",
+            "px4_log_missing": "missing",
+            "px4_log_download_started": "downloading",
+            "px4_log_pulled": "pulled",
+            "px4_log_download_failed": "on_px4",
+            "px4_log_renamed": "pulled",
+        }.get(name)
+        if name == "px4_log_torn" and file:
+            # Deleted after a power loss tore it: on PX4 again under its listed name.
+            self._guard("noting the PX4 log", record.set_px4_log, str(fields.get("listed_as") or file), size,
+                        "on_px4", replaces=file, **({"listed": fields["listed"]} if fields.get("listed") else {}))
+        elif state and file:
+            extra = {"listed": fields["listed"]} if fields.get("listed") else {}
+            self._guard("noting the PX4 log", record.set_px4_log, file, size, state,
+                        replaces=fields.get("downloaded_as") or fields.get("renamed_from"), **extra)
+        if name == "px4_log_pulled" and file:
+            log_start = layout.flight_id_start(Path(file).name.split(".", 1)[0])
+            started = record.started_at
+            if log_start is not None and started is not None and log_start < started:
+                self._guard(
+                    "writing px4_log_started_before_flight",
+                    record.event,
+                    "px4_log_started_before_flight",
+                    at=self._now(),
+                    log_start=layout.iso8601(log_start),
+                    file=file,
+                )
+
+    def _on_clock_event(self, name: str, fields: dict) -> None:
+        record = self._record
+        if record is None:
+            return
+        fields = dict(fields)
+        stamp = layout.parse_iso8601(fields.pop("at", None))
+        if stamp is not None:
+            fields["set_at"] = layout.iso8601(stamp)
+        self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
+
+    # -- the onboard clock ----------------------------------------------------------------
+
+    def _wall_offset(self) -> float:
+        return self._now().timestamp() - self._monotonic()
+
+    def _read_clock(self) -> bool:
+        """Ask chrony (cached) whether the clock is trusted."""
+        state = self._clock_state()
+        trusted = (not state.applicable) or bool(state.settled)
+        self._clock_trusted = trusted
+        self._clock_detail = str(state.detail or "")
+        return trusted
+
+    def _note_clock(self, record: FlightRecord) -> None:
+        """Mark a flight opened before the clock is trusted, to re-date it later."""
+        if self._guard("reading the onboard clock", self._read_clock) is not False:
+            return
+        reference = {"boot_id": self._boot_id(), "offset": round(self._wall_offset(), 3)}
+        self._guard("marking the clock", record.update, clock_synchronized=False, **{CLOCK_REFERENCE: reference})
+        self._guard("writing clock_unsynchronized", record.event, "clock_unsynchronized",
+                    at=self._now(), detail=self._clock_detail)
+        self._untrusted.append(record)
+        print(f"[flight_data] flight {record.id} opened before the clock is synchronized "
+              f"({self._clock_detail}); it is re-dated once it is", flush=True)
+
+    def _adopt_unsynchronized(self) -> None:
+        """Daemon start: take over the flights an earlier daemon of this boot left to re-date.
+
+        Flights of an earlier boot keep ``clock_synchronized: false``: the
+        monotonic clock they were referenced to is gone.
+        """
+        boot = self._boot_id()
+        for span in layout.list_flights(self.profile_root()):
+            data = layout.read_flight_yaml(span.path)
+            if data.get("clock_synchronized") is not False:
+                continue
+            reference = data.get(CLOCK_REFERENCE) or {}
+            if not boot or not isinstance(reference, dict) or reference.get("boot_id") != boot:
+                continue
+            record = self._record_by_path(span.path)
+            if record is not None and record not in self._untrusted:
+                self._untrusted.append(record)
+                print(f"[flight_data] flight {record.id} is re-dated once the clock is synchronized", flush=True)
+
+    def _follow_clock(self) -> None:
+        """Re-date flights at a clock step; release them once chrony trusts the clock."""
+        if self._clock_trusted is True and not self._untrusted:
+            return
+        trusted = self._guard("reading the onboard clock", self._read_clock)
+        if not self._untrusted:
+            return
+        offset = self._wall_offset()
+        with self._lock:
+            steps = []
+            for record in self._untrusted:
+                reference = record.data.get(CLOCK_REFERENCE) or {}
+                try:
+                    step = offset - float(reference.get("offset"))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if abs(step) >= CLOCK_STEP_S:
+                    steps.append((record, step))
+            if steps:
+                self._guard("re-dating the flights", self._redate, steps, offset)
+            if trusted:
+                self._clock_settled()
+
+    def _redate(self, steps: Sequence[tuple[FlightRecord, float]], offset: float) -> None:
+        """The clock stepped since each flight's reference: correct the flights.
+
+        A time is moved when it is closer to the old clock than to the new one,
+        so events written after the step keep their time. A flight whose start
+        moves to another second is renamed to its true id; the recording is
+        restarted around the renames (``ros2 bag record`` writes by path).
+        """
+        new_now = self._now()
+        for record, step in steps:
+            delta = timedelta(seconds=step)
+            old_now = new_now - delta
+
+            def shift(moment: datetime, delta: timedelta = delta, old_now: datetime = old_now) -> datetime:
+                return moment + delta if abs(moment - old_now) < abs(moment - new_now) else moment
+
+            record.shift_times(shift)
+            reference = dict(record.data.get(CLOCK_REFERENCE) or {})
+            reference["offset"] = round(offset, 3)
+            record.update(
+                clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3),
+                **{CLOCK_REFERENCE: reference},
+            )
+            print(f"[flight_data] the clock stepped by {step:+.1f} s; corrected {record.id}", flush=True)
+        moving = [
+            record for record, _ in steps
+            if record.started_at is not None and layout.flight_id_at(record.started_at) != record.id.split("Z")[0] + "Z"
+        ]
+        if not moving:
+            return
+        recorder = self._recorder
+        if recorder is not None:
+            # Also waits for a cut's background stop into an older flight,
+            # and forgets a pending restart into the old path.
+            self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
+        renamed: dict[str, str] = {}
+        # A journal copy in progress would write into (and recreate) the old
+        # folder: rename only between copies.
+        with getattr(self._journal, "lock", None) or contextlib.nullcontext():
+            for record in moving:
+                old_id = record.id
+                if record is self._record:
+                    # Node log writes are held over the rename.
+                    self._guard(f"renaming flight {old_id}", self.router.move,
+                                lambda record=record: (self._rename_flight(record), record.logs_dir)[1])
+                else:
+                    self._guard(f"renaming flight {old_id}", self._rename_flight, record)
+                if record.id != old_id:
+                    renamed[old_id] = record.id
+        self._relink(renamed)
+        record = self._record
+        if record is not None and record in moving:
+            self._guard("pointing current at the flight", self._point_current, record)
+            self._guard("dropping the bag from before the clock step", self._drop_presync_bags, record)
+        if recorder is not None and record is not None:
+            self._write_recorder_events(
+                self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
+            )
+
+    def _drop_presync_bags(self, record: FlightRecord) -> None:
+        """The bag recorded before the clock step, while nothing ran yet.
+
+        It holds only a few seconds of the daemon's own messages, stamped
+        with the stale clock; the restarted recording takes ``rosbag``
+        instead of leaving a near-empty ``rosbag`` beside ``rosbag_2``.
+        Once anything ran (a node started, armed, ...) the bag is kept.
+        """
+        if any(entry.get("event") not in QUIET_EVENTS for entry in record.timeline()):
+            return
+        for bag in bag_directories(record.path):
+            shutil.rmtree(bag)
+            layout.fsync_directory(record.path)
+            record.event("recording_dropped", at=self._now(), bag=bag.name,
+                         reason="recorded before the clock step, while nothing ran")
+        self._note_rosbag(record)
+
+    def _rename_flight(self, record: FlightRecord) -> str:
+        old_path, old_id = record.path, record.id
+        _, new_path = layout.new_flight_dir(self.profile_root(), record.started_at)
+        os.rename(old_path, new_path)  # replaces the empty folder just claimed
+        layout.fsync_directory(new_path.parent)
+        layout.fsync_directory(old_path.parent)
+        try:
+            old_path.parent.rmdir()  # the stale date folder, when now empty
+        except OSError:
+            pass
+        record.relocate(new_path)
+        record.event("flight_renamed", at=self._now(), previous_id=old_id)
+        with self._records_lock:
+            self._records.pop(old_id, None)
+            self._records[record.id] = record
+        print(f"[flight_data] flight {old_id} renamed to {record.id}", flush=True)
+        return record.id
+
+    def _relink(self, renamed: Mapping[str, str]) -> None:
+        """Point ``previous``/``next`` of the neighbours at the renamed ids."""
+        if not renamed:
+            return
+        for span in layout.list_flights(self.profile_root()):
+            data = layout.read_flight_yaml(span.path)
+            changes = {key: renamed[data[key]] for key in ("previous", "next") if data.get(key) in renamed}
+            if changes:
+                record = self._record_by_path(span.path)
+                if record is not None:
+                    self._guard(f"relinking {record.id}", record.update, **changes)
+
+    def _clock_settled(self) -> None:
+        for record in self._untrusted:
+            self._guard("marking the clock", record.update, clock_synchronized=True)
+            self._guard("writing clock_synchronized", record.event, "clock_synchronized", at=self._now(),
+                        detail=self._clock_detail,
+                        corrected_seconds=record.data.get("clock_corrected_seconds", 0.0))
+        print(f"[flight_data] the clock is synchronized ({self._clock_detail})", flush=True)
+        self._untrusted = []
+
+    # -- refusals -----------------------------------------------------------------------
+
+    def command_gate(self, command: str) -> dict | None:
+        """A refusal while a PX4 log downloads (III's arming check must keep running)
+        or while the flight controller reboots (no PX4 to start III against)."""
+        rebooter = self._rebooter
+        if command in px4_reboot.GATED_COMMANDS and rebooter is not None and rebooter.active:
+            status = rebooter.status()
+            return {
+                "ok": False,
+                "code": px4_reboot.PX4_REBOOT_IN_PROGRESS,
+                "error": f"the flight controller is rebooting ({status.get('detail') or status.get('state')}); "
+                         "try again once it is back ('iii px4 reboot' reports it)",
+                "px4_reboot": status,
+            }
+        if command not in GATED_COMMANDS:
+            return None
+        downloader = self._downloader
+        if downloader is None:
+            return None
+        try:
+            status = downloader.status()
+        except Exception as exc:
+            self._error(f"reading the PX4 log download state failed: {exc}")
+            return None
+        if status.get("blocking"):
+            return {
+                "ok": False,
+                "code": PX4_LOG_DOWNLOAD_IN_PROGRESS,
+                "error": px4_log_download_message(status),
+                "px4_log": status,
+            }
+        return None
+
+    # -- the flight controller reboot -----------------------------------------------------
+
+    def _ensure_rebooter(self) -> Any:
+        if self._rebooter is None and self._link is not None:
+            options = dict(on_event=self._on_reboot_event, after_return=self._after_reboot)
+            factory = self._rebooter_factory or px4_reboot.Px4Rebooter
+            self._rebooter = factory(self._link, **options)
+        return self._rebooter
+
+    def _on_reboot_event(self, name: str, fields: dict) -> None:
+        self.event(name, **fields)
+
+    def _after_reboot(self) -> dict | None:
+        """PX4 is back: its logs are listed (unless already) and its clock checked at once."""
+        downloader = self._downloader
+        if downloader is not None:
+            # The listing when the link returned may have failed while PX4's
+            # logger came up; its tries may be used up by now.
+            self._guard("listing PX4's logs after the reboot", downloader.list_unless_listed,
+                        "the flight controller rebooted")
+        keeper = self._keeper
+        if keeper is None or not getattr(keeper, "enabled", False):
+            return {"source": "not managed", "detail": "this profile's PX4 keeps its own clock"}
+        keeper.check_now()
+        state = keeper.status()
+        return {key: state.get(key) for key in ("source", "detail", "offset_seconds", "last_set_at", "last_error")}
+
+    def px4_reboot_status(self) -> dict:
+        rebooter = self._rebooter
+        if rebooter is None:
+            return {"active": False, "state": "idle", "id": None}
+        return rebooter.status()
+
+    def px4_reboot_refusals(
+        self, *, lifecycle: Sequence[str] = (), running: Sequence[str] = ()
+    ) -> list[px4_reboot.Refusal]:
+        """Why the flight controller must not reboot now (read right before sending)."""
+        link = self._link
+        telemetry = self._guard("reading the PX4 link", self._telemetry)
+        link_error = None
+        if link is not None:
+            status = self._guard("reading the PX4 link", link.status) or {}
+            link_error = status.get("last_error")
+        else:
+            link_error = "the system daemon has no PX4 link"
+        inputs = self._ros_inputs
+        snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
+        downloader = self._downloader
+        px4_log = self._guard("reading the PX4 log download", downloader.status) if downloader is not None else None
+        return px4_reboot.refusals(
+            telemetry=telemetry,
+            link_error=link_error,
+            inputs=snapshot,
+            px4_log=px4_log,
+            px4_log_message=px4_log_download_message,
+            lifecycle=lifecycle,
+            running=running,
+            reboot=self.px4_reboot_status(),
+        )
+
+    def request_px4_reboot(
+        self,
+        *,
+        force: bool = False,
+        check: bool = False,
+        lifecycle: Sequence[str] = (),
+        running: Sequence[str] = (),
+    ) -> dict:
+        """The daemon's ``px4_reboot`` command, answered at once.
+
+        ``check``: only the refusals (``iii px4 reboot --dry-run`` and the
+        CLI's look before it stops III). Otherwise the reboot starts unless a
+        refusal ``force`` does not override remains; ``px4_reboot_status()``
+        follows it.
+        """
+        found = self.px4_reboot_refusals(lifecycle=lifecycle, running=running)
+        remaining = px4_reboot.blocking(found, force=force)
+        reply: dict[str, Any] = {
+            "refusals": [refusal.as_dict() for refusal in found],
+            "blocking": [refusal.code for refusal in remaining],
+            "iii_running": sorted(running),
+            "px4_reboot": self.px4_reboot_status(),
+        }
+        if check:
+            return {"ok": True, "allowed": not remaining, **reply}
+        if remaining:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED,
+                    "error": px4_reboot.describe(remaining), **reply}
+        rebooter = self._ensure_rebooter()
+        if rebooter is None:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED,
+                    "error": "the system daemon has no PX4 link", **reply}
+        overridden = [refusal.code for refusal in found if refusal not in remaining]
+        try:
+            status = rebooter.start(forced=bool(overridden), overridden=overridden)
+        except RuntimeError as exc:
+            return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED, "error": str(exc), **reply}
+        print("[flight_data] flight controller reboot requested" + (f" (--force: {', '.join(overridden)})" if overridden else ""),
+              flush=True)
+        return {"ok": True, "allowed": True, **reply, "px4_reboot": status}
+
+    # -- the tick -----------------------------------------------------------------------
+
+    def _telemetry(self) -> Any:
+        link = self._link
+        if link is None:
+            from .px4_link import Px4Telemetry
+
+            return Px4Telemetry()
+        return link.telemetry()
+
+    def tick(self) -> None:
+        """One step: clock, cut decisions, arming, recorder, node logs."""
+        self._follow_clock()
+        now = self._now()
+        telemetry = self._guard("reading the PX4 link", self._telemetry)
+        connected = bool(getattr(telemetry, "connected", False))
+        armed = getattr(telemetry, "armed", None) if connected else None
+        in_air = getattr(telemetry, "in_air", None) if connected else None
+        if armed is True and self._last_armed is not True and self._downloader is not None:
+            self._guard("cancelling the PX4 log download", self._downloader.cancel, "armed")
+        self._last_armed = armed
+
+        inputs = self._ros_inputs
+        snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
+        with self._lock:
+            record = self._record
+            if record is not None:
+                cut_inputs = CutInputs(
+                    armed=armed,
+                    in_air=in_air,
+                    mission_active=getattr(snapshot, "mission_active", None),
+                    mission_id=getattr(snapshot, "mission_id", "") or "",
+                    custom_operation_active=getattr(snapshot, "custom_operation_active", None),
+                    gripper_closed=getattr(snapshot, "gripper_closed", None),
+                    link_connected=connected,
+                    custom_operation_id=getattr(snapshot, "custom_operation_id", "") or "",
+                )
+                decisions = self._guard("deciding the cut", self._policy.update, cut_inputs, now) or []
+                for decision in decisions:
+                    if decision.kind in ("event", "hold"):
+                        self._guard(f"writing {decision.name}", record.observe, decision.name, at=now, **decision.fields)
+                    elif decision.kind == "cut":
+                        self._guard("cutting the flight", self._cut, now, dict(decision.fields))
+                        record = self._record
+                        if record is None:
+                            break
+
+            monotonic = self._monotonic()
+            if self._recorder is not None and monotonic >= self._next_recorder_poll:
+                self._next_recorder_poll = monotonic + RECORDER_POLL_S
+                self._write_recorder_events(self._guard("polling the recording", self._recorder.poll) or ())
+        monotonic = self._monotonic()
+        if monotonic >= self._next_log_sync:
+            self._next_log_sync = monotonic + LOG_SYNC_S
+            self._guard("syncing the node logs", self.router.sync)
+
+    def _tick_loop(self) -> None:
+        while not self._stop.wait(self._tick_s):
+            try:
+                self.tick()
+            except Exception as exc:  # never let the thread die
+                self._error(f"flight data tick failed: {exc}")
+
+    # -- housekeeping ---------------------------------------------------------------------
+
+    def _retention_job(self) -> None:
+        if not self._profile:
+            return
+        record = self._record
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        result = retention.enforce(
+            self.profile_root(),
+            open_flight_id=record.id if record is not None else None,
+            keep_unpulled=keep_unpulled,
+            free_space_floor=free_space_floor,
+            disk_usage=self._disk_usage,
+        )
+        if result.deleted:
+            with self._records_lock:
+                for flight_id in result.deleted:
+                    self._records.pop(flight_id, None)
+            print(f"[flight_data] retention deleted: {', '.join(result.deleted)}", flush=True)
+        if result.kept_unpulled:
+            print(f"[flight_data] retention kept {len(result.kept_unpulled)} unpulled flight(s) "
+                  f"({result.kept_unpulled_bytes / 1e9:.1f} GB): {', '.join(result.kept_unpulled)}", flush=True)
+        self._retention = result
+        self._storage_used = retention.profile_usage(self.profile_root())
+        self._note_storage_warning()
+
+    # -- storage ----------------------------------------------------------------------------
+
+    def _free_bytes(self) -> int | None:
+        probe = self.root
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            return int(self._disk_usage(str(probe)).free)
+        except Exception:
+            return None
+
+    def _below_floor(self) -> bool:
+        """Free space below the hard floor (with hysteresis): no bag records."""
+        free = self._free_bytes()
+        if free is None:
+            return self._recording_blocked is not None
+        floor = retention.hard_floor_bytes()
+        if self._recording_blocked is not None:
+            if free < floor + FLOOR_RESUME_MARGIN_BYTES:
+                self._recording_blocked = self._floor_detail(free, floor)
+                return True
+            self._recording_blocked = None
+            return False
+        if free < floor:
+            self._recording_blocked = self._floor_detail(free, floor)
+            return True
+        return False
+
+    def _floor_detail(self, free: int, floor: int) -> str:
+        keep_unpulled, _ = retention.policy(self._profile)
+        return (f"recording stopped: {free / 1e9:.2f} GB free on the flight data disk, below the hard floor of "
+                f"{floor / 1e9:.1f} GB" + ("; no unpulled flight is deleted: pull the flights "
+                                           "(iii flight-data pull --all) or free space" if keep_unpulled
+                                           else "; free space on this computer")
+                + f"; recording resumes above {(floor + FLOOR_RESUME_MARGIN_BYTES) / 1e9:.1f} GB free")
+
+    def _check_floor(self) -> None:
+        """Stop the bag below the hard floor; record again in the open flight above it."""
+        with self._lock:  # not across a cut's handover
+            self._check_floor_locked()
+
+    def _check_floor_locked(self) -> None:
+        was_blocked = self._recording_blocked is not None
+        blocked = self._below_floor()
+        recorder = self._recorder
+        if blocked and not was_blocked:
+            if recorder is not None and recorder.status().get("active"):
+                self._write_recorder_events(recorder.stop())
+            self._error(self._recording_blocked or "recording stopped: free space below the hard floor")
+            self._note_storage_warning()
+        elif was_blocked and not blocked:
+            print("[flight_data] free space is above the hard floor again: recording resumes", flush=True)
+            record = self._record
+            if record is not None:
+                try:
+                    recorder = self._ensure_recorder()
+                    if not recorder.status().get("active"):
+                        self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
+                except Exception as exc:
+                    self._error(f"cannot resume recording flight {record.id}: {exc}")
+            self._note_storage_warning()
+
+    def _storage_warning(self) -> tuple[str | None, str | None]:
+        """``(kind, text)`` of the storage warning: ``floor``, ``unpulled``, ``low_space`` or none."""
+        if self._recording_blocked is not None:
+            return "floor", self._recording_blocked[0].upper() + self._recording_blocked[1:]
+        if not self._profile:
+            return None, None
+        budget, min_free = retention.retention_limits()
+        floor = retention.hard_floor_bytes()
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        free = self._free_bytes()
+        result = self._retention
+        if keep_unpulled and result is not None and result.kept_unpulled and (result.over_budget or result.low_space):
+            reasons = []
+            if result.low_space:
+                reasons.append(f"{(free if free is not None else result.free_bytes or 0) / 1e9:.1f} GB free, "
+                               f"below the {min_free / 1e9:.1f} GB kept free")
+            if result.over_budget:
+                reasons.append(f"{result.total_bytes / 1e9:.1f} GB of flight data, over the "
+                               f"{budget / 1e9:.1f} GB budget")
+            count = len(result.kept_unpulled)
+            return "unpulled", (
+                f"Flight data storage is short ({'; '.join(reasons)}) and the {count} oldest "
+                f"flight{'s' if count != 1 else ''} ({result.kept_unpulled_bytes / 1e9:.1f} GB) "
+                f"{'are' if count != 1 else 'is'} not pulled, so nothing is deleted. Pull them "
+                f"(iii flight-data pull --all); recording continues down to {floor / 1e9:.1f} GB free, then stops")
+        if not free_space_floor and free is not None and free < min_free:
+            return "low_space", (
+                f"{free / 1e9:.1f} GB free on this computer, below {min_free / 1e9:.1f} GB; {self._profile} "
+                f"flight data is not deleted for free space; recording stops below {floor / 1e9:.1f} GB free")
+        return None, None
+
+    def _note_storage_warning(self) -> None:
+        """A timeline event when the storage warning starts, changes kind or ends."""
+        kind, text = self._storage_warning()
+        if kind == self._storage_warning_kind:
+            return
+        previous, self._storage_warning_kind = self._storage_warning_kind, kind
+        if kind is not None:
+            print(f"[flight_data] storage warning: {text}", flush=True)
+            self.event("storage_warning", kind=kind, detail=text)
+        elif previous is not None:
+            print("[flight_data] storage warning cleared", flush=True)
+            self.event("storage_recovered", previous=previous)
+
+    def housekeeping(self) -> None:
+        """Queued jobs, the journal copy, retention, storage, rosbag size."""
+        while True:
+            try:
+                job = self._jobs.get_nowait()
+            except queue.Empty:
+                break
+            self._guard("flight data housekeeping", job)
+        now = self._monotonic()
+        record = self._record
+        if record is not None and now >= self._next_journal:
+            self._next_journal = now + COPY_PERIOD_S
+            self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or self._now())
+        if now >= self._next_floor_check:
+            self._next_floor_check = now + FLOOR_CHECK_PERIOD_S
+            if self._profile:
+                self._guard("checking the free space", self._check_floor)
+        if now >= self._next_retention:
+            short = self._storage_warning_kind is not None
+            self._next_retention = now + (RETENTION_SHORT_PERIOD_S if short else RETENTION_PERIOD_S)
+            self._guard("enforcing retention", self._retention_job)
+        if now >= self._next_storage:
+            self._next_storage = now + STORAGE_PERIOD_S
+            if self._profile:
+                self._storage_used = self._guard("measuring the flight data", retention.profile_usage, self.profile_root())
+        if record is not None and now >= self._next_rosbag_info:
+            self._next_rosbag_info = now + ROSBAG_INFO_PERIOD_S
+            self._guard("noting the rosbag", self._note_rosbag, record)
+
+    def _housekeeping_loop(self) -> None:
+        while not self._stop.wait(1.0):
+            try:
+                self.housekeeping()
+            except Exception as exc:
+                self._error(f"flight data housekeeping failed: {exc}")
+
+    # -- status -------------------------------------------------------------------------
+
+    def _flight_status(self) -> dict | None:
+        record = self._record
+        if record is None:
+            return None
+        data = record.data
+        state = self._policy.state()
+        return {
+            "id": record.id,
+            "dir": str(record.path),
+            "started_at": data.get("started_at"),
+            "start_reason": data.get("start_reason"),
+            "armed": state.get("armed"),
+            "in_air": state.get("in_air"),
+            "takeoffs": int(data.get("takeoffs") or 0),
+            "airborne_seconds": float(data.get("airborne_seconds") or 0.0),
+            "missions": list(data.get("missions") or []),
+            "mission_active": state.get("mission_active"),
+            "mission_id": state.get("mission_id") or None,
+            "custom_operation_active": state.get("custom_operation_active"),
+            "gripper_closed": state.get("gripper_closed"),
+            "cut_hold": self._policy.hold_reason,
+            "flown": data.get("flown"),
+            "clock_synchronized": data.get("clock_synchronized", True) is not False,
+        }
+
+    def _last_flight_status(self) -> dict | None:
+        """The last closed flight, so a status right after a cut shows what was flown."""
+        record = self._last_closed
+        if record is None and not self._last_closed_read and self._profile:
+            self._last_closed_read = True
+            closed = [span for span in layout.list_flights(self.profile_root()) if not span.open]
+            if closed:
+                record = self._last_closed = FlightRecord.load(closed[-1].path)
+        if record is None:
+            return None
+        data = record.data
+        return {
+            "id": record.id,
+            "started_at": data.get("started_at"),
+            "ended_at": data.get("ended_at"),
+            "end_reason": data.get("end_reason") or ("cut off" if data.get("cut_off") else None),
+            "flown": data.get("flown"),
+            "takeoffs": int(data.get("takeoffs") or 0),
+            "airborne_seconds": float(data.get("airborne_seconds") or 0.0),
+            "missions": list(data.get("missions") or []),
+            "px4_logs": [dict(entry) for entry in (data.get("px4_logs") or [])],
+        }
+
+    def _recording_status(self) -> dict:
+        recorder = self._recorder
+        status = recorder.status() if recorder is not None else {}
+        return {
+            "active": bool(status.get("active", False)),
+            "pid": status.get("pid"),
+            "bag_dir": status.get("bag_dir"),
+            "size_bytes": status.get("size_bytes", 0),
+            "topic_count": status.get("topic_count", 0),
+            "started_at": status.get("started_at"),
+            "error": self._recording_blocked or status.get("error"),
+            "blocked": self._recording_blocked is not None,
+        }
+
+    def _px4_link_status(self) -> dict:
+        link = self._link
+        if link is None:
+            return {"connected": False, "armed": None, "in_air": None, "landed_state": None, "error": "no PX4 link"}
+        status = link.status()
+        return {
+            "connected": bool(status.get("connected")),
+            "armed": status.get("armed"),
+            "in_air": status.get("in_air"),
+            "landed_state": status.get("landed_state"),
+            "error": status.get("last_error"),
+        }
+
+    def _px4_log_status(self) -> dict:
+        downloader = self._downloader
+        if downloader is None:
+            return {
+                "state": "disabled",
+                "blocking": False,
+                "file": None,
+                "flight_id": None,
+                "size_bytes": None,
+                "progress": None,
+                "eta_seconds": None,
+                "pending_count": None,
+                "pending_bytes": None,
+                "missing_count": None,
+                "unattributed_count": None,
+                "request": None,
+                "sd_card": None,
+                "at_risk": [],
+                "warning": None,
+                "last_listed_at": None,
+                "last_pulled": None,
+                "last_error": None,
+                "detail": "no runtime profile yet" if not self._profile else "PX4 log downloads are not running",
+            }
+        return downloader.status()
+
+    def _storage_status(self) -> dict:
+        budget, min_free = retention.retention_limits()
+        keep_unpulled, free_space_floor = retention.policy(self._profile)
+        result = self._retention
+        kind, warning = self._storage_warning()
+        return {
+            "used_bytes": self._storage_used,
+            "budget_bytes": budget,
+            "min_free_bytes": min_free if free_space_floor else None,
+            "free_bytes": self._free_bytes(),
+            "hard_floor_bytes": retention.hard_floor_bytes(),
+            "keeps_unpulled": keep_unpulled,
+            "unpulled_kept_count": len(result.kept_unpulled) if result is not None else 0,
+            "unpulled_kept_bytes": result.kept_unpulled_bytes if result is not None else 0,
+            "recording_blocked": self._recording_blocked is not None,
+            "warning_kind": kind,
+            "warning": warning,
+        }
+
+    def status(self) -> dict:
+        def part(what: str, function: Callable[[], Any], fallback: Any) -> Any:
+            try:
+                return function()
+            except Exception as exc:
+                self._last_error = f"{what}: {exc}"
+                return fallback
+
+        return {
+            "root": str(self.root),
+            "profile": self._profile,
+            "flight": part("flight status", self._flight_status, None),
+            "last_flight": part("last flight status", self._last_flight_status, None),
+            "recording": part("recording status", self._recording_status, {"active": False, "error": "unavailable"}),
+            "px4_link": part("PX4 link status", self._px4_link_status, {"connected": False}),
+            "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),
+            "storage": part("storage status", self._storage_status, {}),
+            "px4_reboot": part("PX4 reboot status", self.px4_reboot_status, {"active": False, "state": "unknown"}),
+            "error": self._last_error,
+        }

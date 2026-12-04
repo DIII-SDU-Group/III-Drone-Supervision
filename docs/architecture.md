@@ -20,7 +20,7 @@ Architecture:
    control and ROS/MAVLink adapters for operator state and commands.
 
 The daemon owns the launch runtime and service runtime. The CLI materializes tmux from the tmux session specification.
-The runtime API does not replace the daemon; it is an authenticated network
+The runtime API does not replace the daemon; it is an unauthenticated (developer-access) network
 facade over daemon, ROS, MAVLink/MAVSDK, logs, configuration, rosbag, and map
 state surfaces.
 
@@ -85,7 +85,8 @@ It provides:
 
 - a long-lived background process owned by systemd
 - Unix-socket request/response handling
-- JSON commands such as `boot`, `start`, `status`, `restart`, `service_start`, `service_stop`, `service_restart`, and `log_dir`
+- JSON commands such as `boot`, `start`, `status`, `restart`, `service_start`, `service_stop`, `service_restart`, `log_dir` and `flight_data_status`
+- the flight data module (`flight_data/controller.py`, [`docs/flight-data.md`](../../../docs/flight-data.md)): flights from III boot to shutdown cut at each disarm without a hold, the per-flight rosbag, node output into `<flight>/logs/<entity>/output.log`, the journal copy, the PX4 link client and clock, PX4's logs (listed at each cut, downloaded on `iii flight-data pull` under III's PX4 arming check), retention; while a PX4 log downloads it refuses `boot`, `start`, `restart`, `shutdown` and `kill_session` (`PX4_LOG_DOWNLOAD_IN_PROGRESS`)
 
 The daemon is intentionally not exposed as a ROS service/action API. This reduces the CLI’s dependency on ROS transport details and keeps the same systemd-owned control surface for native onboard deployment and the devcontainer.
 
@@ -143,6 +144,7 @@ Profiles:
 
 - `sim`
 - `real`
+- `hil`
 - `opti_track`
 
 Profiles vary by:
@@ -150,8 +152,34 @@ Profiles vary by:
 - included entities
 - daemon-managed services
 - wrapped launch/process fragments
-- dependency overrides
+- dependency overrides (lifecycle and service dependencies)
 - parameter-file selection
+
+`get_system_profile` rejects a profile whose lifecycle dependencies name a node
+the profile does not run, or whose service dependencies name a service it does
+not own.
+
+### OptiTrack reduced graph
+
+`opti_track` is the "flight basics" profile for the SDU OptiTrack lab. The lab
+has no cable, so the profile runs only the control, mission, and runtime
+stack:
+
+- `configuration_server`, `tf` (the `tf_real_launch.yaml` wrapper; world->drone
+  comes from PX4 odometry), `trajectory_generator`, `maneuver_controller`,
+  `mission_executor`, and `custom_operation`
+- services `micro_ros_agent` and `opti_track_pose_relay`
+
+Payload (`charger_gripper`), sensor (`cable_camera`, `mmwave`), perception
+(`hough_transformer`, `pl_dir_computer`, `pl_mapper`), and corridor overview
+(`powerline_overview_provider`, `pylon_overview_provider`) entities never
+start, whether or not the payload is mounted. Its dependency overrides drop the
+edges to them: `maneuver_controller` activates after `trajectory_generator` and
+`tf`; `mission_executor` configures after `maneuver_controller`. `real` keeps
+its full graph.
+
+The rosbag is no longer a node of the graph: the system daemon records one
+bag per flight (`flight_data/recorder.py`, `config/recording/<profile>.yaml`).
 
 ## Services And External Availability
 
@@ -168,7 +196,45 @@ iii system service stop micro_ros_agent
 iii system service restart micro_ros_agent
 ```
 
-Lifecycle nodes can declare service dependencies in `ManagedNodeSpec.service_depend`. For example, `mission_executor` requires `micro_ros_agent: ready`, so it remains inactive when PX4 is absent and can be started after the bridge becomes ready.
+Lifecycle nodes can declare service dependencies in `ManagedNodeSpec.service_depend`. For example, `mission_executor` requires `micro_ros_agent: ready`, so it remains inactive when PX4 is absent and can be started after the bridge becomes ready. A profile override may replace a node's service dependencies.
+
+### `opti_track_pose_relay`
+
+In `opti_track` only, the daemon runs the motion-capture pose relay:
+
+```bash
+ros2 run iii_drone_core opti_track_pose_relay --ros-args --params-file <profile parameter file>
+```
+
+A service inherits the daemon's environment rather than an entity's launch
+environment, so the command carries the profile's active parameter file,
+resolved exactly as for the entities. The relay reads the boot-only
+`/opti_track/pose_relay/*` parameters from it, subscribes to the lab gateway's
+`/body_splitter/body_<id>/pose` on the lab ROS domain, and publishes
+`/fmu/in/vehicle_visual_odometry` on the stack's domain.
+
+The service is ready while the relay's heartbeat `/opti_track/pose_relay/fresh`
+(`std_msgs/msg/Header`, 2 Hz) arrives: seen within 2 s and stable for 2 s. The
+relay publishes the heartbeat only while it forwards fresh poses to PX4. The
+message has no `timestamp` field, so readiness is arrival-based. The daemon
+watches this low-rate heartbeat instead of the visual odometry itself, which it
+would otherwise deserialize in Python at the relay's output rate (50 Hz by
+default) for its whole lifetime. The ready timeout is 120 s.
+
+With `/opti_track/pose_relay/rigid_body_id` unset (`-1`) the relay stays alive
+but never becomes ready: its health (`/opti_track/pose_relay/health`) reports
+ERROR and it publishes no heartbeat, so it does not crash-loop.
+
+In `opti_track`, `mission_executor` requires
+`opti_track_pose_relay: ready` beside `micro_ros_agent: ready`, so the executor
+starts only once PX4 is fed motion-capture poses. `custom_operation` activates
+through `mission_executor` and carries the same requirement; otherwise starting
+it would pull the executor in ungated, and a relay restart would leave it
+active on a stopped executor.
+
+The relay and the agent need no start order: the relay publishes without the
+agent, and the agent picks the odometry topic up whenever it (re)starts.
+Services therefore declare no dependencies on each other.
 
 Most shared runtime structure remains in common definitions, which reduces drift between simulated and hardware deployments.
 
@@ -180,5 +246,13 @@ The package includes:
 - `managed_node_wrapper.py`
 
 These files define and run external processes or nested launch fragments that are represented as managed entities inside the system graph.
+
+The wrapper is launched with the installed copy of its file
+(`share/iii_drone_supervision/node_management_config/`, the one authoritative path; a symlink to
+the source in a `--symlink-install` build) and re-reads it before every start of the managed
+process. A warm restart (deactivate -> activate) and a cold restart (cleanup -> configure ->
+activate) therefore start the current command, logged with the file and, when it changed, the
+previous and current command. A file that no longer loads or that changes the node identity fails
+the activation instead of running the previous command.
 
 Daemon-managed services are declared in `system_spec.py` instead of `node_management_config/*.yaml`. Process wrappers remain for nested launch fragments that should present lifecycle semantics to the supervisor.

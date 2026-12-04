@@ -14,14 +14,12 @@ from time import monotonic, sleep
 
 import rclpy
 from rclpy._rclpy_pybind11 import InvalidHandle
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.timer import Rate, Timer
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.lifecycle import Node
 
 from lifecycle_msgs.msg import State, Transition, TransitionEvent
 from lifecycle_msgs.srv import GetState, ChangeState
 
-from threading import Lock
 
 #########################################################################
 # Class:
@@ -217,6 +215,19 @@ class ManagedNodeClient:
         
         return self._state
 
+    def invalidate_state(self) -> None:
+        """
+            Forget the cached state, e.g. when the node's process exits or is
+            replaced: without state monitoring a failed refresh keeps the cached
+            state, which would otherwise report the dead process's state for
+            its successor.
+        """
+
+        state = State()
+        state.id = State.PRIMARY_STATE_UNKNOWN
+        state.label = 'UNKNOWN'
+        self._state = state
+
     def refresh_state(self, timeout_ms: int | None = None) -> State:
         """
             Public state refresh used before explicit lifecycle operations.
@@ -233,22 +244,32 @@ class ManagedNodeClient:
         """
         
         request = ChangeState.Request()
+        # Why the last requested transition failed, for status reporting.
+        self.last_transition_failure = ""
         if getattr(self, "_destroyed", False) or getattr(self, "change_state_client", None) is None:
+            self.last_transition_failure = "the lifecycle client is not available"
             return False
 
         request.transition.id = transition_id
         
-        service_timeout_sec = min(0.5, self._request_state_timeout_ms / 1000)
+        # Cleanup may destroy a large set of application services at once. DDS
+        # graph discovery can briefly withdraw the lifecycle endpoints during
+        # that churn even though the node is still alive. Give the endpoint a
+        # bounded chance to reappear instead of recording a false shutdown
+        # failure after an otherwise successful cleanup transition.
+        service_timeout_sec = min(2.0, self._request_state_timeout_ms / 1000)
         try:
             service_ready = self.change_state_client.wait_for_service(service_timeout_sec)
         except (InvalidHandle, RuntimeError) as exc:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Failed to check transition service of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
             )
+            self.last_transition_failure = f"the change_state service failed: {type(exc).__name__}: {exc}"
             return False
 
         if not service_ready:
             self.parent_node.get_logger().error(f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}", change_state server not responding.')
+            self.last_transition_failure = "the node's change_state service is not responding (is the process running?)"
             return False
         
         event = Event()
@@ -265,6 +286,7 @@ class ManagedNodeClient:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
             )
+            self.last_transition_failure = f"the transition request failed: {type(exc).__name__}: {exc}"
             self._is_transitioning = False
             return False
         
@@ -305,6 +327,9 @@ class ManagedNodeClient:
             if change_state_client is not None:
                 change_state_client.remove_pending_request(future)
             self._is_transitioning = False
+            self.last_transition_failure = (
+                f"no answer within {self._request_state_timeout_ms / 1000:.0f} s (the node may still be transitioning)"
+            )
             return False
         
         self._is_transitioning = False
@@ -313,6 +338,7 @@ class ManagedNodeClient:
             self.parent_node.get_logger().error(
                 f'ManagedNodeClient._request_transition(): Transition {transition_id} was rejected by node "{self.long_node_name}".'
             )
+            self.last_transition_failure = "the node returned FAILURE or ERROR (its log has the cause)"
         
         return result.success
 
@@ -358,6 +384,10 @@ class ManagedNodeClient:
 
     def _verify_state_after_transition(self, state_id: int) -> bool:
         state = self.refresh_state(timeout_ms=self._request_state_timeout_ms)
+        if state.id != state_id:
+            self.last_transition_failure = (
+                f"the node reported success but is {getattr(state, 'label', '') or state.id} afterwards"
+            )
         return state.id == state_id
 
     def _wait_for_state(
@@ -400,6 +430,9 @@ class ManagedNodeClient:
         """
 
         if not self._state.id == State.PRIMARY_STATE_UNCONFIGURED:
+            self.last_transition_failure = (
+                f"the node is {getattr(self._state, 'label', '') or self._state.id}, not Unconfigured"
+            )
             return False
         
         if not self._request_transition(Transition.TRANSITION_CONFIGURE):
@@ -420,6 +453,9 @@ class ManagedNodeClient:
         """
 
         if not self._state.id == State.PRIMARY_STATE_INACTIVE:
+            self.last_transition_failure = (
+                f"the node is {getattr(self._state, 'label', '') or self._state.id}, not Inactive"
+            )
             return False
         
         if not self._request_transition(Transition.TRANSITION_ACTIVATE):

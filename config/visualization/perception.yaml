@@ -1,0 +1,52 @@
+# Visualization profile `perception` (docs/live-visualization.md): the
+# perception chain from the sensors to the power-line estimate, for
+# perception tests before a flight. Heavy topics are rate-limited on the
+# Wi-Fi link (max_rate_hz); the camera only as its compressed transport.
+#
+# hough_transformer publishes no image, only the cable yaw angle. The
+# perception nodes publish once they run (/perception/begin_running).
+description: mmWave point cloud, compressed cable-camera image, Hough and direction outputs, power-line map, TF.
+rviz: rviz/perception.rviz
+topics:
+  - name: /tf
+    type: tf2_msgs/msg/TFMessage
+    qos: {reliability: reliable, durability: volatile, depth: 100}
+  - name: /tf_static
+    type: tf2_msgs/msg/TFMessage
+    qos: {reliability: reliable, durability: transient_local, depth: 10}
+  # mmWave radar, 30 Hz.
+  - name: /sensor/mmwave/points
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  # Cable camera (usb_cam, 640x480 at 10 Hz), JPEG transport only.
+  - name: /sensor/cable_camera/image_raw/compressed
+    type: sensor_msgs/msg/CompressedImage
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 5
+  # Hough transformer: the cable's yaw in the image, one per camera frame.
+  - name: /perception/hough_transformer/cable_yaw_angle
+    type: std_msgs/msg/Float32
+    qos: {reliability: reliable, durability: volatile, depth: 10}
+  # Power-line direction, 40 Hz.
+  - name: /perception/pl_dir_computer/powerline_direction_pose
+    type: geometry_msgs/msg/PoseStamped
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  # Power-line map: estimated lines (40 Hz) and the radar points it fuses (30 Hz).
+  - name: /perception/pl_mapper/points_est
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  - name: /perception/pl_mapper/transformed_points
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  - name: /perception/pl_mapper/projected_points
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  - name: /perception/pl_mapper/powerline
+    type: iii_drone_interfaces/msg/Powerline
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 5

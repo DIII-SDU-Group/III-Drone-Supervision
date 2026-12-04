@@ -1,0 +1,10 @@
+# Rosbag recording manifest of the real profile (docs/flight-data.md). The
+# system daemon records one bag per flight with this topic selection.
+#
+# Every topic, hidden ones included, except image streams: the recorder leaves
+# out the image types (sensor_msgs/msg/Image, sensor_msgs/msg/CompressedImage)
+# and exclude_regex the transport topics (user decision 2026-11-24: images
+# are too large).
+all_topics: true
+include_hidden_topics: true
+exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$"

@@ -1,0 +1,139 @@
+"""The runtime units' journal into the open flight (docs/flight-data.md "III logs").
+
+Each unit's journal from the flight start on is appended to
+``<flight>/logs/journal/<name>.log`` (``short-iso-precise``) at every copy,
+resuming after the cursor kept in ``logs/journal/.<name>.cursor`` of that
+flight, so a power loss loses at most one copy period. The daemon copies
+about every 30 s and at each cut (into the closing flight, then the new flight
+starts from its own start time). Without journalctl (devcontainer, SIM)
+nothing happens.
+
+API:
+
+- ``JOURNAL_UNITS``: ``{"runtime_api": "iii-runtime-api.service",
+  "system_daemon": "iii-system-daemon.service"}``; ``COPY_PERIOD_S`` (30).
+- ``JournalCopier(units=None, *, run=subprocess.run, journalctl=None,
+  timeout_s=10.0)``; ``.available``.
+- ``.copy_into(logs_dir, since)``: append new lines of every unit to
+  ``logs_dir/journal/<name>.log``; never raises.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from threading import Lock
+from typing import Any, Callable
+
+from . import layout
+from ..log_retention import DEFAULT_DAEMON_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
+
+
+JOURNAL_UNITS = {
+    "runtime_api": "iii-runtime-api.service",
+    "system_daemon": "iii-system-daemon.service",
+}
+COPY_PERIOD_S = 30.0
+_CURSOR_PREFIX = "-- cursor: "
+
+
+def journal_since(since: datetime) -> str:
+    """journalctl's ``--since`` form of a time: ``2026-12-02 14:02:10 UTC``."""
+    return layout.utc(since).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+class JournalCopier:
+    def __init__(
+        self,
+        units: dict[str, str] | None = None,
+        *,
+        run: Callable[..., Any] = subprocess.run,
+        journalctl: str | None = None,
+        timeout_s: float = 10.0,
+    ):
+        self.units = dict(JOURNAL_UNITS if units is None else units)
+        self.journalctl = journalctl if journalctl is not None else shutil.which("journalctl")
+        self._run = run
+        self._timeout_s = timeout_s
+        self._lock = Lock()
+
+    @property
+    def available(self) -> bool:
+        return bool(self.journalctl) and bool(self.units)
+
+    @property
+    def lock(self) -> Lock:
+        """Held for a whole copy: hold it to move a flight folder safely."""
+        return self._lock
+
+    def copy_into(self, logs_dir: Path, since: datetime) -> None:
+        if not self.available:
+            return
+        with self._lock:
+            if not Path(logs_dir).parent.is_dir():
+                # The flight folder was renamed (re-dated) or deleted since
+                # this copy was asked for: never recreate it.
+                return
+            for name, unit in self.units.items():
+                try:
+                    self._copy_unit(Path(logs_dir) / layout.JOURNAL_DIRECTORY, name, unit, since)
+                except Exception:
+                    # Best effort: logging must never disturb the runtime.
+                    continue
+
+    def _copy_unit(self, journal_directory: Path, name: str, unit: str, since: datetime) -> None:
+        journal_directory.mkdir(parents=True, exist_ok=True)
+        cursor_path = journal_directory / f".{name}.cursor"
+        try:
+            cursor = cursor_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            cursor = ""
+        command = [
+            str(self.journalctl),
+            "--unit", unit,
+            "--output", "short-iso-precise",
+            "--no-pager",
+            "--quiet",
+            "--show-cursor",
+        ]
+        # The cursor is kept here rather than with --cursor-file: some
+        # journalctl versions refuse --since together with a cursor option.
+        if cursor:
+            command += ["--after-cursor", cursor]
+        else:
+            command += ["--since", journal_since(since)]
+        result = self._run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=self._timeout_s,
+            check=False,
+        )
+        if result.returncode != 0:
+            return
+        lines = []
+        new_cursor = cursor
+        for line in (result.stdout or "").splitlines():
+            if line.startswith(_CURSOR_PREFIX):
+                new_cursor = line[len(_CURSOR_PREFIX):].strip()
+            elif line.startswith("-- ") and line.endswith(" --"):
+                continue  # "-- No entries --", "-- Boot ... --"
+            else:
+                lines.append(line)
+        if lines:
+            log_path = journal_directory / f"{name}.log"
+            write_bounded_log(
+                log_path,
+                "\n".join(lines) + "\n",
+                max_bytes=configured_max_bytes(
+                    "III_SYSTEM_DAEMON_LOG_MAX_BYTES", DEFAULT_DAEMON_LOG_MAX_BYTES
+                ),
+            )
+            # The lines are on disk before the cursor moves past them.
+            with log_path.open("ab") as stream:
+                os.fsync(stream.fileno())
+        if new_cursor and new_cursor != cursor:
+            layout.write_atomically(cursor_path, new_cursor + "\n")
