@@ -21,12 +21,6 @@ system daemon:
   refused unless the aircraft is disarmed and landed, the onboard clock is
   trusted and III's PX4 arming check confirms it refuses arming
   (``DownloadArmingLock``); arming cancels a download all the same;
-- the cable hold (``cable_hold``, Supervision's ``cable_hold``): while the
-  aircraft may hang on the cable (the gripper reports CLOSED, Core reports it
-  on the cable or a cable mission mode runs), ``stop``, ``restart``,
-  ``shutdown`` and ``service_start``/``stop``/``restart`` are refused
-  (``III_CABLE_HOLD``) and so is a flight controller reboot (never
-  overridable); ``boot`` and ``start`` stop nothing and stay allowed;
 - refusals (``command_gate``): while a PX4 log downloads (or PX4 still sends
   a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
   ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
@@ -77,7 +71,6 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import layout, retention
-from .. import cable_hold as cable_hold_rule
 from .cut_policy import CutInputs, CutPolicy
 from .arming_lock import DownloadArmingLock
 from .journal import COPY_PERIOD_S, JournalCopier
@@ -100,13 +93,6 @@ PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
 PX4_LOG_DOWNLOAD_REFUSED = "PX4_LOG_DOWNLOAD_REFUSED"
 # Daemon commands refused while a PX4 log downloads.
 GATED_COMMANDS = ("boot", "start", "restart", "shutdown", "kill_session")
-# Daemon commands refused while the aircraft may hang on the cable: they stop
-# or restart onboard software (the gripper node among it). boot and start stop
-# nothing; kill_session only closes the tmux log viewers (the nodes are the
-# daemon's). The flight controller reboot has its own refusal.
-CABLE_HOLD_GATED_COMMANDS = (
-    "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
-)
 
 PROFILE_ENVIRONMENT = "III_SYSTEM_PROFILE"
 
@@ -1087,64 +1073,9 @@ class FlightDataController:
 
     # -- refusals -----------------------------------------------------------------------
 
-    def cable_hold_inputs(self) -> "cable_hold_rule.CableHoldInputs":
-        inputs = self._ros_inputs
-        reader = getattr(inputs, "cable_hold_inputs", None) if inputs is not None else None
-        if not callable(reader):
-            return cable_hold_rule.CableHoldInputs()
-        value = reader()
-        return value if isinstance(value, cable_hold_rule.CableHoldInputs) else cable_hold_rule.CableHoldInputs()
-
-    def cable_hold_reason(self) -> str | None:
-        """Why the aircraft may hang on the cable now (``cable_hold.cable_hold_reason``).
-
-        A reading that fails holds: the evidence cannot show the aircraft off
-        the cable.
-        """
-        try:
-            return cable_hold_rule.cable_hold_reason(self.cable_hold_inputs())
-        except Exception as exc:
-            self._error(f"reading the cable hold failed: {exc}")
-            return (f"Cable hold: the system daemon could not read the cable hold ({exc}): "
-                    f"{cable_hold_rule.NEVER_OVERRIDDEN}")
-
-    def cable_hold(self) -> dict:
-        """The cable hold for the daemon's status (``cable_hold.describe``).
-
-        ``available`` is false when the ROS inputs do not run: nothing could
-        be read, so a client must not take ``held: false`` as evidence.
-        """
-        inputs = self._ros_inputs
-        running = getattr(inputs, "running", None) if inputs is not None else None
-        reader = getattr(inputs, "status", None) if inputs is not None else None
-        if running is None and callable(reader):
-            status = self._guard("reading the ROS inputs", reader) or {}
-            running = status.get("running") if isinstance(status, dict) else None
-        try:
-            described = cable_hold_rule.describe(self.cable_hold_inputs())
-        except Exception as exc:
-            return {"code": cable_hold_rule.CABLE_HOLD_CODE, "available": False, "held": True,
-                    "reason": self.cable_hold_reason(), "resolve": cable_hold_rule.RESOLVE,
-                    "gripper_known_open": False, "gripper_closed": False, "inputs": {},
-                    "error": f"reading the cable hold failed: {exc}", "source": "system_daemon"}
-        error = None if running else "the system daemon's ROS inputs are not running"
-        return {**described, "available": bool(running), "error": error, "source": "system_daemon"}
-
     def command_gate(self, command: str) -> dict | None:
-        """A refusal while the aircraft may hang on the cable (nothing may stop
-        or restart onboard software), while a PX4 log downloads (III's arming
-        check must keep running) or while the flight controller reboots (no
-        PX4 to start III against)."""
-        if command in CABLE_HOLD_GATED_COMMANDS:
-            reason = self.cable_hold_reason()
-            if reason is not None:
-                print(f"[flight_data] {command} refused: {reason}", flush=True)
-                return {
-                    "ok": False,
-                    "code": cable_hold_rule.CABLE_HOLD_CODE,
-                    "error": reason,
-                    "cable_hold": self.cable_hold(),
-                }
+        """A refusal while a PX4 log downloads (III's arming check must keep running)
+        or while the flight controller reboots (no PX4 to start III against)."""
         rebooter = self._rebooter
         if command in px4_reboot.GATED_COMMANDS and rebooter is not None and rebooter.active:
             status = rebooter.status()
@@ -1227,7 +1158,6 @@ class FlightDataController:
             telemetry=telemetry,
             link_error=link_error,
             inputs=snapshot,
-            cable_hold=self.cable_hold_reason(),
             px4_log=px4_log,
             px4_log_message=px4_log_download_message,
             lifecycle=lifecycle,
@@ -1525,7 +1455,5 @@ class FlightDataController:
             "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),
             "storage": part("storage status", self._storage_status, {}),
             "px4_reboot": part("PX4 reboot status", self.px4_reboot_status, {"active": False, "state": "unknown"}),
-            "cable_hold": part("cable hold", self.cable_hold, {"available": False, "held": False, "reason": None,
-                                                                "gripper_known_open": False}),
             "error": self._last_error,
         }

@@ -10,15 +10,7 @@
   ``CLOSED`` = 1), published by the charger gripper (``real``: best effort,
   volatile; ``sim``: reliable, volatile). ``opti_track`` and ``hil`` run no
   gripper, so it stays unknown there and a disarm during a custom operation
-  cuts;
-- ``/control/maneuver_controller/combined_drone_awareness``
-  (``CombinedDroneAwareness``: ``drone_location`` ``ON_CABLE`` = 3),
-  published by Core's maneuver controller (reliable, volatile).
-
-The mission status also gives the mission mode that is active or runs its
-tree, and with the awareness and the gripper status (and its age) it feeds
-the cable hold (``cable_hold``, ``cable_hold_inputs()``): the daemon refuses
-whatever restarts onboard software while the aircraft may hang on the cable.
+  cuts.
 
 Each subscription is the compatible end of its publishers (best effort where
 a publisher is; transient local only where every publisher is) with depth 1.
@@ -40,12 +32,10 @@ API:
 
 - ``RosInputSnapshot(mission_active, mission_id, custom_operation_active,
   custom_operation_id, gripper_closed)``.
-- ``InputState(stale_after_s, clock)``: pure; ``.mission(active, id,
-  active_mode)``, ``.custom_operation(active, id)``, ``.gripper(status)`` (a
-  ``GripperStatus`` value; ``True``/``False`` mean CLOSED/OPEN),
-  ``.awareness(on_cable)``, ``.snapshot()``, ``.cable_hold_inputs()``.
+- ``InputState(stale_after_s, clock)``: pure; ``.mission(active, id)``,
+  ``.custom_operation(active, id)``, ``.gripper(closed)``, ``.snapshot()``.
 - ``RosInputs(stale_after_s=3.0, poll_s=0.2, <topic overrides>)``: ``start()``, ``stop()``,
-  ``snapshot()``, ``cable_hold_inputs()``, ``status()``, ``set_download_lock(token)``,
+  ``snapshot()``, ``status()``, ``set_download_lock(token)``,
   ``arming_check_ack() -> (token, monotonic time) | None``. Never raises into the daemon: without
   ``rclpy`` or the interfaces every input stays unknown and ``status()`` says
   why.
@@ -56,17 +46,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any, Callable, Iterable
-
-from ..cable_hold import CableHoldInputs, active_mission_mode
+from typing import Any, Callable
 
 
 MISSION_STATUS_TOPIC = "/mission/status"
 CUSTOM_OPERATION_STATUS_TOPIC = "/mission/custom_operation/mode_status"
 GRIPPER_STATUS_TOPIC = "/payload/charger_gripper/gripper_status"
 GRIPPER_STATUS_CLOSED = 1
-AWARENESS_TOPIC = "/control/maneuver_controller/combined_drone_awareness"
-DRONE_LOCATION_ON_CABLE = 3
 
 DEFAULT_STALE_AFTER_S = 3.0
 DEFAULT_POLL_S = 0.2
@@ -90,31 +76,20 @@ class InputState:
         self._clock = clock
         self._lock = threading.Lock()
         self._mission: tuple[bool, str, float] | None = None
-        self._mission_mode: tuple[str | None, float] | None = None
         self._custom_operation: tuple[bool, str, float] | None = None
-        self._gripper: tuple[int, float] | None = None
-        self._awareness: tuple[bool, float] | None = None
+        self._gripper: tuple[bool, float] | None = None
 
-    def mission(self, active: bool, mission_id: str = "", active_mode: str | None = None) -> None:
-        """``active_mode``: the mode active or running its tree (``cable_hold.active_mission_mode``)."""
+    def mission(self, active: bool, mission_id: str = "") -> None:
         with self._lock:
-            now = self._clock()
-            self._mission = (bool(active), str(mission_id or "") if active else "", now)
-            self._mission_mode = ((str(active_mode).strip() or None) if active_mode else None, now)
+            self._mission = (bool(active), str(mission_id or "") if active else "", self._clock())
 
     def custom_operation(self, active: bool, operation_id: str = "") -> None:
         with self._lock:
             self._custom_operation = (bool(active), str(operation_id or "") if active else "", self._clock())
 
-    def gripper(self, status: int | bool) -> None:
-        """The board's ``GripperStatus`` value (``True``: CLOSED, ``False``: OPEN)."""
+    def gripper(self, closed: bool) -> None:
         with self._lock:
-            self._gripper = (int(status), self._clock())
-
-    def awareness(self, on_cable: bool) -> None:
-        """Core's combined drone awareness: ``drone_location`` is ``ON_CABLE``."""
-        with self._lock:
-            self._awareness = (bool(on_cable), self._clock())
+            self._gripper = (bool(closed), self._clock())
 
     def _fresh(self, received: float) -> bool:
         return self._clock() - received <= self._stale
@@ -130,20 +105,7 @@ class InputState:
             mission_id=mission[1] if mission_fresh else "",
             custom_operation_active=operation[0] if operation_fresh else None,
             custom_operation_id=operation[1] if operation_fresh else "",
-            gripper_closed=(gripper[0] == GRIPPER_STATUS_CLOSED) if gripper_fresh else None,
-        )
-
-    def cable_hold_inputs(self) -> CableHoldInputs:
-        """The cable hold's evidence: the gripper status with its age (the hold
-        judges its freshness), the fresh awareness and the fresh mission mode."""
-        now = self._clock()
-        with self._lock:
-            gripper, awareness, mode = self._gripper, self._awareness, self._mission_mode
-        return CableHoldInputs(
-            gripper_status=gripper[0] if gripper is not None else None,
-            gripper_status_age_s=max(0.0, now - gripper[1]) if gripper is not None else None,
-            on_cable=awareness[0] if awareness is not None and self._fresh(awareness[1]) else None,
-            active_mission_mode=mode[0] if mode is not None and self._fresh(mode[1]) else None,
+            gripper_closed=gripper[0] if gripper_fresh else None,
         )
 
     def ages(self) -> dict[str, float | None]:
@@ -153,7 +115,6 @@ class InputState:
                 "mission": None if self._mission is None else round(now - self._mission[2], 1),
                 "custom_operation": None if self._custom_operation is None else round(now - self._custom_operation[2], 1),
                 "gripper": None if self._gripper is None else round(now - self._gripper[1], 1),
-                "awareness": None if self._awareness is None else round(now - self._awareness[1], 1),
             }
 
 
@@ -168,21 +129,8 @@ def _qos(*, reliable: bool, transient_local: bool) -> Any:
     )
 
 
-def mission_inputs(message: Any) -> tuple[bool, str, str | None]:
-    """(mission active, catalog id, active mode) of a ``MissionModeStatus``."""
-    modes: Iterable[Any] = getattr(message, "modes", None) or ()
-    return bool(message.mission_active), message.active_catalog_id, active_mission_mode(modes)
-
-
-def awareness_on_cable(message: Any) -> bool:
-    try:
-        return int(getattr(message, "drone_location")) == DRONE_LOCATION_ON_CABLE
-    except (TypeError, ValueError):
-        return False
-
-
 class RosInputs:
-    """Subscribes the inputs on an un-spun node and polls them."""
+    """Subscribes the three inputs on an un-spun node and polls them."""
 
     def __init__(
         self,
@@ -194,10 +142,9 @@ class RosInputs:
         mission_topic: str = MISSION_STATUS_TOPIC,
         custom_operation_topic: str = CUSTOM_OPERATION_STATUS_TOPIC,
         gripper_topic: str = GRIPPER_STATUS_TOPIC,
-        awareness_topic: str = AWARENESS_TOPIC,
     ):
         self.state = InputState(stale_after_s, clock)
-        self._topics = (mission_topic, custom_operation_topic, gripper_topic, awareness_topic)
+        self._topics = (mission_topic, custom_operation_topic, gripper_topic)
         self._poll_s = poll_s
         self._node_name = node_name
         self._node: Any = None
@@ -239,23 +186,18 @@ class RosInputs:
     def _create_node(self) -> None:
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
-        from iii_drone_interfaces.msg import (
-            CombinedDroneAwareness,
-            CustomOperationModeStatus,
-            GripperStatus,
-            MissionModeStatus,
-        )
+        from iii_drone_interfaces.msg import CustomOperationModeStatus, GripperStatus, MissionModeStatus
 
         if not rclpy.ok():
             rclpy.init(args=["--ros-args", "--disable-external-lib-logs"])
         node = rclpy.create_node(self._node_name, namespace="/supervision")
         self._node = node
         state = self.state
-        mission_topic, custom_operation_topic, gripper_topic, awareness_topic = self._topics
+        mission_topic, custom_operation_topic, gripper_topic = self._topics
         node.create_subscription(
             MissionModeStatus,
             mission_topic,
-            lambda msg: state.mission(*mission_inputs(msg)),
+            lambda msg: state.mission(bool(msg.mission_active), msg.active_catalog_id),
             _qos(reliable=True, transient_local=True),
         )
         node.create_subscription(
@@ -267,13 +209,7 @@ class RosInputs:
         node.create_subscription(
             GripperStatus,
             gripper_topic,
-            lambda msg: state.gripper(int(msg.gripper_status)),
-            _qos(reliable=False, transient_local=False),
-        )
-        node.create_subscription(
-            CombinedDroneAwareness,
-            awareness_topic,
-            lambda msg: state.awareness(awareness_on_cable(msg)),
+            lambda msg: state.gripper(int(msg.gripper_status) == GRIPPER_STATUS_CLOSED),
             _qos(reliable=False, transient_local=False),
         )
         self._create_arming_lock(node)
@@ -328,7 +264,7 @@ class RosInputs:
             try:
                 self._publish_lock()
                 # Depth 1 per topic: at most one waiting message each.
-                for _ in range(7):
+                for _ in range(5):
                     executor.spin_once(timeout_sec=0.0)
             except Exception as exc:  # the context shut down under us
                 self._error = f"flight data ROS inputs stopped: {exc}"
@@ -339,13 +275,6 @@ class RosInputs:
 
     def snapshot(self) -> RosInputSnapshot:
         return self.state.snapshot()
-
-    def cable_hold_inputs(self) -> CableHoldInputs:
-        return self.state.cable_hold_inputs()
-
-    @property
-    def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
 
     # -- the PX4 log download arming lock --------------------------------------------
 

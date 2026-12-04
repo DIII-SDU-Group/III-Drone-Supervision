@@ -15,9 +15,6 @@ right before it is sent:
   cannot be read (PX4 has not reported it) is overridden by ``force``; an
   armed or flying aircraft never is;
 - no mission and no custom operation is active;
-- the aircraft may not hang on the cable (``cable_hold``: the gripper reports
-  CLOSED, Core reports it on the cable or a cable mission mode runs); never
-  overridden by ``force``;
 - no PX4 log downloads (the arming lock holds the aircraft on the ground);
 - no lifecycle command (boot, start, stop, ...) runs on the daemon;
 - III's flight stack is not running: the reboot drops PX4's uXRCE-DDS link
@@ -46,8 +43,6 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from ..cable_hold import CABLE_HOLD_CODE, RESOLVE as CABLE_HOLD_RESOLVE
-
 PX4_REBOOT_REFUSED = "PX4_REBOOT_REFUSED"
 PX4_REBOOT_IN_PROGRESS = "PX4_REBOOT_IN_PROGRESS"
 # Daemon commands refused while the flight controller reboots: they would
@@ -65,7 +60,6 @@ PX4_LOG_DOWNLOADING = "PX4_LOG_DOWNLOADING"
 LIFECYCLE_BUSY = "LIFECYCLE_BUSY"
 III_RUNNING = "III_RUNNING"
 REBOOT_RUNNING = "PX4_REBOOT_RUNNING"
-CABLE_HOLD = CABLE_HOLD_CODE
 
 # The parameter read to prove PX4's parameter server answers again.
 PROBE_PARAMETER = "SYS_AUTOSTART"
@@ -122,7 +116,6 @@ def refusals(
     telemetry: Any,
     link_error: str | None = None,
     inputs: Any = None,
-    cable_hold: str | None = None,
     px4_log: Mapping[str, Any] | None = None,
     px4_log_message: Callable[[Mapping[str, Any]], str] | None = None,
     lifecycle: Sequence[str] = (),
@@ -140,8 +133,6 @@ def refusals(
                              "carry the reboot",
                              "check the flight controller's power and link ('iii px4 inspect'), or power-cycle it"))
     found += vehicle_refusals(telemetry)
-    if cable_hold:
-        found.append(Refusal(CABLE_HOLD, cable_hold, CABLE_HOLD_RESOLVE))
     if inputs is not None:
         if getattr(inputs, "mission_active", None) is True:
             mission = getattr(inputs, "mission_id", "") or ""

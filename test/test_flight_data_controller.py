@@ -318,9 +318,7 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     status = harness.controller.status()
 
     assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log",
-                           "storage", "px4_reboot", "cable_hold", "error"}
-    # The fake inputs carry no cable hold evidence: nothing held.
-    assert status["cable_hold"]["held"] is False and status["cable_hold"]["reason"] is None
+                           "storage", "px4_reboot", "error"}
     assert status["px4_reboot"] == {"active": False, "state": "idle", "id": None}
     assert status["root"] == str(harness.root) and status["profile"] == "real"
     assert set(status["flight"]) == {
@@ -538,6 +536,48 @@ def test_commands_are_refused_while_a_px4_log_downloads(tmp_path):
     harness.downloader.state.update(blocking=False, state="idle")
     response = asyncio.run(_handle_request(manager, {"command": "boot", "profile": "real"}, harness.controller))
     assert response == {"ok": True, "result": {"booted": True}}
+
+
+def test_nothing_is_refused_while_perched_on_the_cable(tmp_path):
+    # A perched aircraft hangs disarmed with the gripper CLOSED while its
+    # mission (Cable Charging) runs. Restarting onboard software is allowed:
+    # the charger/gripper node adopts the board's state on start-up and never
+    # sends OPEN by itself, and a gripper node that cannot be restarted would
+    # leave the aircraft on the cable without gripper control.
+    harness = booted(tmp_path)
+    harness.inputs.set(mission_active=True, mission_id="reach-charge-leave-experimental", gripper_closed=True)
+    harness.step(armed=False, in_air=False)
+    for command in ("stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
+                    "boot", "start", "kill_session"):
+        assert harness.controller.command_gate(command) is None, command
+
+    class Manager:
+        def __init__(self):
+            self.calls = []
+
+        def restart(self, *, cold, select_nodes, include_dependencies):
+            self.calls.append(("restart", cold, tuple(select_nodes)))
+            return {"restarted": True}
+
+        def stop(self, *, cleanup, select_nodes, include_dependencies, reason=None):
+            self.calls.append(("stop", cleanup))
+            return {"stopped": True}
+
+        def service_restart(self, service_id):
+            self.calls.append(("service_restart", service_id))
+            return {"restarted": service_id}
+
+    manager = Manager()
+    every = {"select_nodes": [], "include_dependencies": False}
+    for request in ({"command": "restart", "cold": False, **every},
+                    {"command": "restart", "cold": True, **every},
+                    {"command": "restart", "cold": False, "select_nodes": ["charger_gripper"],
+                     "include_dependencies": False},
+                    {"command": "stop", "cleanup": False, **every},
+                    {"command": "service_restart", "service_id": "iii-runtime-api"}):
+        response = asyncio.run(_handle_request(manager, request, harness.controller))
+        assert response["ok"] is True, (request, response)
+    assert [call[0] for call in manager.calls] == ["restart", "restart", "restart", "stop", "service_restart"]
 
 
 def test_px4_log_events_land_in_their_flight(tmp_path):

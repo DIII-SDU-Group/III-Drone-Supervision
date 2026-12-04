@@ -232,6 +232,20 @@ def test_the_controller_reboots_only_when_nothing_holds_it(tmp_path):
     assert harness.rebooters[0].started == [(False, [])]
 
 
+def test_a_perched_aircraft_may_reboot_its_flight_controller(tmp_path):
+    # Hanging disarmed on the cable with the gripper CLOSED: only the
+    # rules that existed before the cable hold apply (here none: no mission,
+    # III stopped). The gripper board keeps its state through a PX4 reboot.
+    assert refusals(telemetry=GROUND, inputs=RosInputSnapshot(mission_active=False, custom_operation_active=False,
+                                                               gripper_closed=True),
+                    px4_log={"blocking": False}) == []
+    harness = _controller(tmp_path)
+    harness.inputs.set(gripper_closed=True)
+    accepted = harness.controller.request_px4_reboot()
+    assert accepted["ok"] is True and accepted["allowed"] is True and accepted["refusals"] == []
+    assert harness.rebooters[0].started == [(False, [])]
+
+
 def test_force_proceeds_on_an_unread_state_and_never_on_an_armed_one(tmp_path):
     harness = _controller(tmp_path)
     harness.link.armed = None
