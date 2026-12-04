@@ -54,10 +54,11 @@ def test_daemon_handle_request_routes_known_commands():
     manager = _FakeManager()
 
     assert asyncio.run(_handle_request(manager, {"command": "ping"}))["ok"]
-    assert asyncio.run(_handle_request(manager, {"command": "runtime_status"}))["result"] == {
-        "booted": False,
-        "active": False,
-    }
+    runtime_status = asyncio.run(_handle_request(manager, {"command": "runtime_status"}))["result"]
+    # Without flight data the cable hold cannot be read: available is false.
+    hold = runtime_status.pop("cable_hold")
+    assert runtime_status == {"booted": False, "active": False}
+    assert hold["available"] is False and hold["held"] is False and hold["gripper_known_open"] is False
     assert asyncio.run(_handle_request(manager, {"command": "boot", "profile": "sim"}))["result"] == {"profile": "sim"}
     assert asyncio.run(_handle_request(manager, {"command": "list_nodes"}))["result"]["managed_nodes"] == ["a", "b"]
     assert (

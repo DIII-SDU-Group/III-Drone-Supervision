@@ -21,6 +21,20 @@ While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
 ``kill_session`` does nothing else: the CLI asks before it kills the tmux
 session.
 
+While the aircraft may hang on the cable (``cable_hold``: the gripper
+reports CLOSED, Core reports it on the cable or a cable mission mode runs),
+``stop``, ``restart``, ``shutdown`` and ``service_start``/``stop``/``restart``
+are refused, and so is ``px4_reboot`` (never overridden by ``force``)::
+
+    {"ok": false, "code": "III_CABLE_HOLD", "error": "Cable hold: ...", "cable_hold": {...}}
+
+``{"command": "cable_hold"}`` (answered at once) reports it as
+``{"ok": true, "result": {"cable_hold": {"available", "held", "reason",
+"gripper_known_open", "gripper_closed", "inputs": {...}, ...}}}``; it is also
+``cable_hold`` in the ``runtime_status`` reply and in ``flight_data``. The
+CLI reads it before ``iii system daemon stop|restart`` and ``iii api
+stop|restart``, and the Runtime API and ``iii deploy dev`` fall back to it.
+
 ``{"command": "px4_reboot", "force": false, "check": false}`` reboots the
 flight controller through the PX4 link (``iii px4 reboot``); it answers at
 once and is refused unless PX4 reports disarmed and landed (``force``
@@ -133,6 +147,24 @@ def _flight_data_status(flight_data) -> dict:
         return {"available": False, "error": f"flight data status failed: {exc}"}
 
 
+def _cable_hold_status(flight_data) -> dict:
+    """The cable hold as the daemon's flight data reads it (never raises)."""
+    reader = getattr(flight_data, "cable_hold", None) if flight_data is not None else None
+    if not callable(reader):
+        return {"available": False, "held": False, "reason": None, "gripper_known_open": False,
+                "error": "flight data (which reads the cable hold) is not running in this daemon",
+                "source": "system_daemon"}
+    try:
+        return reader()
+    except Exception as exc:  # never fail the status
+        return {"available": False, "held": False, "reason": None, "gripper_known_open": False,
+                "error": f"the cable hold could not be read: {exc}", "source": "system_daemon"}
+
+
+def _runtime_status(manager, flight_data) -> dict:
+    return {**manager.runtime_snapshot(), "cable_hold": _cable_hold_status(flight_data)}
+
+
 def _kill_session(flight_data) -> dict:
     refusal = _gate(flight_data, "kill_session")
     if refusal is not None:
@@ -225,7 +257,10 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
         if command == "ping":
             response = {"ok": True, "result": {"booted": self.server.manager.booted}}  # type: ignore[attr-defined]
         elif command == "runtime_status":
-            response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
+            response = {"ok": True, "result": _runtime_status(self.server.manager, self.server.flight_data)}  # type: ignore[attr-defined]
+        elif command == "cable_hold":
+            # Answered at once, not behind a running lifecycle command.
+            response = {"ok": True, "result": {"cable_hold": _cable_hold_status(self.server.flight_data)}}  # type: ignore[attr-defined]
         elif command == "flight_data_status":
             # Answered at once, not behind a running lifecycle command.
             response = {"ok": True, "result": {"flight_data": _flight_data_status(self.server.flight_data)}}  # type: ignore[attr-defined]
@@ -415,7 +450,9 @@ async def _handle_request(manager: SystemManager, request: dict, flight_data=Non
         if command == "px4_reboot_status":
             return _px4_reboot_status(flight_data)
         if command == "runtime_status":
-            return {"ok": True, "result": manager.runtime_snapshot()}
+            return {"ok": True, "result": _runtime_status(manager, flight_data)}
+        if command == "cable_hold":
+            return {"ok": True, "result": {"cable_hold": _cable_hold_status(flight_data)}}
         if command == "list_nodes":
             return {"ok": True, "result": {"managed_nodes": manager.managed_node_ids()}}
         if command == "list_services":
