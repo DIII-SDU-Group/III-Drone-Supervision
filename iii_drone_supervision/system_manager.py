@@ -444,6 +444,9 @@ class SystemManager:
                 monitor_node_states=False,
                 node=self._node,
             )
+            self._supervisor.state_change_callback = self._on_lifecycle_state_observed
+            self._supervisor.state_sweep_callback = self._report_lifecycle_drift
+            self._reported_drift = set()
             self._booted = True
 
         time.sleep(1.0)
@@ -581,6 +584,104 @@ class SystemManager:
         except TypeError:
             return self._supervisor.wait_for_managed_nodes()
 
+    def _on_lifecycle_state_observed(self, entity_id: str, previous, new, source: str) -> None:
+        """A managed node changed state outside a supervisor operation."""
+        del entity_id, previous, new, source
+        self._report_lifecycle_drift()
+
+    def _report_lifecycle_drift(self) -> None:
+        """Record entities that left ACTIVE on their own, and came back, once each.
+
+        Runs on every state change the supervisor did not make and after each
+        periodic state sweep. A node wanted active that leaves ACTIVE (a
+        wrapper whose process died or stopped publishing deactivates itself)
+        goes into the open flight (``node_not_active``) and the entity's log;
+        its return (``node_active``) too. The health status is republished
+        when the set changes.
+        """
+        lock = getattr(self, "_drift_report_lock", None)
+        if lock is None:
+            self._drift_report_lock = lock = Lock()
+        with lock:
+            drift = self._compute_lifecycle_drift()
+            if drift is None:
+                return
+            reported = getattr(self, "_reported_drift", set())
+            appeared = sorted(set(drift) - reported)
+            cleared = sorted(reported - set(drift))
+            self._reported_drift = set(drift)
+        for entity_id in appeared:
+            details = drift[entity_id]
+            message = (
+                f"[system_manager] {entity_id} is not ACTIVE although nothing stopped it: {details['reason']}; "
+                f"`iii system restart --select-nodes {entity_id}` brings it back"
+            )
+            self._write_entity_log(entity_id, message + "\n")
+            print(message, flush=True)
+            self._flight_event(
+                "node_not_active", node=entity_id, state=details["state"], source=details["source"]
+            )
+        observations = {}
+        if cleared:
+            observe = getattr(getattr(self, "_supervisor", None), "lifecycle_observations", None)
+            observations = observe() if observe is not None else {}
+        for entity_id in cleared:
+            state, source, _age = observations.get(entity_id, (None, "none", None))
+            # Leaving the set because it is no longer wanted active is not a return.
+            if getattr(state, "id", None) == State.PRIMARY_STATE_ACTIVE:
+                self._flight_event("node_active", node=entity_id, source=source)
+        if appeared or cleared:
+            self.publish_health_status()
+
+    def lifecycle_drift(self) -> dict[str, dict[str, str]]:
+        """Entities wanted active whose node is not ACTIVE outside any lifecycle operation.
+
+        ``{id: {"state", "source", "age_s", "reason"}}``. The state is the
+        supervisor's cache, kept current by transition events and the periodic
+        non-blocking get_state sweep, so a node that left ACTIVE on its own is
+        not reported active (2026-12-08: the camera wrapper). Empty while an
+        operation runs or settles (its intermediate states are expected) and
+        for nodes whose state is unknown (no answer yet; a dead process is
+        reported by its exit).
+        """
+        return self._compute_lifecycle_drift() or {}
+
+    def _compute_lifecycle_drift(self) -> dict[str, dict[str, str]] | None:
+        """lifecycle_drift(), or None while the supervisor's operations settle."""
+        supervisor = getattr(self, "_supervisor", None)
+        observations = getattr(supervisor, "lifecycle_observations", None)
+        if observations is None:
+            return {}
+        settled = getattr(supervisor, "lifecycle_settled", None)
+        if settled is not None and not settled():
+            return None
+        try:
+            observed = observations()
+        except Exception:  # pragma: no cover - status must not fail
+            return {}
+        with self._lock:
+            wanted = {
+                key for key, state in self._entity_states.items()
+                if state.alive and state.desired_active and not state.recovery_in_progress
+            }
+        # An optional entity the last start could not bring up is already
+        # degraded with that start's reason.
+        wanted -= set(self.degraded_entities())
+        drift = {}
+        for key, (state, source, age) in observed.items():
+            state_id = getattr(state, "id", State.PRIMARY_STATE_UNKNOWN)
+            if key not in wanted or state_id in (State.PRIMARY_STATE_ACTIVE, State.PRIMARY_STATE_UNKNOWN):
+                continue
+            label = getattr(state, "label", "") or f"id={state_id}"
+            age_text = "" if age is None else f" {age:.0f} s ago"
+            drift[key] = {
+                "state": label,
+                "source": source,
+                "age_s": "" if age is None else f"{age:.1f}",
+                "reason": f"{label} (per {source}{age_text}), not active as wanted",
+            }
+        return drift
+
     def _optional_node_ids(self) -> set[str]:
         """Entities that provide a mission capability (system_spec)."""
         profile_name = getattr(self, "_profile_name", None)
@@ -610,6 +711,26 @@ class SystemManager:
             return degraded()
         except Exception:  # pragma: no cover - status must not fail
             return {}
+
+    def _degraded_and_drifted_entities(self) -> dict[str, dict[str, str]]:
+        """degraded_entities() plus the optional entities that left ACTIVE since."""
+        degraded = self.degraded_entities()
+        drift = self.lifecycle_drift()
+        if not drift:
+            return degraded
+        optional = self._optional_node_ids()
+        capabilities = {}
+        profile_name = getattr(self, "_profile_name", None)
+        if profile_name:
+            capabilities = {
+                entity.entity_id: entity.capability
+                for entity in get_system_profile(profile_name).managed_entities()
+                if entity.optional
+            }
+        for key, details in drift.items():
+            if key in optional and key not in degraded:
+                degraded[key] = {"capability": capabilities.get(key) or "", "reason": details["reason"]}
+        return degraded
 
     def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         self._ensure_ros_runtime()
@@ -1177,6 +1298,9 @@ class SystemManager:
             # Status is an operator polling path and must not synchronously
             # round-trip to every ROS lifecycle service. Process liveness and
             # recovery are reported separately below.
+            # Transition events and the supervisor's periodic non-blocking
+            # get_state sweep keep the cache current (a node that leaves a
+            # state on its own is seen), without a round trip here.
             states = self._supervisor.cached_node_states()
             for key, state in states.items():
                 managed_nodes[key] = state.label
@@ -1186,9 +1310,10 @@ class SystemManager:
             **self._log_location(),
             "managed_nodes": managed_nodes,
             # Optional entities (a mission capability) the last start could
-            # not bring up, with the reason; the missions that need their
-            # capability are refused, everything else runs.
-            "degraded_entities": self.degraded_entities() if self._booted else {},
+            # not bring up, or that left ACTIVE on their own since, with the
+            # reason; the missions that need their capability are refused,
+            # everything else runs.
+            "degraded_entities": self._degraded_and_drifted_entities() if self._booted else {},
             "services": self._service_statuses(),
             "processes": {
                 key: {
@@ -1219,7 +1344,10 @@ class SystemManager:
             }
 
         services = self._service_statuses()
-        degraded = self.degraded_entities() if booted else {}
+        degraded = self._degraded_and_drifted_entities() if booted else {}
+        # A required node wanted active that is not (it left ACTIVE on its
+        # own) is inactive, whatever its process does.
+        drifted = self.lifecycle_drift() if booted else {}
         managed_nodes = {
             key: (
                 "degraded"
@@ -1228,6 +1356,7 @@ class SystemManager:
                 if state["alive"]
                 and state["desired_active"]
                 and not state["recovery_in_progress"]
+                and key not in drifted
                 else "inactive"
             )
             for key, state in process_states.items()
@@ -1246,6 +1375,7 @@ class SystemManager:
             "active": bool(booted and nodes_active and services_ready),
             "managed_nodes": managed_nodes,
             "degraded_entities": degraded,
+            "lifecycle_drift": drifted,
             "services": services,
             "processes": process_states,
         }
@@ -1259,6 +1389,7 @@ class SystemManager:
         processes = status.get("processes", {})
         managed_nodes = status.get("managed_nodes", {})
         degraded_entities = status.get("degraded_entities", {}) or {}
+        lifecycle_drift = status.get("lifecycle_drift", {}) or {}
         subsystems = []
         degraded_reasons = []
 
@@ -1299,6 +1430,12 @@ class SystemManager:
                 subsystem.degraded = True
                 subsystem.status = SubsystemHealthStatus.STATUS_DEGRADED
                 subsystem.reason = f"{capability} unavailable: {degraded_entity.get('reason', '')}"
+                degraded_reasons.append(f"{entity_id}: {subsystem.reason}")
+            elif entity_id in lifecycle_drift:
+                subsystem.ready = False
+                subsystem.degraded = True
+                subsystem.status = SubsystemHealthStatus.STATUS_DEGRADED
+                subsystem.reason = f"lifecycle state {lifecycle_drift[entity_id].get('reason', '')}"
                 degraded_reasons.append(f"{entity_id}: {subsystem.reason}")
             if subsystem.reason:
                 subsystem.degraded_reasons = [subsystem.reason]

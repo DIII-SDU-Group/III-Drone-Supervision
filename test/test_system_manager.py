@@ -1069,3 +1069,145 @@ def test_stop_and_start_write_node_events_into_the_open_flight():
         ("node_started", {"node": "micro_ros_agent", "reason": "system start"}),
         ("node_started", {"node": "tf", "reason": "system start"}),
     ]
+
+
+def _lifecycle_state(state_id, label):
+    state = State()
+    state.id = state_id
+    state.label = label
+    return state
+
+
+class _ObservingSupervisor:
+    """The supervisor's lifecycle cache as the manager reads it."""
+
+    def __init__(self, observations, busy=False):
+        self.observations = observations
+        self.busy = busy
+
+    def lifecycle_observations(self):
+        return dict(self.observations)
+
+    def lifecycle_settled(self):
+        return not self.busy
+
+    def degraded_nodes(self):
+        return {}
+
+    def cached_node_states(self):
+        return {key: state for key, (state, _source, _age) in self.observations.items()}
+
+
+def _real_profile_manager(observations, busy=False):
+    manager = SystemManager.__new__(SystemManager)
+    manager._lock = Lock()
+    manager._booted = True
+    manager._profile_name = "real"
+    manager._ensure_ros_runtime = lambda: None
+    manager._entity_states = {
+        key: EntityRuntimeState(entity_id=key, alive=True, desired_active=True)
+        for key in observations
+    }
+    manager._service_statuses = lambda: {"micro_ros_agent": {"ready": True}}
+    manager._supervisor = _ObservingSupervisor(observations, busy)
+    return manager
+
+
+def test_an_optional_node_that_left_active_on_its_own_is_degraded_not_active():
+    # 2026-12-08: the cable camera wrapper deactivated itself; status said
+    # "cable_camera: active" for 15 min while the executor refused the mission.
+    manager = _real_profile_manager({
+        "cable_camera": (_lifecycle_state(State.PRIMARY_STATE_INACTIVE, "inactive"), "event", 3.0),
+        "mission_executor": (_lifecycle_state(State.PRIMARY_STATE_ACTIVE, "active"), "query", 1.0),
+    })
+
+    snapshot = manager.runtime_snapshot()
+    assert snapshot["managed_nodes"] == {"cable_camera": "degraded", "mission_executor": "active"}
+    assert snapshot["degraded_entities"]["cable_camera"]["capability"] == "perception"
+    assert snapshot["degraded_entities"]["cable_camera"]["reason"] == (
+        "inactive (per event 3 s ago), not active as wanted"
+    )
+    # A degraded capability does not stop the system from running.
+    assert snapshot["active"] is True
+
+    status = manager.status()
+    assert status["managed_nodes"]["cable_camera"] == "inactive"
+    assert "cable_camera" in status["degraded_entities"]
+
+
+def test_a_required_node_that_left_active_on_its_own_makes_the_system_not_active():
+    manager = _real_profile_manager({
+        "mission_executor": (_lifecycle_state(State.PRIMARY_STATE_INACTIVE, "inactive"), "query", 2.0),
+    })
+
+    snapshot = manager.runtime_snapshot()
+    assert snapshot["managed_nodes"] == {"mission_executor": "inactive"}
+    assert snapshot["active"] is False
+    assert snapshot["lifecycle_drift"]["mission_executor"]["source"] == "query"
+
+
+def test_a_restarted_node_is_active_again_and_unknown_states_are_not_drift():
+    manager = _real_profile_manager({
+        "cable_camera": (_lifecycle_state(State.PRIMARY_STATE_ACTIVE, "active"), "event", 0.5),
+        # Never answered yet (the cache starts unknown): no evidence either way.
+        "mmwave": (_lifecycle_state(State.PRIMARY_STATE_UNKNOWN, "UNKNOWN"), "none", None),
+    })
+
+    snapshot = manager.runtime_snapshot()
+    assert snapshot["managed_nodes"] == {"cable_camera": "active", "mmwave": "active"}
+    assert snapshot["lifecycle_drift"] == {}
+
+
+def test_states_during_a_lifecycle_operation_and_of_nodes_not_wanted_active_are_not_drift():
+    observations = {"cable_camera": (_lifecycle_state(State.PRIMARY_STATE_INACTIVE, "inactive"), "event", 0.1)}
+    assert _real_profile_manager(observations, busy=True).lifecycle_drift() == {}
+
+    # Degraded by the last start (camera missing): reported with that reason only.
+    degraded = _real_profile_manager(observations)
+    degraded._supervisor.degraded_nodes = lambda: {
+        "cable_camera": {"capability": "perception", "reason": "activate failed"}
+    }
+    assert degraded.lifecycle_drift() == {}
+    assert degraded.runtime_snapshot()["degraded_entities"]["cable_camera"]["reason"] == "activate failed"
+
+    stopped = _real_profile_manager(observations)
+    stopped._entity_states["cable_camera"].desired_active = False
+    assert stopped.lifecycle_drift() == {}
+
+
+def test_a_node_leaving_active_on_its_own_is_recorded_in_the_open_flight_once():
+    active = _lifecycle_state(State.PRIMARY_STATE_ACTIVE, "active")
+    inactive = _lifecycle_state(State.PRIMARY_STATE_INACTIVE, "inactive")
+    manager = _real_profile_manager({"cable_camera": (inactive, "event", 0.0)})
+    manager._flight_data = _FlightData()
+    published = []
+    manager.publish_health_status = lambda: published.append(True)
+
+    # The event, then the periodic sweep: reported once.
+    manager._on_lifecycle_state_observed("cable_camera", active, inactive, "event")
+    manager._report_lifecycle_drift()
+    # The restart's own transitions are not judged while they settle.
+    manager._supervisor.busy = True
+    manager._report_lifecycle_drift()
+    manager._supervisor.busy = False
+    manager._supervisor.observations["cable_camera"] = (active, "query", 0.1)
+    manager._report_lifecycle_drift()
+
+    assert manager._flight_data.events == [
+        ("node_not_active", {"node": "cable_camera", "state": "inactive", "source": "event"}),
+        ("node_active", {"node": "cable_camera", "source": "query"}),
+    ]
+    assert "is not ACTIVE although nothing stopped it: inactive (per event 0 s ago)" in manager._flight_data.logs["cable_camera"]
+    assert published == [True, True]
+
+
+def test_a_node_stopped_by_the_operator_is_not_reported_as_back():
+    inactive = _lifecycle_state(State.PRIMARY_STATE_INACTIVE, "inactive")
+    manager = _real_profile_manager({"cable_camera": (inactive, "query", 0.0)})
+    manager._flight_data = _FlightData()
+    manager.publish_health_status = lambda: None
+    manager._report_lifecycle_drift()
+    manager._entity_states["cable_camera"].desired_active = False
+    manager._report_lifecycle_drift()
+
+    assert [name for name, _fields in manager._flight_data.events] == ["node_not_active"]

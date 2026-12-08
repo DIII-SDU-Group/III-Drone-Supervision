@@ -79,13 +79,6 @@ class ManagedNodeClient:
             callback_group=self.monitor_callback_group
         )
 
-        # self.transition_events_subscriber = parent_node.create_subscription(
-        #     TransitionEvent,
-        #     f'{self.long_node_name}/transition_event',
-        #     self.transition_event_callback,
-        #     10
-        # )
-
         self._request_state_timeout_ms = request_state_timeout_ms
         
         self._is_transitioning = False
@@ -94,6 +87,28 @@ class ManagedNodeClient:
         self._state: State = State()
         self._state.id = State.PRIMARY_STATE_UNKNOWN
         self._state.label = 'UNKNOWN'
+        # Where the cached state came from ("query", "event" or "none") and
+        # when (monotonic seconds); see state_observation().
+        self._observed_source = "none"
+        self._observed_at: float | None = None
+        # Called as listener(previous_state, new_state, source) when the
+        # cached state id changes; the supervisor sets it.
+        self.state_listener = None
+        # The one non-blocking get_state request in flight: (future, sent_at).
+        self._async_request = None
+
+        # A node can leave a state on its own (a wrapper whose process died
+        # deactivates itself). Its transition events update the cached state
+        # at once; transition events are not latched, so a missed one is
+        # caught by the supervisor's periodic request_state_async().
+        self.transition_event_subscriber = parent_node.create_subscription(
+            TransitionEvent,
+            f'{self.long_node_name}/transition_event',
+            self.transition_event_callback,
+            10,
+            callback_group=self.monitor_callback_group,
+        )
+
         self._update_state()
         
         if not rclpy.ok():
@@ -211,9 +226,91 @@ class ManagedNodeClient:
                 state.label = 'UNKNOWN'
             
         if self.monitor_state or state is not None and state.id != State.PRIMARY_STATE_UNKNOWN:
-            self._state = state
+            answered = finished and result is not None
+            self._observe(state, "query" if answered else "none")
         
         return self._state
+
+    def _observe(self, state: State, source: str) -> None:
+        """Cache ``state`` as observed from ``source`` and tell the listener."""
+        previous = getattr(self, "_state", None)
+        self._state = state
+        self._observed_source = source
+        self._observed_at = monotonic()
+        listener = getattr(self, "state_listener", None)
+        if listener is None or state is None:
+            return
+        if previous is not None and previous.id == state.id:
+            return
+        try:
+            listener(previous, state, source)
+        except Exception as exc:  # pragma: no cover - a listener must not break state tracking
+            try:
+                self.parent_node.get_logger().warn(
+                    f'State listener for "{self.long_node_name}" failed: {type(exc).__name__}: {exc}'
+                )
+            except Exception:
+                pass
+
+    def state_observation(self) -> tuple[State, str, float | None]:
+        """The cached state, its source ("query", "event", "none") and its age in seconds."""
+        observed_at = getattr(self, "_observed_at", None)
+        age = None if observed_at is None else max(0.0, monotonic() - observed_at)
+        return self._state, getattr(self, "_observed_source", "none"), age
+
+    def request_state_async(self, answer_timeout_s: float = 5.0) -> bool:
+        """Ask the node for its state without waiting; the answer updates the cache.
+
+        At most one request is in flight. A request unanswered after
+        ``answer_timeout_s`` is dropped and the cached state kept (a failed
+        refresh does not invent a state; a dead process is reported by its
+        exit). An answer is discarded when another observation (a transition
+        event or a synchronous refresh) arrived after the request was sent:
+        that observation is at least as new.
+        """
+        if getattr(self, "_destroyed", False):
+            return False
+        client = getattr(self, "get_state_client", None)
+        if client is None:
+            return False
+        now = monotonic()
+        pending = getattr(self, "_async_request", None)
+        if pending is not None:
+            future, sent_at = pending
+            if not future.done() and now - sent_at < answer_timeout_s:
+                return False
+            if not future.done():
+                try:
+                    client.remove_pending_request(future)
+                except Exception:
+                    pass
+            self._async_request = None
+        try:
+            if not client.service_is_ready():
+                return False
+            future = client.call_async(GetState.Request())
+        except (InvalidHandle, RuntimeError):
+            return False
+        self._async_request = (future, now)
+        future.add_done_callback(lambda done, sent_at=now: self._on_async_state(done, sent_at))
+        return True
+
+    def _on_async_state(self, future, sent_at: float) -> None:
+        pending = getattr(self, "_async_request", None)
+        if pending is not None and pending[0] is future:
+            self._async_request = None
+        if getattr(self, "_destroyed", False):
+            return
+        try:
+            result = future.result()
+        except Exception:
+            return
+        if result is None:
+            return
+        observed_at = getattr(self, "_observed_at", None)
+        if observed_at is not None and observed_at > sent_at:
+            return
+        self._observe(result.current_state, "query")
 
     def invalidate_state(self) -> None:
         """
@@ -227,6 +324,8 @@ class ManagedNodeClient:
         state.id = State.PRIMARY_STATE_UNKNOWN
         state.label = 'UNKNOWN'
         self._state = state
+        self._observed_source = "none"
+        self._observed_at = monotonic()
 
     def refresh_state(self, timeout_ms: int | None = None) -> State:
         """
@@ -344,10 +443,13 @@ class ManagedNodeClient:
 
     def transition_event_callback(self, msg: TransitionEvent):
         """
-            Callback for the transition event subscriber.
+            Callback for the transition event subscriber: the node changed
+            state, whoever asked for it.
         """
-        
-        self._state = msg.goal_state
+
+        if getattr(self, "_destroyed", False):
+            return
+        self._observe(msg.goal_state, "event")
         
     def monitor_callback(self):
         """
@@ -556,3 +658,7 @@ class ManagedNodeClient:
         if getattr(self, "change_state_client", None) is not None:
             self.parent_node.destroy_client(self.change_state_client)
             self.change_state_client = None
+
+        if getattr(self, "transition_event_subscriber", None) is not None:
+            self.parent_node.destroy_subscription(self.transition_event_subscriber)
+            self.transition_event_subscriber = None

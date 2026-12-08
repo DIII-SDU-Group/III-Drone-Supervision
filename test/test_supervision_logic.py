@@ -21,7 +21,7 @@ class _TimerRecordingNode:
         return object()
 
 
-def test_disabled_node_monitoring_does_not_create_background_state_sweep(monkeypatch):
+def test_disabled_node_monitoring_creates_only_the_slow_non_blocking_state_sweep(monkeypatch):
     supervisor = Supervisor.__new__(Supervisor)
     supervisor._managed_nodes_dict = {}
     supervisor._managed_node_clients = {}
@@ -33,8 +33,18 @@ def test_disabled_node_monitoring_does_not_create_background_state_sweep(monkeyp
 
     supervisor._init_managed_node_clients()
 
-    assert supervisor.node.timer_calls == []
+    # Not the old blocking per-period sweep (monitor_callback every
+    # monitor_period_ms): one timer at the slow refresh period whose callback
+    # only sends non-blocking get_state requests.
     assert supervisor.monitor_timer is None
+    assert len(supervisor.node.timer_calls) == 1
+    args, _kwargs = supervisor.node.timer_calls[0]
+    assert args[0] == supervisor_module.STATE_REFRESH_PERIOD_S >= 5.0
+    assert args[1] == supervisor._state_sweep
+
+    # Initializing the clients again (shutdown does) adds no second timer.
+    supervisor._init_managed_node_clients()
+    assert len(supervisor.node.timer_calls) == 1
 
 
 def test_node_state_snapshot_queries_independent_clients_concurrently():
@@ -634,3 +644,105 @@ def test_topic_monitor_takes_unchecked_messages_serialized():
     )
 
     assert node.calls == [("/camera/image_raw", {"raw": True}), ("/drone/is_alive", {"raw": False})]
+
+
+class _RefreshRecordingClient:
+    long_node_name = "/managed_nodes/cable_camera_manager"
+
+    def __init__(self):
+        self.requests = 0
+
+    def request_state_async(self, answer_timeout_s):
+        assert answer_timeout_s == supervisor_module.STATE_ANSWER_TIMEOUT_S
+        self.requests += 1
+        return True
+
+
+def _observing_supervisor():
+    supervisor = Supervisor.__new__(Supervisor)
+    supervisor._managed_node_clients = {"cable_camera": _RefreshRecordingClient(), "mmwave": _RefreshRecordingClient()}
+    supervisor.changes = []
+    supervisor.state_change_callback = lambda key, previous, new, source: supervisor.changes.append(
+        (key, previous.label, new.label, source)
+    )
+    return supervisor
+
+
+def _state(state_id, label):
+    state = State()
+    state.id = state_id
+    state.label = label
+    return state
+
+
+def test_the_state_sweep_asks_every_node_once_and_pauses_during_lifecycle_operations():
+    supervisor = _observing_supervisor()
+
+    assert supervisor.refresh_states_async() == 2
+
+    supervisor._begin_operation()
+    assert supervisor.refresh_states_async() == 0
+    supervisor._end_operation()
+
+    assert [client.requests for client in supervisor._managed_node_clients.values()] == [1, 1]
+    # Cost bound: one request per node per period.
+    assert supervisor_module.STATE_REFRESH_PERIOD_S >= 5.0
+
+
+def test_state_changes_are_reported_only_outside_the_supervisors_own_operations():
+    supervisor = _observing_supervisor()
+    active = _state(State.PRIMARY_STATE_ACTIVE, "active")
+    inactive = _state(State.PRIMARY_STATE_INACTIVE, "inactive")
+
+    supervisor._begin_operation()
+    supervisor._on_observed_state("cable_camera", active, inactive, "event")
+    supervisor._end_operation()
+    assert supervisor.changes == []
+
+    supervisor._on_observed_state("cable_camera", active, inactive, "event")
+    assert supervisor.changes == [("cable_camera", "active", "inactive", "event")]
+
+
+def test_states_are_judged_only_once_an_operation_has_settled(monkeypatch):
+    supervisor = _observing_supervisor()
+    now = [1000.0]
+    monkeypatch.setattr(supervisor_module, "monotonic", lambda: now[0])
+
+    assert supervisor.lifecycle_settled() is True
+    supervisor._begin_operation()
+    assert supervisor.lifecycle_settled() is False
+    supervisor._end_operation()
+    # Its transition events may still be in flight.
+    now[0] += supervisor_module.OPERATION_SETTLE_S / 2
+    assert supervisor.lifecycle_settled() is False
+    now[0] += supervisor_module.OPERATION_SETTLE_S
+    assert supervisor.lifecycle_settled() is True
+
+
+def test_each_sweep_refreshes_then_lets_the_manager_report():
+    supervisor = _observing_supervisor()
+    calls = []
+    supervisor.state_sweep_callback = lambda: calls.append(
+        [client.requests for client in supervisor._managed_node_clients.values()]
+    )
+
+    supervisor._state_sweep()
+
+    assert calls == [[1, 1]]
+
+
+def test_start_and_stop_count_as_operations_even_when_they_fail():
+    supervisor = _observing_supervisor()
+    seen = []
+
+    def run(*_args, **_kwargs):
+        seen.append(supervisor._operation_in_progress())
+        raise RuntimeError("transition failed")
+
+    supervisor._run_start = run
+    supervisor._run_stop = run
+    for operation in (supervisor.start, supervisor.stop):
+        with pytest.raises(RuntimeError):
+            operation()
+    assert seen == [True, True]
+    assert supervisor._operation_in_progress() is False

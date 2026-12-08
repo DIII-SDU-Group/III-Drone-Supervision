@@ -24,6 +24,17 @@ from lifecycle_msgs.msg import State
 
 from iii_drone_supervision.managed_node_client import ManagedNodeClient
 
+# Daemon mode: how often every managed node is asked for its lifecycle state
+# without blocking. Transition events update the cached state at once; this
+# catches the ones that were missed (they are not latched). One get_state per
+# node per period (~2 requests/s for the real profile's 16 nodes).
+STATE_REFRESH_PERIOD_S = 8.0
+STATE_ANSWER_TIMEOUT_S = 5.0
+# After a lifecycle operation, its transition events may still be in flight
+# (they travel apart from the change_state answers the operation verified):
+# states are not judged until they settle.
+OPERATION_SETTLE_S = 2.0
+
 #########################################################################
 # Class:
 #########################################################################
@@ -80,6 +91,18 @@ class Supervisor:
         self._log_debug(message)
 
         self.monitor_timer = None
+        self.state_refresh_timer = None
+        # Lifecycle operations (start, stop, shutdown) in progress: state
+        # changes during one are the supervisor's own.
+        self._operations_in_progress = 0
+        self._operations_lock = Lock()
+        self._last_operation_end = 0.0
+        # Called as state_change_callback(key, previous, new, source) when a
+        # node changes state outside a supervisor operation (it left ACTIVE
+        # on its own, or came back), and as state_sweep_callback() after each
+        # periodic sweep; the system manager sets them.
+        self.state_change_callback = None
+        self.state_sweep_callback = None
         
         self._init_managed_node_clients()
         
@@ -90,6 +113,11 @@ class Supervisor:
             self.monitor_timer.cancel()
             self.node.destroy_timer(self.monitor_timer)
             self.monitor_timer = None
+
+        if getattr(self, "state_refresh_timer", None) is not None:
+            self.state_refresh_timer.cancel()
+            self.node.destroy_timer(self.state_refresh_timer)
+            self.state_refresh_timer = None
 
         for managed_node_client in list(self._managed_node_clients.values()):
             managed_node_client.destroy()
@@ -107,6 +135,9 @@ class Supervisor:
                 monitor_callback_group=self.monitor_callback_group
             )
 
+            managed_node_client.state_listener = (
+                lambda previous, new, source, key=key: self._on_observed_state(key, previous, new, source)
+            )
             self._managed_node_clients[key] = managed_node_client
 
         # In daemon mode state is refreshed explicitly by status and lifecycle
@@ -120,6 +151,106 @@ class Supervisor:
                 self._monitor_managed_nodes,
                 callback_group=self.monitor_callback_group,
             )
+        elif getattr(self, "state_refresh_timer", None) is None:
+            # Daemon mode: transition events keep the cache current; a slow,
+            # non-blocking sweep catches the missed ones (2026-12-08: the
+            # camera wrapper deactivated itself and status said active for
+            # 15 min).
+            self.state_refresh_timer = self.node.create_timer(
+                STATE_REFRESH_PERIOD_S,
+                self._state_sweep,
+                callback_group=self.monitor_callback_group,
+            )
+
+    def _state_sweep(self) -> None:
+        self.refresh_states_async()
+        callback = getattr(self, "state_sweep_callback", None)
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:  # pragma: no cover - reporting must not stop the sweep
+            self._log_warn(f"State sweep callback failed: {type(exc).__name__}: {exc}")
+
+    def _operation_in_progress(self) -> bool:
+        lock = getattr(self, "_operations_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            return self._operations_in_progress > 0
+
+    def _operations_guard(self) -> Lock:
+        lock = getattr(self, "_operations_lock", None)
+        if lock is None:
+            self._operations_lock = lock = Lock()
+            self._operations_in_progress = 0
+        return lock
+
+    def _begin_operation(self) -> None:
+        with self._operations_guard():
+            self._operations_in_progress += 1
+
+    def _end_operation(self) -> None:
+        with self._operations_guard():
+            self._operations_in_progress = max(0, self._operations_in_progress - 1)
+            self._last_operation_end = monotonic()
+
+    def lifecycle_settled(self) -> bool:
+        """No lifecycle operation runs or ended within OPERATION_SETTLE_S.
+
+        Only then is a node that is not in its wanted state one that changed
+        on its own, rather than one the supervisor is changing.
+        """
+        with self._operations_guard():
+            if self._operations_in_progress > 0:
+                return False
+            return monotonic() - getattr(self, "_last_operation_end", 0.0) >= OPERATION_SETTLE_S
+
+    def refresh_states_async(self) -> int:
+        """Ask every managed node for its state without waiting; returns the requests sent.
+
+        Skipped while a lifecycle operation runs: it reads and verifies the
+        states it changes itself.
+        """
+        if self._operation_in_progress():
+            return 0
+        sent = 0
+        for managed_node_client in list(self._managed_node_clients.values()):
+            request = getattr(managed_node_client, "request_state_async", None)
+            if request is None:
+                continue
+            try:
+                if request(answer_timeout_s=STATE_ANSWER_TIMEOUT_S):
+                    sent += 1
+            except Exception as exc:  # pragma: no cover - the sweep must survive one node
+                self._log_warn(
+                    f"State refresh request failed for {managed_node_client.long_node_name}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        return sent
+
+    def _on_observed_state(self, key: str, previous: State | None, new: State, source: str) -> None:
+        """A node's cached state changed: report it when nobody asked for it."""
+        if self._operation_in_progress():
+            return
+        callback = getattr(self, "state_change_callback", None)
+        if callback is None:
+            return
+        try:
+            callback(key, previous, new, source)
+        except Exception as exc:  # pragma: no cover - reporting must not break state tracking
+            self._log_warn(f"State change callback failed for {key}: {type(exc).__name__}: {exc}")
+
+    def lifecycle_observations(self) -> dict:
+        """{key: (state, source, age_s)}: the cached state of every node, where it came from and its age."""
+        observations = {}
+        for key, managed_node_client in self._managed_node_clients.items():
+            observe = getattr(managed_node_client, "state_observation", None)
+            if observe is None:
+                observations[key] = (managed_node_client.state, "none", None)
+            else:
+                observations[key] = observe()
+        return observations
         
     def _monitor_managed_nodes(self):
         for key, managed_node_client in list(self._managed_node_clients.items()):
@@ -131,7 +262,31 @@ class Supervisor:
                     f"Managed node monitor callback failed for {key}: {type(exc).__name__}: {exc}"
                 )
 
-    def start(
+    def start(self, *args, **kwargs) -> tuple[bool, list[dict]]:
+        """Bring nodes up (see _run_start); state changes meanwhile are the supervisor's."""
+        self._begin_operation()
+        try:
+            return self._run_start(*args, **kwargs)
+        finally:
+            self._end_operation()
+
+    def stop(self, *args, **kwargs) -> tuple[bool, list[dict]]:
+        """Bring nodes down (see _run_stop); state changes meanwhile are the supervisor's."""
+        self._begin_operation()
+        try:
+            return self._run_stop(*args, **kwargs)
+        finally:
+            self._end_operation()
+
+    def shutdown(self, *args, **kwargs) -> tuple[bool, list[str]]:
+        """Shut nodes down (see _run_shutdown); state changes meanwhile are the supervisor's."""
+        self._begin_operation()
+        try:
+            return self._run_shutdown(*args, **kwargs)
+        finally:
+            self._end_operation()
+
+    def _run_start(
         self,
         activate: bool = True,
         message_callback: Optional[callable] = None,
@@ -208,7 +363,7 @@ class Supervisor:
         
         return True, started_nodes
             
-    def stop(
+    def _run_stop(
         self,
         cleanup: bool = True,
         message_callback: Optional[callable] = None,
@@ -255,7 +410,7 @@ class Supervisor:
         
         return True, stopped_nodes
 
-    def shutdown(
+    def _run_shutdown(
         self,
         message_callback: Optional[callable] = None,
         select_nodes: list[str] = [],
