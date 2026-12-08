@@ -20,7 +20,13 @@ system daemon:
   only on request (``request_px4_download``, ``iii flight-data pull``):
   refused unless the aircraft is disarmed and landed, the onboard clock is
   trusted and III's PX4 arming check confirms it refuses arming
-  (``DownloadArmingLock``); arming cancels a download all the same;
+  (``DownloadArmingLock``); arming cancels a download all the same. The
+  request may also name PX4 logs (``px4_logs``: latest, latest-flown, an id,
+  a time), also logs of no flight (``<profile>/px4-only``), or only list
+  PX4's logs (``list_logs``, ``iii flight-data px4-logs``). Without III
+  booted and started the system daemon still runs and lists PX4's logs, but
+  III's arming check (in the mission executor) does not answer PX4, so every
+  download is refused at once with how to proceed;
 - refusals (``command_gate``): while a PX4 log downloads (or PX4 still sends
   a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
   ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
@@ -811,16 +817,33 @@ class FlightDataController:
             return f"the aircraft is not landed ({landed.lower().replace('_', ' ')})"
         return None
 
-    def request_px4_download(self, flights: Sequence[str] | None = None, *, all_flights: bool = False) -> dict:
-        """Download the PX4 logs still on PX4 of ``flights`` (or of every flight).
+    def request_px4_download(
+        self,
+        flights: Sequence[str] | None = None,
+        *,
+        all_flights: bool = False,
+        px4_logs: Sequence[Any] | None = None,
+        list_logs: bool = False,
+    ) -> dict:
+        """Download the PX4 logs still on PX4 of ``flights`` (or of every flight) and those ``px4_logs`` names.
 
-        The daemon's ``flight_data_px4_download`` command. The reply comes at
-        once; ``status()['px4_log']['request']`` follows the download.
+        The daemon's ``flight_data_px4_download`` command. ``px4_logs``:
+        selectors (``px4_logs.parse_selectors``) naming PX4 logs, also logs
+        of no flight. ``list_logs``: only list PX4's logs (``request['listed']``).
+        The reply comes at once; ``status()['px4_log']['request']`` follows it.
         """
         downloader = self._downloader
         if downloader is None:
             return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
                     "error": "PX4 log downloads are not running (no runtime profile or no PX4 link)"}
+        if list_logs:
+            return downloader.request_download([], list_logs=True)
+        from .px4_logs import PX4_LOG_SELECTION_FAILED, parse_selectors
+
+        try:
+            selectors = parse_selectors(px4_logs)
+        except ValueError as exc:
+            return {"ok": False, "code": PX4_LOG_SELECTION_FAILED, "error": str(exc)}
         known = {span.id: span for span in layout.list_flights(self.profile_root())}
         if all_flights:
             wanted = [span.id for span in known.values()]
@@ -842,6 +865,8 @@ class FlightDataController:
 
         open_id = self._record.id if self._record is not None else None
         chosen = [flight_id for flight_id in wanted if flight_id != open_id and wants(known[flight_id])]
+        if selectors:
+            return downloader.request_download(chosen, px4_logs=selectors)
         if not chosen:
             return {"ok": True, "request": None, "detail": "no PX4 log of these flights is still on PX4"}
         return downloader.request_download(chosen)

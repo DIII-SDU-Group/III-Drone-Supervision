@@ -6,6 +6,8 @@
         flight.yaml, timeline.jsonl, rosbag/, px4/, logs/<node>/output.log,
         logs/journal/<unit>.log
     <flight_data_root>/<profile>/unknown/px4/              PX4 logs no flight claims
+    <flight_data_root>/<profile>/px4-only/                 PX4 logs of no flight pulled on request
+                                                           (``iii flight-data pull --px4-log``)
 
 API:
 
@@ -24,6 +26,9 @@ API:
   each ``flight.yaml`` only.
 - ``find_flight(profile_root, flight_id) -> Path | None``.
 - ``unknown_px4_dir(profile_root) -> Path``.
+- ``px4_only_dir(profile_root) -> Path``: ``<profile>/px4-only``, the PX4 logs
+  that end outside every flight (flown while III was not booted), named by
+  PX4's listed (close) time and pulled only when asked for.
 - ``write_atomically(path, text)``, ``fsync_directory(path)``: power-loss safe
   file replacement (tmp file, fsync, rename, directory fsync).
 """
@@ -43,6 +48,7 @@ DEFAULT_FLIGHT_DATA_ROOT = Path("/home/iii/ws/flight-data")
 FLIGHT_DATA_ROOT_ENVIRONMENT = "III_FLIGHT_DATA_ROOT"
 UNKNOWN_PROFILE = "unknown"
 UNKNOWN_DIRECTORY = "unknown"
+PX4_ONLY_DIRECTORY = "px4-only"
 
 FLIGHT_FILE = "flight.yaml"
 TIMELINE_FILE = "timeline.jsonl"
@@ -91,6 +97,10 @@ def profile_root(profile: str, root: Path | None = None) -> Path:
 
 def unknown_px4_dir(profile_root: Path) -> Path:
     return Path(profile_root) / UNKNOWN_DIRECTORY / PX4_DIRECTORY
+
+
+def px4_only_dir(profile_root: Path) -> Path:
+    return Path(profile_root) / PX4_ONLY_DIRECTORY
 
 
 def utc(now: datetime | None = None) -> datetime:

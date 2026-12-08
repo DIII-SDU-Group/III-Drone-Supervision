@@ -21,6 +21,14 @@ answer until it asks again), so arming works as soon as a download ends. Without
 (III's nodes not running, the arming check not registered with PX4) no
 download starts and the refusal says why. ``held()`` says whether the
 confirmations keep coming; the downloader checks it before every log.
+
+``ready()`` says whether the arming check answers PX4 at all: it answers
+every time PX4 asks (every 3 s, 0 while it does not refuse), so no answer for
+``held_timeout_s`` means III's mission executor is not running (III not
+booted and started: the system daemon runs without III, but nothing would
+keep PX4 from arming). A download request is then refused at once with that
+reason instead of waiting ``ack_timeout_s`` for a confirmation that cannot
+come.
 """
 
 from __future__ import annotations
@@ -44,6 +52,17 @@ NOT_CONFIRMED = (
     "(it runs in the mission executor: is III started? 'iii system start'); without it nothing "
     "keeps the aircraft from arming during a download, which MAVSDK cannot stop, so no PX4 log "
     "was downloaded"
+)
+
+ARMING_CHECK_SILENT = (
+    "III's PX4 arming check has not answered PX4 {since}: it runs in III's mission executor, which runs "
+    "only while III is booted and started. PX4 logs are downloaded only while that check refuses arming "
+    "(MAVSDK cannot stop a download once started), so nothing was downloaded; boot and start III "
+    "('iii system boot', then 'iii system start') and pull again"
+)
+ROS_NODE_NOT_RUNNING = (
+    "the system daemon's ROS node is not running, so III's PX4 arming check cannot be told to refuse "
+    "arming; no PX4 log was downloaded"
 )
 
 
@@ -89,8 +108,7 @@ class DownloadArmingLock:
         inputs = self._ros()
         if inputs is None:
             self._detail = "the daemon's ROS node is not running"
-            return ("the system daemon's ROS node is not running, so III's PX4 arming check cannot be "
-                    "told to refuse arming; no PX4 log was downloaded")
+            return ROS_NODE_NOT_RUNNING
         with self._lock:
             self._next = self._next % 0xFFFFFFFE + 1
             token = self._next
@@ -107,6 +125,19 @@ class DownloadArmingLock:
         self.release(wait=False)
         self._detail = "not confirmed by III's PX4 arming check"
         return NOT_CONFIRMED.format(timeout=self._ack_timeout)
+
+    def ready(self) -> str | None:
+        """None while III's PX4 arming check answers PX4, else why no download can be locked."""
+        inputs = self._ros()
+        if inputs is None:
+            return ROS_NODE_NOT_RUNNING
+        ack = inputs.arming_check_ack()
+        if not ack:
+            return ARMING_CHECK_SILENT.format(since="since the system daemon started")
+        age = self._monotonic() - ack[1]
+        if age > self._held_timeout:
+            return ARMING_CHECK_SILENT.format(since=f"for {age:.0f} s")
+        return None
 
     def held(self) -> str | None:
         """None while the arming check keeps confirming the lock, else why not."""

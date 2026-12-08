@@ -712,3 +712,271 @@ def test_a_request_cancelled_by_arming_before_any_log_is_a_refusal(rig):
     request = rig.status()["request"]
     assert request["refused"] is True and "armed" in request["error"]
     assert rig.vehicle.downloads == []
+
+
+# -- PX4 logs by name (--px4-log) and the listing (iii flight-data px4-logs) ------------------
+
+from iii_drone_supervision.flight_data.px4_logs import (  # noqa: E402
+    PX4_LOG_ARMING_CHECK_NOT_CONFIRMED,
+    PX4_LOG_ARMING_CHECK_NOT_RUNNING,
+    PX4_LOG_SELECTION_FAILED,
+    Px4LogSelectionError,
+    parse_selectors,
+    select_entry,
+    torn_logs,
+    ulog_flown,
+)
+from px4_fakes import make_ulog  # noqa: E402
+
+FLOWN = make_ulog(landed=(1, 1, 0, 0, 1), padding=20)
+GROUND = make_ulog(landed=(1, 1, 1, 1, 1), padding=20)
+
+
+def test_a_log_is_flown_when_the_land_detector_left_landed_or_a_takeoff_was_noted(tmp_path):
+    cases = {
+        "landed_zero": (make_ulog(landed=(1, 1, 0, 1)), True),
+        "takeoff_time": (make_ulog(landed=(1, 1), takeoff_times=(0, 12_000_000)), True),
+        "ground": (make_ulog(landed=(1,) * 40, takeoff_times=(0,) * 40, padding=50), False),
+        "neither_topic": (make_ulog(topics=()), None),
+        "not_a_ulog": (b"\0" * 4096, None),
+    }
+    for name, (data, expected) in cases.items():
+        path = tmp_path / f"{name}.ulg"
+        path.write_bytes(data)
+        assert ulog_flown(path) is expected, name
+    # A torn last message changes nothing.
+    torn = tmp_path / "torn.ulg"
+    torn.write_bytes(make_ulog(landed=(1, 1, 1))[:-5])
+    assert ulog_flown(torn) is False
+    assert ulog_flown(tmp_path / "absent.ulg") is None
+
+
+def test_selectors_are_parsed_and_checked():
+    assert parse_selectors(["latest", "latest-flown", "12", "2026-12-04_14-06-04Z.ulg", "latest"]) == [
+        {"kind": "latest"}, {"kind": "latest_flown"}, {"kind": "id", "id": 12},
+        {"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": 60.0},
+    ]
+    assert parse_selectors([{"kind": "time", "time": "2026-12-04 14:06:04", "tolerance_seconds": 5}]) == [
+        {"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": 5.0}]
+    assert parse_selectors(None) == []
+    for bad in (["yesterday"], [{"kind": "id", "id": -1}], [{"kind": "oldest"}], "latest",
+                [{"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": -1}]):
+        with pytest.raises(ValueError):
+            parse_selectors(bad)
+
+
+def test_select_by_latest_id_and_time_and_refuse_none_or_ambiguous():
+    a = Px4LogEntry(4, "2026-12-04T14:06:04Z", 100)
+    b = Px4LogEntry(5, "2026-12-04T14:06:40Z", 200)
+    c = Px4LogEntry(6, "2026-12-04T14:38:54Z", 300)
+    open_ = Px4LogEntry(7, "2026-12-04T15:00:00Z", 50)  # still being written
+    closed, listed = [a, b, c], [a, b, c, open_]
+    assert select_entry({"kind": "latest"}, closed, listed) == c
+    assert select_entry({"kind": "id", "id": 5}, closed, listed) == b
+    with pytest.raises(Px4LogSelectionError, match="no log with that id"):
+        select_entry({"kind": "id", "id": 9}, closed, listed)
+    with pytest.raises(Px4LogSelectionError, match="still writing"):
+        select_entry({"kind": "id", "id": 7}, closed, listed)
+
+    def by_time(text, tolerance=60.0):
+        return select_entry({"kind": "time", "time": text, "tolerance_seconds": tolerance}, closed, listed)
+
+    assert by_time("2026-12-04T14:38:00Z") == c          # 54 s off, alone within 60 s
+    assert by_time("2026-12-04T14:06:04Z") == a          # exact: wins over b 36 s off
+    assert by_time("2026-12-04T14:06:41Z") == b          # within 2 s
+    with pytest.raises(Px4LogSelectionError, match="ambiguous: 2 PX4 logs") as ambiguous:
+        by_time("2026-12-04T14:06:20Z")
+    assert "id 4" in str(ambiguous.value) and "id 5" in str(ambiguous.value)
+    with pytest.raises(Px4LogSelectionError, match="no PX4 log closed within 60 s"):
+        by_time("2026-12-04T16:00:00Z")
+    with pytest.raises(Px4LogSelectionError, match="no closed log"):
+        select_entry({"kind": "latest"}, [], [open_])
+
+
+def _pilot_only(rig):
+    """A flight III recorded, then PX4 logs of flights flown while III was not booted."""
+    flight = rig.flight("2026-12-04T10:00:00Z", "2026-12-04T10:30:00Z")
+    v = rig.vehicle
+    v.add_entry(1, "2026-12-04T10:20:00Z", content=FLOWN)    # in the flight
+    v.add_entry(2, "2026-12-04T14:06:04Z", content=FLOWN)    # pilot-only, flown
+    v.add_entry(3, "2026-12-04T14:38:54Z", content=FLOWN)    # pilot-only, flown
+    v.add_entry(4, "2026-12-04T14:50:10Z", content=GROUND)   # armed and disarmed on the ground
+    return flight
+
+
+def _done(rig, reply):
+    assert reply["ok"] is True, reply
+    request_id = reply["request"]["id"]
+    assert wait_until(lambda: (rig.status()["request"] or {}).get("id") == request_id
+                      and rig.status()["request"]["state"] in ("done", "failed"), 10)
+    return rig.status()["request"]
+
+
+def test_latest_pulls_the_newest_log_of_no_flight_into_px4_only(rig):
+    flight = _pilot_only(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    assert rig.status()["unattributed_count"] == 3
+
+    request = _done(rig, downloader.request_download([], px4_logs=["latest"]))
+    assert request["state"] == "done" and request["kind"] == "download" and request["profile"] == "opti_track"
+    assert request["files"] == [{
+        "flight_id": None, "file": "2026-12-04_14-50-10Z.ulg", "size": len(GROUND), "id": 4,
+        "listed": "2026-12-04T14:50:10Z", "selector": "latest", "px4_only": True, "state": "pulled",
+        "pulled_as": "2026-12-04_14-50-10Z.ulg"}]
+    # Named by PX4's listed (close) time, not renamed to its creation.
+    pulled = rig.root / "px4-only" / "2026-12-04_14-50-10Z.ulg"
+    assert pulled.read_bytes() == GROUND
+    assert rig.lock.calls == ["engage", "release"]
+    ledger = [json.loads(line) for line in (rig.root / LEDGER_FILE).read_text().splitlines()]
+    assert ledger[-1]["px4_only"] is True and ledger[-1]["staged_as"] == "px4-only/2026-12-04_14-50-10Z.ulg"
+    assert ledger[-1]["flight_id"] is None
+    assert not list(rig.root.rglob("*.part*"))
+    # The flight's own log stays on PX4; the pulled one is no longer unattributed.
+    assert rig.logs(flight)[0]["state"] == "on_px4"
+    assert [e for e in rig.events if e[0] == "px4_log_pulled"][-1][1] is None
+    downloader.request_listing("again")
+    assert wait_until(lambda: rig.listed() and rig.status()["unattributed_count"] == 2, 5)
+
+    # On the host already at PX4's size: not downloaded again, and no lock needed.
+    rig.lock.calls.clear()
+    request = _done(rig, downloader.request_download([], px4_logs=["latest"]))
+    assert request["state"] == "done" and request["files"][0]["already"] is True
+    assert "on the host already" in request["detail"]
+    assert rig.downloaded_ids() == [4] and rig.lock.calls == []
+
+
+def test_latest_flown_walks_back_to_the_first_log_with_a_flight(rig):
+    _pilot_only(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    request = _done(rig, downloader.request_download([], px4_logs=["latest-flown"]))
+    assert request["state"] == "done", request
+    # Newest first, one at a time: 4 (on the ground), then 3 (flown): stop.
+    assert rig.downloaded_ids() == [4, 3]
+    assert [(f["id"], f["flown"], f["selector"]) for f in request["files"]] == [
+        (4, False, "latest-flown candidate"), (3, True, "latest-flown")]
+    assert sorted(p.name for p in (rig.root / "px4-only").iterdir()) == [
+        "2026-12-04_14-38-54Z.ulg", "2026-12-04_14-50-10Z.ulg"]
+    # Again: the candidates are read on the host, nothing is downloaded.
+    request = _done(rig, downloader.request_download([], px4_logs=["latest-flown"]))
+    assert rig.downloaded_ids() == [4, 3]
+    assert [(f["id"], f["flown"], f.get("already")) for f in request["files"]] == [(4, False, True), (3, True, True)]
+
+
+def test_latest_flown_gives_up_after_its_candidates(rig):
+    rig.vehicle.add_entry(1, "2026-12-04T14:00:00Z", content=GROUND)
+    rig.vehicle.add_entry(2, "2026-12-04T14:10:00Z", content=GROUND)
+    rig.vehicle.add_entry(3, "2026-12-04T14:20:00Z", content=GROUND)
+    downloader = rig.start(latest_flown_max_candidates=2)
+    assert wait_until(rig.listed, 5)
+    request = _done(rig, downloader.request_download([], px4_logs=["latest-flown"]))
+    assert request["state"] == "failed" and request["refused"] is False
+    assert rig.downloaded_ids() == [3, 2]
+    assert request["files"][-1]["state"] == "failed"
+    assert "none of the newest 2 closed PX4 log(s) holds a flight" in request["error"]
+
+
+def test_a_named_log_of_a_closed_flight_goes_into_that_flight(rig):
+    flight = _pilot_only(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    request = _done(rig, downloader.request_download([], px4_logs=[{"kind": "id", "id": 1}]))
+    assert request["state"] == "done"
+    assert request["files"][0]["flight_id"] == flight.id and request["files"][0]["px4_only"] is False
+    assert rig.logs(flight)[0]["state"] == "pulled"
+    assert list((flight.path / "px4").iterdir())
+    assert not (rig.root / "px4-only").exists()
+
+
+def test_a_named_log_of_the_open_flight_waits_for_it_to_close(rig):
+    rig.flight("2026-12-04T10:00:00Z", None)
+    rig.vehicle.add_entry(1, "2026-12-04T10:20:00Z", content=FLOWN)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    request = _done(rig, downloader.request_download([], px4_logs=["latest"]))
+    assert request["state"] == "failed" and "open flight" in request["error"]
+    assert rig.vehicle.downloads == [] and rig.lock.calls == []
+
+
+def test_an_ambiguous_or_unknown_log_refuses_the_request_before_anything_downloads(rig):
+    flight = _pilot_only(rig)
+    rig.vehicle.add_entry(5, "2026-12-04T14:06:30Z", content=GROUND)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    request = _done(rig, downloader.request_download([flight.id], px4_logs=["2026-12-04T14:06:15Z"]))
+    assert request["state"] == "failed" and request["refused"] is True
+    assert request["code"] == PX4_LOG_SELECTION_FAILED and "ambiguous" in request["error"]
+    assert rig.vehicle.downloads == [] and rig.lock.calls == []
+    request = _done(rig, downloader.request_download([], px4_logs=["99"]))
+    assert request["code"] == PX4_LOG_SELECTION_FAILED and "no log with that id" in request["error"]
+    reply = downloader.request_download([], px4_logs=["someday"])
+    assert reply["ok"] is False and reply["code"] == PX4_LOG_SELECTION_FAILED
+
+
+def test_named_logs_keep_the_gate_and_the_arming_lock(rig):
+    _pilot_only(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    rig.refusal = "the aircraft is armed"
+    assert downloader.request_download([], px4_logs=["latest"]) == {
+        "ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED, "error": "the aircraft is armed"}
+    rig.refusal = None
+    rig.gate_open = "waiting for the onboard clock to synchronize"
+    assert downloader.request_download([], px4_logs=["latest"])["error"].startswith("waiting for the onboard clock")
+    rig.gate_open = True
+    # III not booted and started: its arming check does not answer PX4: refused at once.
+    rig.lock.ready = lambda: "III's PX4 arming check has not answered PX4 since the system daemon started"
+    reply = downloader.request_download([], px4_logs=["latest"])
+    assert reply["ok"] is False and reply["code"] == PX4_LOG_ARMING_CHECK_NOT_RUNNING
+    assert "has not answered" in reply["error"]
+    del rig.lock.ready
+    # Answers, but does not confirm the lock: nothing downloaded.
+    rig.lock.refusal = "III's PX4 arming check did not confirm"
+    request = _done(rig, downloader.request_download([], px4_logs=["latest"]))
+    assert request["refused"] is True and request["code"] == PX4_LOG_ARMING_CHECK_NOT_CONFIRMED
+    assert rig.vehicle.downloads == [] and not (rig.root / "px4-only" / "2026-12-04_14-50-10Z.ulg").exists()
+
+
+def test_the_listing_names_each_logs_flight_and_where_the_host_has_it(rig):
+    flight = _pilot_only(rig)
+    downloader = rig.start()
+    assert wait_until(rig.listed, 5)
+    _done(rig, downloader.request_download([], px4_logs=["2026-12-04T14:38:54Z"]))
+    rig.lock.calls.clear()
+    reply = downloader.request_download([], list_logs=True)
+    assert reply["request"]["kind"] == "list" and rig.status()["blocking"] is False
+    request = _done(rig, reply)
+    assert request["state"] == "done" and rig.lock.calls == []
+    rows = {row["id"]: row for row in request["listed"]}
+    assert [row["id"] for row in request["listed"]] == [4, 3, 2, 1]  # newest first
+    assert rows[3]["on_host"] == "px4-only/2026-12-04_14-38-54Z.ulg" and rows[3]["flight_id"] is None
+    assert rows[2]["on_host"] is None and rows[2]["closed"] is True
+    assert rows[1]["flight_id"] == flight.id and rows[1]["flight_state"] == "on_px4"
+    assert rows[1]["listed"] == "2026-12-04T10:20:00Z" and rows[1]["size"] == len(FLOWN)
+    # Listing works with the aircraft armed? No: the gate holds it like every listing.
+    rig.gate_open = False
+    reply = downloader.request_download([], list_logs=True)
+    assert reply["ok"] is False and "disarmed" in reply["error"]
+
+
+def test_a_torn_log_of_no_flight_is_deleted_without_touching_a_flight_log_of_the_same_name(rig):
+    flight = rig.flight("2026-12-04T12:00:00Z", "2026-12-04T13:00:00Z")
+    rig.vehicle.add_entry(2, "2026-12-04T14:06:04Z", content=FLOWN)
+    only = rig.root / "px4-only"
+    only.mkdir()
+    (only / "2026-12-04_14-06-04Z.ulg").write_bytes(b"")
+    (flight.path / "px4").mkdir()
+    namesake = flight.path / "px4" / "2026-12-04_14-06-04Z.ulg"  # another log under the same name
+    namesake.write_bytes(b"x" * 77)
+    (rig.root / LEDGER_FILE).write_text(json.dumps({
+        "file": "2026-12-04_14-06-04Z.ulg", "size": len(FLOWN), "px4_only": True,
+        "staged_as": "px4-only/2026-12-04_14-06-04Z.ulg"}) + "\n")
+    assert [path for path, _ in torn_logs(rig.root)] == [only / "2026-12-04_14-06-04Z.ulg"]
+    downloader = rig.start()
+    assert wait_until(lambda: rig.listed() and not (only / "2026-12-04_14-06-04Z.ulg").exists(), 5)
+    assert namesake.exists()
+    torn = [e for e in rig.events if e[0] == "px4_log_torn"]
+    assert torn and torn[0][1] is None and torn[0][2]["px4_only"] is True
+    request = _done(rig, downloader.request_download([], px4_logs=["latest"]))
+    assert request["state"] == "done" and (only / "2026-12-04_14-06-04Z.ulg").read_bytes() == FLOWN

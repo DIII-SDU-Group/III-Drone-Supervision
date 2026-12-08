@@ -17,8 +17,9 @@ flight then lists it as ``on_px4``):
   flight opened; the flight that contains the listed time minus
   ``CLOSE_GRACE_SECONDS`` is the one it belongs to. A log PX4 started before
   III booted ends in the first flight like any other;
-- a log that ended outside every flight (before this tree existed) is only
-  counted (``unattributed_count``) and never downloaded;
+- a log that ended outside every flight (flown while III was not booted, or
+  before this tree existed) is only counted (``unattributed_count``) and
+  downloaded only when asked for by name (below);
 - a log a flight lists as ``on_px4`` that PX4 no longer lists (PX4 rotated it
   away, or the SD card was wiped) is ``missing`` (``px4_log_missing``).
 
@@ -55,6 +56,33 @@ kill-session and the CLI refuses deploys, parameter baselines, flight
 controller reboots and mission starts. The lock is released when the request
 ends and no cancelled transfer is still running.
 
+PX4 logs by name (``request_download(flight_ids, px4_logs=[...])``, ``iii
+flight-data pull --px4-log``): each selector names one of PX4's closed logs
+in the request's own listing (``parse_selectors``, ``select_entry``):
+``latest`` (the newest), ``id`` (PX4's log id), ``time`` (the log whose
+listed time, PX4's last write = the disarm, is closest to a UTC time within
+``tolerance_seconds``; an exact match within ``EXACT_SECONDS`` wins, otherwise
+more than one log within the tolerance is ambiguous and refused) and
+``latest_flown`` (walking back from the newest log, each candidate is
+downloaded, or read where the host already has it, and the first that holds a
+flight is the one: ``ulog_flown``; at most ``LATEST_FLOWN_MAX_CANDIDATES``). A
+log that ends in a closed flight goes into that flight like the flights'
+logs; one that ends in the open flight is refused until the flight closes;
+one that ends in no flight goes into ``<profile>/px4-only/<listed time>Z.ulg``
+(named by PX4's listed time, its close, not renamed by creation) with the
+same ``.part``, fsync, ledger (``px4_only``) and rename rules. A log already
+on the host at PX4's size is not downloaded again. A selector that names no
+log, or is ambiguous, refuses the whole request before anything downloads.
+Downloads also need ``arming_lock.ready()`` (III's PX4 arming check answers
+PX4): without III booted and started the request is refused at once, since
+no download may start without the arming lock.
+
+``request_download([], list_logs=True)`` (``iii flight-data px4-logs``) only
+lists: ``status()['request']['listed']`` holds every log PX4 lists, newest
+first, with the flight it ends in (or none) and where the host has it. It
+needs the gate but neither the vehicle check nor the arming lock, and does
+not block lifecycle commands.
+
 Rules (findings of the earlier downloaders, kept):
 
 - the gate (``gate()``: connected, disarmed, the onboard clock trusted;
@@ -77,7 +105,8 @@ Rules (findings of the earlier downloaders, kept):
   survives a power loss with its data lost, leaving an empty ``.ulg``);
 - each listing and each download holds the PX4 link's lock (``Px4Link.run``),
   so the clock keeper gets its turn between logs;
-- every pulled log is noted in ``<profile>/.px4_staged.jsonl``. A pulled log
+- every pulled log is noted in ``<profile>/.px4_staged.jsonl`` (a log of no
+  flight with ``px4_only``). A pulled log
   whose file is there but not the noted size (torn by a power loss) is
   deleted, the ledger notes the removal and its flight lists it as
   ``on_px4`` again (``px4_log_torn``) so the next pull downloads it again;
@@ -114,7 +143,15 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
 
-from .layout import PX4_DIRECTORY, UNKNOWN_DIRECTORY, fsync_directory, parse_iso8601, read_flight_yaml
+from .layout import (
+    PX4_DIRECTORY,
+    PX4_ONLY_DIRECTORY,
+    UNKNOWN_DIRECTORY,
+    fsync_directory,
+    parse_iso8601,
+    px4_only_dir,
+    read_flight_yaml,
+)
 from .px4_link import Px4LinkUnavailable
 
 # PX4 closes a log at the disarm that cuts the flight, a moment after the cut
@@ -172,6 +209,17 @@ STATES = (
 
 PX4_LOG_DOWNLOAD_REFUSED = "PX4_LOG_DOWNLOAD_REFUSED"
 PX4_LOG_DOWNLOAD_BUSY = "PX4_LOG_DOWNLOAD_BUSY"
+# Refusal codes (the reply's ``code``, a request's ``code``).
+PX4_LOG_ARMING_CHECK_NOT_RUNNING = "PX4_LOG_ARMING_CHECK_NOT_RUNNING"
+PX4_LOG_ARMING_CHECK_NOT_CONFIRMED = "PX4_LOG_ARMING_CHECK_NOT_CONFIRMED"
+PX4_LOG_SELECTION_FAILED = "PX4_LOG_SELECTION_FAILED"
+
+# PX4 logs by name (``--px4-log``).
+SELECTOR_KINDS = ("latest", "latest_flown", "id", "time")
+TIME_TOLERANCE_SECONDS = 60.0
+# PX4 lists a log's time to the second: a time this close names it exactly.
+EXACT_SECONDS = 2.0
+LATEST_FLOWN_MAX_CANDIDATES = 5
 
 
 # -- PX4 log entries -------------------------------------------------------------
@@ -212,6 +260,11 @@ class Px4LogEntry:
     def relative_path(self) -> Path:
         """Relative to a ``px4/`` folder: ``undated/`` without a date."""
         return Path(UNDATED_DIRECTORY, self.file_name) if self.when is None else Path(self.file_name)
+
+    @property
+    def listed_iso(self) -> str | None:
+        when = self.when
+        return when.strftime("%Y-%m-%dT%H:%M:%SZ") if when is not None else None
 
 
 def chronological(entry: Px4LogEntry) -> tuple[int, datetime, int]:
@@ -278,6 +331,11 @@ def assign_flight(entry: Px4LogEntry, spans: list[_Span]) -> _Span | None:
 # -- the tree -------------------------------------------------------------------------
 
 
+def _in_log_folder(parts: Sequence[str]) -> bool:
+    """A folder that holds pulled PX4 logs: a flight's ``px4/`` or ``px4-only/``."""
+    return PX4_DIRECTORY in parts or (bool(parts) and parts[0] == PX4_ONLY_DIRECTORY)
+
+
 def staged_index(profile_root: Path) -> set[tuple[str, int]]:
     """(name, size) of every ``.ulg`` in a ``px4/`` folder of the profile."""
     staged: set[tuple[str, int]] = set()
@@ -301,7 +359,7 @@ def partial_files(profile_root: Path) -> list[Path]:
     root = Path(profile_root)
     for directory, subdirectories, files in os.walk(root):
         subdirectories[:] = [name for name in subdirectories if name not in _SKIP_DIRECTORIES]
-        if PX4_DIRECTORY not in Path(directory).relative_to(root).parts:
+        if not _in_log_folder(Path(directory).relative_to(root).parts):
             continue
         for name in files:
             if name.endswith(".ulg" + PART_SUFFIX) or name.endswith(".ulg" + PART_SUFFIX + CANCELLED_SUFFIX):
@@ -324,7 +382,8 @@ def _ledger_rows(profile_root: Path) -> list[dict]:
                 rows = [kept for kept in rows if (kept["file"], kept["size"]) != key]
                 continue
             rows.append({"file": key[0], "size": key[1],
-                         "staged_as": str(row.get("staged_as") or row["file"])})
+                         "staged_as": str(row.get("staged_as") or row["file"]),
+                         "flight_id": row.get("flight_id"), "px4_only": bool(row.get("px4_only"))})
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
     return rows
@@ -359,17 +418,20 @@ def torn_logs(profile_root: Path) -> list[tuple[Path, tuple[str, int]]]:
     A power loss after an unsynced staging keeps the rename but not the data
     (an empty or short ``.ulg``); PX4 still has the log.
     """
-    sizes: dict[str, dict[int, tuple[str, int]]] = {}
+    # A flight's log and a log of no flight are matched only in their own folders.
+    sizes: dict[bool, dict[str, dict[int, tuple[str, int]]]] = {False: {}, True: {}}
     for row in _ledger_rows(profile_root):
-        sizes.setdefault(Path(row["staged_as"]).name, {})[row["size"]] = (row["file"], row["size"])
+        sizes[row["px4_only"]].setdefault(Path(row["staged_as"]).name, {})[row["size"]] = (row["file"], row["size"])
     torn = []
     root = Path(profile_root)
     for directory, subdirectories, files in os.walk(root):
         subdirectories[:] = [name for name in subdirectories if name not in _SKIP_DIRECTORIES]
-        if PX4_DIRECTORY not in Path(directory).relative_to(root).parts:
+        parts = Path(directory).relative_to(root).parts
+        if not _in_log_folder(parts):
             continue
+        folder = sizes[parts[0] == PX4_ONLY_DIRECTORY]
         for name in files:
-            noted = sizes.get(name)
+            noted = folder.get(name)
             if not noted:
                 continue
             path = Path(directory) / name
@@ -477,6 +539,256 @@ def created_name(entry: "Px4LogEntry", span_seconds: float | None) -> str:
     if when is None or span_seconds is None:
         return entry.file_name
     return (when - timedelta(seconds=span_seconds)).strftime("%Y-%m-%d_%H-%M-%SZ") + ".ulg"
+
+
+_ULOG_TYPE_SIZES = {
+    "int8_t": 1, "uint8_t": 1, "bool": 1, "char": 1, "int16_t": 2, "uint16_t": 2,
+    "int32_t": 4, "uint32_t": 4, "float": 4, "int64_t": 8, "uint64_t": 8, "double": 8,
+}
+# A flight in a log: PX4's land detector reported not landed, or the commander
+# noted a takeoff (set at the takeoff while armed, reset at the disarm).
+_FLIGHT_FIELDS = {"vehicle_land_detected": ("landed", "bool"), "vehicle_status": ("takeoff_time", "uint64_t")}
+_ULOG_CHUNK = 1 << 20
+
+
+def _ulog_format(text: str) -> tuple[str, list[tuple[str, str, int]]]:
+    """A ULog format message (``name:type field;type[n] field;...``) as (name, [(type, field, count)])."""
+    name, _, body = text.partition(":")
+    fields = []
+    for item in body.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        kind, _, field = item.rpartition(" ")
+        count = 1
+        if kind.endswith("]") and "[" in kind:
+            kind, _, size = kind[:-1].partition("[")
+            try:
+                count = int(size)
+            except ValueError:
+                count = 1
+        fields.append((kind, field, count))
+    return name, fields
+
+
+def _ulog_field_offset(formats: dict, message: str, field: str, kind: str) -> int | None:
+    """Where ``field`` of ``message`` starts in a data message's payload (after the msg id)."""
+
+    def size_of(type_name: str, depth: int = 0) -> int | None:
+        if type_name in _ULOG_TYPE_SIZES:
+            return _ULOG_TYPE_SIZES[type_name]
+        nested = formats.get(type_name)
+        if nested is None or depth > 8:
+            return None
+        total = 0
+        for nested_kind, _name, count in nested:
+            size = size_of(nested_kind, depth + 1)
+            if size is None:
+                return None
+            total += size * count
+        return total
+
+    offset = 0
+    for field_kind, name, count in formats.get(message) or []:
+        if name == field:
+            return offset if field_kind == kind and count == 1 else None
+        size = size_of(field_kind)
+        if size is None:
+            return None
+        offset += size * count
+    return None
+
+
+def ulog_flown(path: Path) -> bool | None:
+    """Whether a PX4 log (ULog) holds a flight.
+
+    True once ``vehicle_land_detected.landed`` is 0 (PX4's land detector says
+    not landed; it starts landed) or ``vehicle_status.takeoff_time`` is not 0
+    (the commander noted a takeoff); False when neither happens in the whole
+    log; None when the file is not a readable ULog or logs neither topic. Stops
+    at the first sign of flight, so a flown log costs little. A log's size is
+    no test: a log PX4 kept from boot while the aircraft sat on the bench is as
+    large as a flight.
+    """
+    try:
+        with open(path, "rb") as stream:
+            header = stream.read(16)
+            if len(header) < 16 or header[:7] != _ULOG_MAGIC:
+                return None
+            formats: dict[str, list[tuple[str, str, int]]] = {}
+            watched: dict[int, tuple[int, str]] = {}
+            subscribed = False
+            buffer = b""
+            position = 0
+            exhausted = False
+            while True:
+                if len(buffer) - position < 3 + 0xFFFF and not exhausted:
+                    more = stream.read(_ULOG_CHUNK)
+                    buffer = buffer[position:] + more
+                    position = 0
+                    exhausted = not more
+                if len(buffer) - position < 3:
+                    break
+                size, kind = struct.unpack_from("<HB", buffer, position)
+                payload = position + 3
+                end = payload + size
+                if end > len(buffer):
+                    if exhausted:
+                        break  # a torn last message
+                    continue
+                if kind == 0x46:  # 'F': a format
+                    name, fields = _ulog_format(buffer[payload:end].decode("ascii", "replace"))
+                    formats[name] = fields
+                elif kind == 0x41 and size >= 4:  # 'A': a subscription (multi id, msg id, name)
+                    msg_id = struct.unpack_from("<H", buffer, payload + 1)[0]
+                    name = buffer[payload + 3:end].decode("ascii", "replace")
+                    if name in _FLIGHT_FIELDS:
+                        subscribed = True
+                        field, field_kind = _FLIGHT_FIELDS[name]
+                        offset = _ulog_field_offset(formats, name, field, field_kind)
+                        if offset is not None:
+                            watched[msg_id] = (offset, field_kind)
+                elif kind == 0x44 and watched and size >= 2:  # 'D': data
+                    found = watched.get(struct.unpack_from("<H", buffer, payload)[0])
+                    if found is not None:
+                        offset, field_kind = found
+                        at = payload + 2 + offset
+                        width = _ULOG_TYPE_SIZES[field_kind]
+                        if at + width <= end:
+                            if field_kind == "bool":
+                                if buffer[at] == 0:
+                                    return True
+                            elif struct.unpack_from("<Q", buffer, at)[0] != 0:
+                                return True
+                position = end
+    except OSError:
+        return None
+    return False if subscribed and watched else None
+
+
+# -- PX4 logs by name (--px4-log) ---------------------------------------------------------
+
+
+class Px4LogSelectionError(ValueError):
+    """A selector names no closed PX4 log, or more than one."""
+
+
+def _iso_time(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if text.endswith(".ulg"):
+        text = text[:-4]
+    for pattern in ("%Y-%m-%d_%H-%M-%SZ", "%Y-%m-%d_%H-%M-%S"):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    when = parse_iso8601(text.replace(" ", "T", 1))
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ") if when is not None else None
+
+
+def parse_selectors(raw: Any) -> list[dict]:
+    """``--px4-log`` selectors as dicts: ``{"kind": "latest"}``, ``{"kind": "latest_flown"}``,
+    ``{"kind": "id", "id": n}``, ``{"kind": "time", "time": ISO, "tolerance_seconds": s}``.
+
+    Accepts those dicts or the strings ``latest``, ``latest-flown``, a log id and
+    a UTC time (ISO 8601 or ``YYYY-MM-DD_HH-MM-SSZ[.ulg]``). Raises ValueError.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("px4_logs must be a list of PX4 log selectors")
+    selectors = []
+    for item in raw:
+        if isinstance(item, str):
+            text = item.strip()
+            if text.replace("-", "_") in ("latest", "latest_flown"):
+                item = {"kind": text.replace("-", "_")}
+            elif text.isdigit():
+                item = {"kind": "id", "id": int(text)}
+            else:
+                item = {"kind": "time", "time": text}
+        if not isinstance(item, dict):
+            raise ValueError(f"not a PX4 log selector: {item!r}")
+        kind = str(item.get("kind") or "").replace("-", "_")
+        if kind in ("latest", "latest_flown"):
+            selector: dict = {"kind": kind}
+        elif kind == "id":
+            try:
+                log_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                raise ValueError(f"a PX4 log id must be a number, not {item.get('id')!r}") from None
+            if log_id < 0:
+                raise ValueError(f"a PX4 log id is not negative: {log_id}")
+            selector = {"kind": "id", "id": log_id}
+        elif kind == "time":
+            when = _iso_time(item.get("time"))
+            if when is None:
+                raise ValueError(f"not a UTC time: {item.get('time')!r} (YYYY-MM-DDTHH:MM:SSZ)")
+            try:
+                tolerance = float(item.get("tolerance_seconds", TIME_TOLERANCE_SECONDS))
+            except (TypeError, ValueError):
+                raise ValueError(f"not a tolerance in seconds: {item.get('tolerance_seconds')!r}") from None
+            if not 0 <= tolerance <= 7 * 24 * 3600:
+                raise ValueError(f"the tolerance must be between 0 s and a week, not {tolerance:g} s")
+            selector = {"kind": "time", "time": when, "tolerance_seconds": tolerance}
+        else:
+            raise ValueError(f"not a PX4 log selector: {item!r} (latest, latest-flown, <id> or <UTC time>)")
+        if selector not in selectors:
+            selectors.append(selector)
+    return selectors
+
+
+def selector_label(selector: dict) -> str:
+    kind = selector.get("kind")
+    if kind == "id":
+        return f"id {selector.get('id')}"
+    if kind == "time":
+        return f"time {selector.get('time')}"
+    return str(kind or "?").replace("_", "-")
+
+
+def _describe_entry(entry: Px4LogEntry) -> str:
+    return f"id {entry.id} ({entry.listed_iso or 'undated'}, {entry.size / 1e6:.1f} MB)"
+
+
+def select_entry(selector: dict, closed: Iterable[Px4LogEntry], listed: Iterable[Px4LogEntry]) -> Px4LogEntry:
+    """The closed log a ``latest``, ``id`` or ``time`` selector names; Px4LogSelectionError otherwise."""
+    closed = sorted(closed, key=chronological)
+    listed = list(listed)
+    label = selector_label(selector)
+    kind = selector.get("kind")
+    if kind == "latest":
+        if not closed:
+            raise Px4LogSelectionError("--px4-log latest: PX4 lists no closed log")
+        return closed[-1]
+    if kind == "id":
+        matches = [entry for entry in listed if entry.id == selector.get("id")]
+        if not matches:
+            ids = sorted(entry.id for entry in listed)
+            raise Px4LogSelectionError(
+                f"--px4-log {label}: PX4 lists no log with that id"
+                + (f" (ids {ids[0]} to {ids[-1]}; 'iii flight-data px4-logs' lists them)" if ids else " (PX4 lists no log)"))
+        entry = matches[0]
+        if entry not in closed:
+            raise Px4LogSelectionError(f"--px4-log {label}: PX4 is still writing that log (it closes at the next disarm)")
+        return entry
+    if kind == "time":
+        target = parse_iso8601(selector.get("time"))
+        tolerance = float(selector.get("tolerance_seconds", TIME_TOLERANCE_SECONDS))
+        dated = [(abs((entry.when - target).total_seconds()), entry) for entry in closed if entry.when is not None]
+        dated.sort(key=lambda item: (item[0], -item[1].id))
+        within = [(distance, entry) for distance, entry in dated if distance <= tolerance]
+        if not within:
+            nearest = f"; the nearest closed at {dated[0][1].listed_iso} ({dated[0][0]:.0f} s off)" if dated else ""
+            raise Px4LogSelectionError(
+                f"--px4-log {label}: no PX4 log closed within {tolerance:g} s of it{nearest}")
+        if len(within) == 1 or (within[0][0] <= EXACT_SECONDS < within[1][0]):
+            return within[0][1]
+        raise Px4LogSelectionError(
+            f"--px4-log {label} is ambiguous: {len(within)} PX4 logs closed within {tolerance:g} s of it ("
+            + ", ".join(f"{_describe_entry(entry)}, {distance:.0f} s off" for distance, entry in within)
+            + "); name one by id ('iii flight-data px4-logs' lists them)")
+    raise Px4LogSelectionError(f"--px4-log {label}: not a selector this daemon knows")
 
 
 def _append_ledger(profile_root: Path, row: dict) -> None:
@@ -639,12 +951,23 @@ class _Interrupted(Exception):
         self.reason = reason
 
 
+class _Stop(Exception):
+    """The download request has ended (its state says why)."""
+
+    def __init__(self, reason: str, *, interrupted: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.interrupted = interrupted
+
+
 @dataclass(frozen=True)
 class _Target:
     path: Path
     flight_id: str | None
     # The flight's px4_logs entry (its listed name) while on PX4.
     listed_as: str | None = None
+    # A log of no flight: ``<profile>/px4-only/<listed time>Z.ulg``, kept under its listed name.
+    px4_only: bool = False
 
     @property
     def file(self) -> str:
@@ -675,6 +998,9 @@ def _describe(exc: BaseException) -> str:
 
 class NoArmingLock:
     """No arming check to hold PX4 from arming: every download is refused."""
+
+    def ready(self) -> str | None:
+        return "no arming lock is wired into the system daemon"
 
     def engage(self) -> str | None:
         return "no arming lock is wired into the system daemon"
@@ -721,6 +1047,8 @@ class Px4LogDownloader:
         drain_stall_s: float = DRAIN_STALL_SECONDS,
         min_download_rate_bps: float = MIN_DOWNLOAD_RATE_BPS,
         download_timeout_margin_s: float = DOWNLOAD_TIMEOUT_MARGIN_SECONDS,
+        latest_flown_max_candidates: int = LATEST_FLOWN_MAX_CANDIDATES,
+        flown: Callable[[Path], bool | None] | None = None,
     ):
         self._link = link
         self._profile_root = profile_root
@@ -742,6 +1070,8 @@ class Px4LogDownloader:
         self._drain_stall = drain_stall_s
         self._min_rate = min_download_rate_bps
         self._timeout_margin = download_timeout_margin_s
+        self._latest_flown_max = max(1, int(latest_flown_max_candidates))
+        self._flown = flown if flown is not None else ulog_flown
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -779,6 +1109,8 @@ class Px4LogDownloader:
         # The last listing (listed, still on PX4, newly noted): an SD card retry
         # judges PX4's rotation on it.
         self._last_listing: tuple[list, list, int] | None = None
+        # The last listing's closed logs (name and size held still).
+        self._last_closed: set[Px4LogEntry] = set()
         self._drains: list[_Drain] = []
 
     # -- lifecycle ---------------------------------------------------------------
@@ -829,48 +1161,80 @@ class Px4LogDownloader:
         self._wake.set()
         return True
 
-    def request_download(self, flight_ids: Sequence[str]) -> dict:
-        """Download the logs still on PX4 of ``flight_ids`` (in that order).
+    def request_download(
+        self, flight_ids: Sequence[str], px4_logs: Sequence[Any] | None = None, *, list_logs: bool = False,
+    ) -> dict:
+        """Download the logs still on PX4 of ``flight_ids`` (in that order) and the logs ``px4_logs`` names.
 
-        Returns ``{"ok": True, "request": {...}}`` or ``{"ok": False, "code",
-        "error"}`` at once; the worker reports progress in ``status()
-        ['request']``.
+        ``px4_logs``: selectors (``parse_selectors``) naming PX4 logs, also of
+        no flight. ``list_logs``: only list PX4's logs into the request
+        (``listed``); nothing is downloaded. Returns ``{"ok": True, "request":
+        {...}}`` or ``{"ok": False, "code", "error"}`` at once; the worker
+        reports progress in ``status()['request']``.
         """
         flight_ids = [str(flight_id) for flight_id in flight_ids if flight_id]
+        kind = "list" if list_logs else "download"
         if not self.enabled:
             return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED, "error": "PX4 log downloads are disabled"}
-        if not flight_ids:
+        try:
+            selectors = [] if list_logs else parse_selectors(px4_logs)
+        except ValueError as exc:
+            return {"ok": False, "code": PX4_LOG_SELECTION_FAILED, "error": str(exc)}
+        if kind == "download" and not flight_ids and not selectors:
             return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED, "error": "no flight to download PX4 logs for"}
         with self._lock:
             running = self._request if self._request and self._request["state"] in ("queued", "running") else None
         if running is not None:
-            if running["flights"] == flight_ids:
+            if (running.get("kind", "download") == kind and running["flights"] == flight_ids
+                    and (running.get("px4_logs") or []) == selectors):
                 return {"ok": True, "request": dict(running), "already_running": True}
+            what = ("a listing of PX4's logs" if running.get("kind") == "list" else
+                    "flights " + ", ".join(running["flights"]) if running["flights"] else
+                    "PX4 logs " + ", ".join(selector_label(item) for item in running.get("px4_logs") or []))
             return {
                 "ok": False,
                 "code": PX4_LOG_DOWNLOAD_BUSY,
-                "error": f"another PX4 log download is running (request {running['id']}, flights "
-                f"{', '.join(running['flights'])}); wait for it ('iii flight-data status')",
+                "error": f"another PX4 log download is running (request {running['id']}, {what}); "
+                "wait for it ('iii flight-data status')",
                 "request": dict(running),
             }
-        refusal = self._refusal()
+        if list_logs:
+            closed = self._closed_state()
+            refusal = None if closed is None else closed[1]
+            code = PX4_LOG_DOWNLOAD_REFUSED
+        else:
+            refusal, code = self._refusal(), PX4_LOG_DOWNLOAD_REFUSED
+            if refusal is None:
+                # No download may start without the arming lock: refused at once
+                # when III's PX4 arming check does not run (III not booted and started).
+                try:
+                    refusal = getattr(self._arming_lock, "ready", lambda: None)()
+                except Exception as exc:
+                    refusal = f"the arming lock could not be checked: {exc}"
+                code = PX4_LOG_ARMING_CHECK_NOT_RUNNING
         if refusal is not None:
-            return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED, "error": refusal}
+            return {"ok": False, "code": code, "error": refusal}
         request = {
             "id": f"{int(self._clock())}-{next(self._request_ids)}",
+            "kind": kind,
             "flights": flight_ids,
+            "px4_logs": selectors,
+            "profile": self._root().name,
             "state": "queued",
             "detail": "queued",
             "files": [],
             "done": 0,
             "total": None,
             "error": None,
+            "code": None,
             # True when it ended before pulling anything because the vehicle
             # or the arming lock forbade downloads (as an up-front refusal).
             "refused": False,
             "started_at": self._now_iso(),
             "finished_at": None,
         }
+        if list_logs:
+            request["listed"] = None
         with self._lock:
             self._request = request
         self._wake.set()
@@ -918,8 +1282,11 @@ class Px4LogDownloader:
             request = dict(self._request) if self._request else None
             if request is not None:
                 request["files"] = [dict(item) for item in request.get("files") or []]
+                if request.get("listed") is not None:
+                    request["listed"] = [dict(item) for item in request["listed"]]
+            # A listing request downloads nothing: it blocks nothing either.
             blocking = self._lock_engaged or bool(self._drains) or bool(
-                request and request["state"] in ("queued", "running")
+                request and request["state"] in ("queued", "running") and request.get("kind") != "list"
             )
             status = {
                 "state": self._state,
@@ -984,15 +1351,19 @@ class Px4LogDownloader:
             if self._request is not None:
                 self._request.update(changes)
 
-    def _finish_request(self, state: str, detail: str, error: str | None = None, *, refused: bool = False) -> None:
+    def _finish_request(self, state: str, detail: str, error: str | None = None, *, refused: bool = False,
+                        code: str | None = None) -> None:
         with self._lock:
             request = self._request
             if request is None or request["state"] not in ("queued", "running"):
                 return
-            if refused and any(item.get("state") == "pulled" for item in request.get("files") or []):
+            if refused and any(item.get("state") == "pulled" and not item.get("already")
+                               for item in request.get("files") or []):
                 refused = False  # stopped part-way: some logs were pulled
             request.update(state=state, detail=detail, error=error, refused=refused,
                            finished_at=self._now_iso())
+            if code is not None:
+                request["code"] = code
 
     def _release_lock(self, *, wait: bool = True) -> None:
         with self._lock:
@@ -1118,7 +1489,10 @@ class Px4LogDownloader:
             self._set(closed[0], closed[1])
             return
         if request is not None:
-            self._download_request(request)
+            if request.get("kind") == "list":
+                self._list_request(request)
+            else:
+                self._download_request(request)
             self._release_lock_when_idle()
             return
         self._release_lock_when_idle()
@@ -1339,6 +1713,13 @@ class Px4LogDownloader:
             fsync_directory(path.parent)
             _append_ledger(root, {"file": key[0], "size": key[1], "removed": True, "at": self._now_iso(),
                                   "reason": "torn"})
+            if path.parent == px4_only_dir(root):
+                # A log of no flight: PX4 still has it; a pull names it again.
+                print(f"[px4_logs] {PX4_ONLY_DIRECTORY}/{path.name} was torn ({found_size} of {key[1]} bytes); "
+                      "deleted", flush=True)
+                self._emit("px4_log_torn", None, {"file": path.name, "size": key[1], "found_size": found_size,
+                                                  "listed_as": key[0], "px4_only": True})
+                continue
             px4_dir = next((p for p in path.parents if p.name == PX4_DIRECTORY), path.parent)
             flight_dir = px4_dir.parent
             flight_id = None if flight_dir.name == UNKNOWN_DIRECTORY else flight_dir.name
@@ -1394,6 +1775,7 @@ class Px4LogDownloader:
         )
         listed_list = list(listed)
         self._last_listing = (listed_list, still, new)
+        self._last_closed = set(closed)
         with self._lock:
             self._summary = {
                 "pending_count": len(still),
@@ -1459,10 +1841,14 @@ class Px4LogDownloader:
             self._finish_request("failed", "listing PX4's logs failed", f"listing PX4's logs failed: {exc}")
             self._set("idle", f"listing PX4's logs failed: {exc}")
             return
+        closed = {entry: listed.get(entry) for entry in self._last_closed if entry in listed}
         by_key = {(entry.file_name, entry.size): (entry, raw) for entry, raw in listed.items()}
-        spans = {span.id: span for span in flight_spans(self._flights())}
-        targets: list[tuple[Px4LogEntry, Any, _Target]] = []
+        span_list = flight_spans(self._flights())
+        spans = {span.id: span for span in span_list}
+        # (entry, raw, target) by request file index; queued in this order.
+        planned: list[tuple[int, Px4LogEntry, Any, _Target]] = []
         files: list[dict] = []
+        seen: set[tuple[str, int]] = set()
         for flight_id in request["flights"]:
             span = spans.get(flight_id)
             if span is None:
@@ -1473,42 +1859,51 @@ class Px4LogDownloader:
                     continue  # the listing marked it missing
                 px4_entry, raw = by_key[key]
                 target = _Target(span.path / PX4_DIRECTORY / px4_entry.relative_path, span.id, listed_as=key[0])
-                targets.append((px4_entry, raw, target))
+                planned.append((len(files), px4_entry, raw, target))
                 files.append({"flight_id": span.id, "file": key[0], "size": key[1], "state": "queued"})
-        self._update_request(files=files, total=len(files), done=0)
-        if not targets:
-            self._finish_request("done", "nothing on PX4 to download for these flights")
+                seen.add(key)
+        # The logs named by selector (latest-flown is walked after the others).
+        walks = []
+        try:
+            for selector in request.get("px4_logs") or []:
+                if selector["kind"] == "latest_flown":
+                    walks.append(selector)
+                    continue
+                entry = select_entry(selector, closed, listed)
+                key = (entry.file_name, entry.size)
+                if key in seen:
+                    for item in files:
+                        if (item["file"], item["size"]) == key:
+                            item.setdefault("selector", selector_label(selector))
+                    continue
+                seen.add(key)
+                item, target = self._plan(entry, span_list, selector_label(selector))
+                if target is not None:
+                    planned.append((len(files), entry, listed[entry], target))
+                files.append(item)
+        except Px4LogSelectionError as exc:
+            self._update_request(files=files, total=len(files), done=0)
+            self._finish_request("failed", str(exc), str(exc), refused=True, code=PX4_LOG_SELECTION_FAILED)
+            self._set("idle", self._idle_detail())
             return
-        if not self._engage_lock():
+        self._update_request(files=files, total=len(files), done=sum(
+            1 for item in files if item["state"] in ("pulled", "failed")))
+        if not planned and not walks:
+            if files:
+                self._finish_request("done", "nothing to download: the named PX4 log(s) are on the host already")
+                self._finish_failed_items()
+            else:
+                self._finish_request("done", "nothing on PX4 to download for these flights")
             return
-        for index, (entry, raw, target) in enumerate(targets):
-            refusal = None
-            try:
-                refusal = self._vehicle_refusal()
-            except Exception as exc:
-                refusal = f"the vehicle state could not be read: {exc}"
-            if not refusal:
-                refusal = self._arming_lock.held()
-                if refusal:
-                    refusal = f"III's PX4 arming check stopped confirming ({refusal})"
-            if refusal:
-                self._mark_file(index, "on_px4", refusal)
-                self._finish_request("failed", refusal, f"stopped: {refusal}; the rest stays on PX4", refused=True)
-                return
-            self._mark_file(index, "downloading")
-            self._update_request(detail=f"downloading {target.file} of flight {target.flight_id}")
-            try:
-                final = self._download(entry, raw, target)
-            except _Interrupted as interrupted:
-                self._mark_file(index, "on_px4", f"cancelled: {interrupted.reason}")
-                self._finish_request("failed", interrupted.reason, f"stopped: {interrupted.reason}", refused=True)
-                self._set("idle", interrupted.reason)
-                return
-            except Exception as exc:
-                self._fail(f"downloading PX4 log {target.file} failed: {exc}")
-                self._mark_file(index, "failed", str(exc))
-                continue
-            self._mark_file(index, "pulled", file=final)
+        try:
+            for index, entry, raw, target in planned:
+                self._fetch(index, entry, raw, target)
+            for selector in walks:
+                self._walk_latest_flown(selector, closed, span_list, listed)
+        except _Stop as stop:
+            if stop.interrupted:
+                self._set("idle", stop.reason)
+            return
         if not self._drains:
             # Arming is allowed again before the request reports its end: a
             # client that sees it finished (``iii flight-data pull`` ends) may
@@ -1519,11 +1914,203 @@ class Px4LogDownloader:
         failed = [item for item in request_files if item.get("state") != "pulled"]
         if failed:
             self._finish_request("failed", f"{len(failed)} of {len(request_files)} PX4 log(s) failed",
-                                 "; ".join(f"{item['file']}: {item.get('error')}" for item in failed))
+                                 "; ".join(f"{item.get('file') or item.get('selector')}: {item.get('error')}"
+                                           for item in failed))
         else:
-            self._finish_request("done", f"{len(request_files)} PX4 log(s) pulled")
+            fetched = sum(1 for item in request_files if not item.get("already"))
+            detail = f"{fetched} PX4 log(s) pulled"
+            if fetched < len(request_files):
+                detail += f", {len(request_files) - fetched} on the host already"
+            self._finish_request("done", detail)
         self._refresh_summary()
         self._set("idle", self._idle_detail())
+
+    def _finish_failed_items(self) -> None:
+        """A request that downloaded nothing still fails when one of its logs could not be named."""
+        with self._lock:
+            request = self._request
+            failed = [item for item in (request or {}).get("files") or [] if item.get("state") == "failed"]
+            if request is not None and failed:
+                request.update(state="failed", error="; ".join(
+                    f"{item.get('file') or item.get('selector')}: {item.get('error')}" for item in failed))
+
+    def _plan(self, entry: Px4LogEntry, spans: list[_Span], selector: str) -> tuple[dict, _Target | None]:
+        """The request item for a named PX4 log and where to download it (None: nothing to download)."""
+        root = self._root()
+        span = assign_flight(entry, spans)
+        item: dict[str, Any] = {
+            "flight_id": span.id if span is not None else None, "file": entry.file_name, "size": entry.size,
+            "id": entry.id, "listed": entry.listed_iso, "selector": selector, "px4_only": span is None,
+            "state": "queued",
+        }
+        if span is not None and span.end is None:
+            item.update(state="failed", error=f"it ends in the open flight {span.id}; it is pulled once that "
+                                              "flight has closed")
+            return item, None
+        here = self._on_host(entry, span)
+        if here is not None:
+            item.update(state="pulled", already=True, pulled_as=here[0])
+            return item, None
+        if span is not None:
+            return item, _Target(span.path / PX4_DIRECTORY / entry.relative_path, span.id, listed_as=entry.file_name)
+        return item, _Target(px4_only_dir(root) / entry.file_name, None, px4_only=True)
+
+    def _on_host(self, entry: Px4LogEntry, span: _Span | None) -> tuple[str, Path] | None:
+        """Where the host has a PX4 log at PX4's size: (name relative to its folder, path); None if not."""
+        candidates: list[tuple[str, Path]] = []
+        if span is not None:
+            for row in _ledger_rows(self._root()):
+                if (row["file"], row["size"]) == (entry.file_name, entry.size) and not row["px4_only"]:
+                    candidates.append((row["staged_as"], span.path / PX4_DIRECTORY / row["staged_as"]))
+        else:
+            candidates.append((entry.file_name, px4_only_dir(self._root()) / entry.file_name))
+        for name, path in candidates:
+            try:
+                if path.stat().st_size == entry.size:
+                    return name, path
+            except OSError:
+                continue
+        return None
+
+    def _add_file(self, item: dict) -> int:
+        with self._lock:
+            request = self._request
+            if request is None:
+                return -1
+            request["files"].append(item)
+            request["total"] = len(request["files"])
+            request["done"] = sum(1 for entry in request["files"] if entry["state"] in ("pulled", "failed"))
+            return len(request["files"]) - 1
+
+    def _fetch(self, index: int, entry: Px4LogEntry, raw: Any, target: _Target) -> str | None:
+        """Download one planned log under the arming lock; its pulled name, None when it failed.
+
+        Raises ``_Stop`` once the request has ended (refused, interrupted).
+        """
+        if not self._engage_lock():
+            raise _Stop("the arming lock was not confirmed")
+        refusal = None
+        try:
+            refusal = self._vehicle_refusal()
+        except Exception as exc:
+            refusal = f"the vehicle state could not be read: {exc}"
+        if not refusal:
+            refusal = self._arming_lock.held()
+            if refusal:
+                refusal = f"III's PX4 arming check stopped confirming ({refusal})"
+        if refusal:
+            self._mark_file(index, "on_px4", refusal)
+            self._finish_request("failed", refusal, f"stopped: {refusal}; the rest stays on PX4", refused=True)
+            raise _Stop(refusal)
+        self._mark_file(index, "downloading")
+        where = f"flight {target.flight_id}" if target.flight_id else PX4_ONLY_DIRECTORY
+        self._update_request(detail=f"downloading {target.file} into {where}")
+        try:
+            final = self._download(entry, raw, target)
+        except _Interrupted as interrupted:
+            self._mark_file(index, "on_px4", f"cancelled: {interrupted.reason}")
+            self._finish_request("failed", interrupted.reason, f"stopped: {interrupted.reason}", refused=True)
+            raise _Stop(interrupted.reason, interrupted=True) from interrupted
+        except Exception as exc:
+            self._fail(f"downloading PX4 log {target.file} failed: {exc}")
+            self._mark_file(index, "failed", str(exc))
+            return None
+        self._mark_file(index, "pulled", file=final)
+        return final
+
+    def _walk_latest_flown(self, selector: dict, closed: dict, spans: list[_Span], listed: dict) -> None:
+        """Walk back from the newest closed log; the first that holds a flight is ``latest-flown``.
+
+        Each candidate is downloaded (or read where the host has it) and
+        checked (``ulog_flown``); at most ``latest_flown_max_candidates``.
+        """
+        label = selector_label(selector)
+        candidates = []
+        for entry in sorted(closed, key=chronological, reverse=True):
+            span = assign_flight(entry, spans)
+            if span is None or span.end is not None:  # the open flight's logs wait for it to close
+                candidates.append(entry)
+        for entry in candidates[:self._latest_flown_max]:
+            item, target = self._plan(entry, spans, f"{label} candidate")
+            with self._lock:
+                existing = next((i for i, known in enumerate((self._request or {}).get("files") or [])
+                                 if (known.get("file"), known.get("size")) == (entry.file_name, entry.size)), None)
+            index = existing if existing is not None else self._add_file(item)
+            if target is not None and (existing is None or self._file_state(index) != "pulled"):
+                self._update_request(detail=f"{label}: is {entry.file_name} flown?")
+                if self._fetch(index, entry, listed.get(entry), target) is None:
+                    continue
+            path = self._pulled_path(entry, spans)
+            verdict = self._flown(path) if path is not None else None
+            with self._lock:
+                request = self._request
+                if request is not None and 0 <= index < len(request["files"]):
+                    request["files"][index]["flown"] = verdict
+                    if verdict:
+                        request["files"][index]["selector"] = label
+            if verdict:
+                return
+        tried = min(len(candidates), self._latest_flown_max)
+        error = (f"none of the newest {tried} closed PX4 log(s) holds a flight (PX4's land detector never "
+                 "left landed); name the log by id or time ('iii flight-data px4-logs' lists them)"
+                 if tried else "PX4 lists no closed log outside the open flight")
+        self._add_file({"flight_id": None, "file": None, "size": None, "selector": label, "state": "failed",
+                        "error": error})
+
+    def _file_state(self, index: int) -> str | None:
+        with self._lock:
+            files = (self._request or {}).get("files") or []
+            return files[index].get("state") if 0 <= index < len(files) else None
+
+    def _pulled_path(self, entry: Px4LogEntry, spans: list[_Span]) -> Path | None:
+        here = self._on_host(entry, assign_flight(entry, spans))
+        return here[1] if here is not None else None
+
+    def _list_request(self, request: dict) -> None:
+        """List PX4's logs into the request (``iii flight-data px4-logs``); nothing is downloaded."""
+        self._update_request(state="running", detail="listing PX4's logs")
+        try:
+            listed = self._listing_job("iii flight-data px4-logs")
+        except _Interrupted as interrupted:
+            self._finish_request("failed", interrupted.reason, f"not listed: {interrupted.reason}", refused=True)
+            self._set("idle", interrupted.reason)
+            return
+        except Exception as exc:
+            self._fail(f"listing PX4's logs failed: {exc}")
+            self._finish_request("failed", "listing PX4's logs failed", f"listing PX4's logs failed: {exc}")
+            self._set("idle", f"listing PX4's logs failed: {exc}")
+            return
+        rows = self._describe_listing(listed, self._last_closed, flight_spans(self._flights()))
+        self._update_request(listed=rows, total=len(rows), done=len(rows))
+        self._finish_request("done", f"{len(rows)} PX4 log(s) listed")
+        self._set("idle", self._idle_detail())
+
+    def _describe_listing(self, listed: Iterable[Px4LogEntry], closed: set, spans: list[_Span]) -> list[dict]:
+        """Every listed log, newest first: id, time, size, its flight (or none), where the host has it."""
+        root = self._root()
+        states: dict[tuple[str, int], str] = {}
+        for span in spans:
+            for entry in flight_px4_logs(span.path):
+                key = _entry_key(entry)
+                if key is not None:
+                    states[key] = str(entry.get("state") or "")
+        rows = []
+        for entry in sorted(listed, key=chronological, reverse=True):
+            span = assign_flight(entry, spans)
+            here = self._on_host(entry, span)
+            host_path = None
+            if here is not None:
+                try:
+                    host_path = str(here[1].relative_to(root))
+                except ValueError:
+                    host_path = None
+            rows.append({
+                "id": entry.id, "file": entry.file_name, "size": entry.size, "listed": entry.listed_iso,
+                "closed": entry in closed, "flight_id": span.id if span is not None else None,
+                "flight_open": bool(span is not None and span.end is None),
+                "flight_state": states.get((entry.file_name, entry.size)), "on_host": host_path,
+            })
+        return rows
 
     def _refresh_summary(self) -> None:
         """The pending and missing counts from the flights, without listing PX4."""
@@ -1572,7 +2159,8 @@ class Px4LogDownloader:
         if refusal:
             with contextlib.suppress(Exception):
                 self._arming_lock.release(wait=False)
-            self._finish_request("failed", refusal, f"not downloaded: {refusal}", refused=True)
+            self._finish_request("failed", refusal, f"not downloaded: {refusal}", refused=True,
+                                 code=PX4_LOG_ARMING_CHECK_NOT_CONFIRMED)
             self._set("idle", refusal)
             return False
         with self._lock:
@@ -1591,7 +2179,8 @@ class Px4LogDownloader:
             part.unlink()
         self._set(
             "downloading",
-            f"downloading PX4 log {target.file} into {target.flight_id}",
+            f"downloading PX4 log {target.file} into "
+            + (f"flight {target.flight_id}" if target.flight_id else PX4_ONLY_DIRECTORY),
             target=target,
             size=entry.size,
         )
@@ -1654,7 +2243,7 @@ class Px4LogDownloader:
         # PX4 lists a log with its last-written time; it is named by when
         # it was created (that time minus the log's own span).
         final = path
-        if entry.when is not None:
+        if entry.when is not None and not target.px4_only:
             name = created_name(entry, ulog_span_seconds(part))
             final = path.with_name(name)
             counter = 2
@@ -1669,17 +2258,21 @@ class Px4LogDownloader:
         with contextlib.suppress(OSError):
             # Keyed by PX4's listing (name from the listed time), whatever
             # the log was renamed to.
-            _append_ledger(
-                self._root(),
-                {"file": entry.file_name, "size": entry.size, "flight_id": target.flight_id, "at": at,
-                 "staged_as": pulled_file},
-            )
+            row = {"file": entry.file_name, "size": entry.size, "flight_id": target.flight_id, "at": at,
+                   "staged_as": pulled_file}
+            if target.px4_only:
+                row.update(staged_as=f"{PX4_ONLY_DIRECTORY}/{pulled_file}", px4_only=True)
+            _append_ledger(self._root(), row)
         with self._lock:
             self._last_pulled = {"file": pulled_file, "flight_id": target.flight_id, "size_bytes": entry.size,
-                                 "at": at}
+                                 "at": at, **({"px4_only": True} if target.px4_only else {})}
+        print(f"[px4_logs] PX4 log {entry.file_name} (id {entry.id}) pulled into "
+              + (f"flight {target.flight_id}" if target.flight_id else PX4_ONLY_DIRECTORY)
+              + f" as {pulled_file} in {elapsed:.0f} s", flush=True)
         self._emit("px4_log_pulled", target.flight_id, {
             "file": pulled_file, "size": entry.size, "seconds": round(elapsed, 1),
             "downloaded_as": target.listed_as or target.file,
+            **({"px4_only": True} if target.px4_only else {}),
         })
         return pulled_file
 

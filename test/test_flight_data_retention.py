@@ -172,3 +172,30 @@ def test_sim_free_space_never_deletes_but_the_budget_does(tmp_path):
                                keep_unpulled=keep_unpulled, free_space_floor=free_space_floor,
                                disk_usage=_usage(10))
     assert result.deleted == ["2026-12-01_10-00-00Z"] and not result.over_budget
+
+
+def test_px4_logs_of_no_flight_count_as_unpulled_until_the_pull_notes_each(tmp_path):
+    only = tmp_path / "px4-only"
+    only.mkdir()
+    (only / "2026-12-04_14-06-04Z.ulg").write_bytes(b"x" * 100)
+    (only / "2026-12-04_14-38-54Z.ulg").write_bytes(b"x" * 100)
+    (only / "2026-12-04_14-50-10Z.ulg.part").write_bytes(b"x" * 10)  # still downloading
+    _flight(tmp_path, "2026-12-04_15-00-00Z", 100)
+    assert retention.profile_usage(tmp_path) == 300
+
+    result = retention.enforce(tmp_path, open_flight_id=None, max_bytes=0, min_free_bytes=0,
+                               disk_usage=_usage(10**12))
+    assert result.deleted == []
+    assert result.kept_unpulled == ["px4-only/2026-12-04_14-06-04Z.ulg", "px4-only/2026-12-04_14-38-54Z.ulg",
+                                    "2026-12-04_15-00-00Z"]
+
+    # The pull noted one log; the other was noted at another size (changed since): kept.
+    (only / ".pulled.json").write_text(json.dumps({"files": [["2026-12-04_14-06-04Z.ulg", 100],
+                                                             ["2026-12-04_14-38-54Z.ulg", 99]]}))
+    assert retention.px4_only_log_pulled(tmp_path, only / "2026-12-04_14-06-04Z.ulg")
+    assert not retention.px4_only_log_pulled(tmp_path, only / "2026-12-04_14-38-54Z.ulg")
+    result = retention.enforce(tmp_path, open_flight_id=None, max_bytes=0, min_free_bytes=0,
+                               disk_usage=_usage(10**12))
+    assert result.deleted == ["px4-only/2026-12-04_14-06-04Z.ulg"]
+    assert result.kept_unpulled == ["px4-only/2026-12-04_14-38-54Z.ulg", "2026-12-04_15-00-00Z"]
+    assert (only / "2026-12-04_14-50-10Z.ulg.part").exists() and (only / ".pulled.json").exists()

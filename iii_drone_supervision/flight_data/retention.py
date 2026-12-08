@@ -4,13 +4,17 @@ Whole flights go, oldest first, while the profile's flight data exceeds
 ``max_bytes`` or the file system's free space is below ``min_free_bytes``;
 never the open flight. PX4 logs no flight claims (``unknown/px4/*.ulg``)
 count towards the total and go in the same oldest-first order (``.part``
-downloads in progress stay). Emptied date folders are removed.
+downloads in progress stay), and so do the PX4 logs of no flight pulled on
+request (``px4-only/*.ulg``, ``iii flight-data pull --px4-log``). Emptied
+date folders are removed.
 
 On the aircraft profiles (every profile but ``sim``) a flight that has not
 been pulled is never deleted: ``iii flight-data pull`` writes ``.pulled.json``
 (the pulled files and their sizes) into a flight once its copy matches the
 host's, and a flight counts as pulled while its files still match that list
-(``unknown/.pulled.json`` for the unclaimed PX4 logs). Flights retention
+(``unknown/.pulled.json`` for the unclaimed PX4 logs, ``px4-only/.pulled.json``
+for the PX4 logs of no flight: one log counts as pulled while the note lists
+it at its size). Flights retention
 would delete but keeps unpulled are reported (``Retention.kept_unpulled``);
 the controller turns them into a storage warning. In ``sim`` (a workstation,
 nothing to pull) only the size cap applies: free space never deletes a
@@ -30,7 +34,8 @@ API:
   keep_unpulled=True, free_space_floor=True, disk_usage=shutil.disk_usage) -> Retention``.
 - ``flight_files(path) -> dict[str, int]``: a flight's files (``.part`` downloads and
   the marker left out), as the pull compares them.
-- ``is_pulled(path) -> bool``; ``unknown_log_pulled(profile_root, log) -> bool``.
+- ``is_pulled(path) -> bool``; ``unknown_log_pulled(profile_root, log) -> bool``;
+  ``px4_only_log_pulled(profile_root, log) -> bool``.
 - ``profile_usage(profile_root) -> int``: bytes of the profile's flights and
   unclaimed PX4 logs.
 """
@@ -129,17 +134,26 @@ def is_pulled(path: Path) -> bool:
     return pulled is not None and pulled == flight_files(path)
 
 
-def unknown_log_pulled(profile_root: Path, log: Path) -> bool:
-    """An unclaimed PX4 log was pulled with ``<profile>/unknown`` as it is now."""
-    unknown = Path(profile_root) / layout.UNKNOWN_DIRECTORY
-    pulled = _pulled_files(unknown)
+def _log_pulled(directory: Path, log: Path) -> bool:
+    """``directory/.pulled.json`` lists ``log`` at its size."""
+    pulled = _pulled_files(directory)
     if pulled is None:
         return False
     try:
         size = os.lstat(log).st_size
     except OSError:
         return False
-    return pulled.get(os.path.relpath(log, unknown)) == size
+    return pulled.get(os.path.relpath(log, directory)) == size
+
+
+def unknown_log_pulled(profile_root: Path, log: Path) -> bool:
+    """An unclaimed PX4 log was pulled with ``<profile>/unknown`` as it is now."""
+    return _log_pulled(Path(profile_root) / layout.UNKNOWN_DIRECTORY, log)
+
+
+def px4_only_log_pulled(profile_root: Path, log: Path) -> bool:
+    """A PX4 log of no flight (``<profile>/px4-only``) was pulled at its present size."""
+    return _log_pulled(layout.px4_only_dir(profile_root), log)
 
 
 def _size(path: Path) -> int:
@@ -158,15 +172,15 @@ def _size(path: Path) -> int:
     return size
 
 
-def _unknown_px4_logs(profile_root: Path) -> list[tuple[datetime, str, Path]]:
-    directory = layout.unknown_px4_dir(profile_root)
+def _loose_px4_logs(directory: Path, prefix: str) -> list[tuple[datetime, str, Path]]:
+    """The PX4 logs directly in ``directory`` (not in a flight), dated by their name."""
     found = []
     try:
         entries = list(directory.iterdir())
     except OSError:
         return []
     for entry in entries:
-        if not entry.is_file() or entry.name.endswith(".part"):
+        if not entry.is_file() or entry.name.endswith(PARTIAL_SUFFIXES) or entry.name.startswith(PULLED_MARKER):
             continue
         start = layout.flight_id_start(entry.name.split(".", 1)[0])
         if start is None:
@@ -174,8 +188,17 @@ def _unknown_px4_logs(profile_root: Path) -> list[tuple[datetime, str, Path]]:
                 start = datetime.fromtimestamp(entry.stat().st_mtime, timezone.utc)
             except OSError:
                 continue
-        found.append((start, f"{layout.UNKNOWN_DIRECTORY}/{layout.PX4_DIRECTORY}/{entry.name}", entry))
+        found.append((start, f"{prefix}/{entry.name}", entry))
     return found
+
+
+def _unknown_px4_logs(profile_root: Path) -> list[tuple[datetime, str, Path]]:
+    return _loose_px4_logs(layout.unknown_px4_dir(profile_root),
+                           f"{layout.UNKNOWN_DIRECTORY}/{layout.PX4_DIRECTORY}")
+
+
+def _px4_only_logs(profile_root: Path) -> list[tuple[datetime, str, Path]]:
+    return _loose_px4_logs(layout.px4_only_dir(profile_root), layout.PX4_ONLY_DIRECTORY)
 
 
 def _candidates(profile_root: Path) -> list[tuple[datetime, str, Path]]:
@@ -185,6 +208,7 @@ def _candidates(profile_root: Path) -> list[tuple[datetime, str, Path]]:
         if start is not None:
             candidates.append((start, folder.name, folder))
     candidates += _unknown_px4_logs(profile_root)
+    candidates += _px4_only_logs(profile_root)
     # Stable: flights keep their clash-suffix order at equal starts.
     return sorted(candidates, key=lambda item: item[0])
 
@@ -233,8 +257,12 @@ def enforce(
         if name == open_flight_id:
             continue
         if keep_unpulled:
-            unknown_log = name.startswith(f"{layout.UNKNOWN_DIRECTORY}/")
-            pulled = unknown_log_pulled(profile_root, path) if unknown_log else is_pulled(path)
+            if name.startswith(f"{layout.UNKNOWN_DIRECTORY}/"):
+                pulled = unknown_log_pulled(profile_root, path)
+            elif name.startswith(f"{layout.PX4_ONLY_DIRECTORY}/"):
+                pulled = px4_only_log_pulled(profile_root, path)
+            else:
+                pulled = is_pulled(path)
             if not pulled:
                 result.kept_unpulled.append(name)
                 result.kept_unpulled_bytes += size

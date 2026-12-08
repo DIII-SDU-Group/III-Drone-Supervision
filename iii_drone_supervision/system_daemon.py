@@ -5,11 +5,17 @@ It also owns flight data (``flight_data.controller``, docs/flight-data.md):
 reply carry the open flight, recording, PX4 link, PX4 logs and storage.
 ``{"command": "flight_data_px4_download", "flights": [<id>, ...]}`` (or
 ``"all": true``) asks the daemon to download those flights' PX4 logs still on
-PX4 (``iii flight-data pull``); it answers at once, refused unless the
-aircraft is disarmed and landed::
+PX4 (``iii flight-data pull``); ``"px4_logs": [<selector>, ...]`` also names
+PX4 logs (``{"kind": "latest" | "latest_flown"}``, ``{"kind": "id", "id": n}``,
+``{"kind": "time", "time": ISO, "tolerance_seconds": s}``), also logs of no
+flight, downloaded into ``<profile>/px4-only``; ``"list": true`` only lists
+PX4's logs into the request (``iii flight-data px4-logs``). It answers at
+once, refused unless the aircraft is disarmed and landed (downloads also
+unless III's PX4 arming check answers PX4, i.e. III is booted and started)::
 
     {"ok": true, "result": {"request": {"id": ..., "state": "queued", ...}}}
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
+    {"ok": false, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "III's PX4 arming check has not ..."}
 
 While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
 ``kill_session`` are refused::
@@ -147,8 +153,17 @@ def _px4_download(flight_data, request: dict) -> dict:
     flights = request.get("flights") or []
     if not isinstance(flights, list):
         return {"ok": False, "error": "flights must be a list of flight ids"}
+    px4_logs = request.get("px4_logs") or []
+    if not isinstance(px4_logs, list):
+        return {"ok": False, "error": "px4_logs must be a list of PX4 log selectors"}
+    options = {}
+    if px4_logs:
+        options["px4_logs"] = px4_logs
+    if request.get("list"):
+        options["list_logs"] = True
     try:
-        reply = flight_data.request_px4_download([str(f) for f in flights], all_flights=bool(request.get("all")))
+        reply = flight_data.request_px4_download([str(f) for f in flights], all_flights=bool(request.get("all")),
+                                                 **options)
     except Exception as exc:  # never fail the daemon
         return {"ok": False, "error": f"the PX4 log download request failed: {exc}"}
     if not reply.get("ok"):

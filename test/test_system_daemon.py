@@ -163,10 +163,12 @@ def test_daemon_refuses_gated_commands_while_the_newest_px4_log_downloads():
 
 def test_daemon_answers_a_px4_log_download_request_at_once():
     class _FlightData:
-        def request_px4_download(self, flights, *, all_flights=False):
+        def request_px4_download(self, flights, *, all_flights=False, **options):
             if all_flights:
                 return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
-            return {"ok": True, "request": {"id": "1", "flights": flights, "state": "queued"}}
+            if options.get("px4_logs"):
+                return {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}
+            return {"ok": True, "request": {"id": "1", "flights": flights, "state": "queued", **options}}
 
         def command_gate(self, command):
             return None
@@ -178,3 +180,9 @@ def test_daemon_answers_a_px4_log_download_request_at_once():
     refused = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download", "all": True},
                                           _FlightData()))
     assert refused == {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
+    listing = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download", "list": True},
+                                          _FlightData()))
+    assert listing["result"]["request"]["list_logs"] is True
+    named = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download",
+                                                         "px4_logs": [{"kind": "latest"}]}, _FlightData()))
+    assert named == {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}

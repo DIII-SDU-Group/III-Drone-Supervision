@@ -6,10 +6,11 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
+import struct
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Sequence
 
 
 class FakeVehicle:
@@ -24,6 +25,8 @@ class FakeVehicle:
         # PX4's clock minus UTC, in seconds.
         self.clock_offset = 0.0
         self.entries: list[SimpleNamespace] = []
+        # Log id -> the bytes a download writes (zeros otherwise).
+        self.contents: dict[int, bytes] = {}
         # Bytes per chunk and seconds per chunk of a download.
         self.chunk = 4096
         self.chunk_seconds = 0.002
@@ -46,9 +49,12 @@ class FakeVehicle:
         self.param_delay_s = 0.1
         self.params_ready = True
 
-    def add_entry(self, id_: int, date: str, size: int) -> SimpleNamespace:
-        entry = SimpleNamespace(id=id_, date=date, size_bytes=size)
+    def add_entry(self, id_: int, date: str, size: int | None = None, content: bytes | None = None) -> SimpleNamespace:
+        """A log PX4 lists; ``content`` (a ULog, ``make_ulog``) is what a download writes."""
+        entry = SimpleNamespace(id=id_, date=date, size_bytes=len(content) if content is not None else size)
         self.entries.append(entry)
+        if content is not None:
+            self.contents[id_] = content
         return entry
 
 
@@ -153,9 +159,14 @@ class _LogFiles:
         vehicle.downloads.append((int(entry.id), path, time.monotonic()))
         state = {"written": 0}
 
+        content = vehicle.contents.get(int(entry.id))
+
         def write_chunk(handle) -> None:
             count = min(vehicle.chunk, size - state["written"])
-            handle.write(b"\0" * count)
+            if content is not None and len(content) == size:
+                handle.write(content[state["written"]:state["written"] + count])
+            else:
+                handle.write(b"\0" * count)
             handle.flush()
             state["written"] += count
 
@@ -247,3 +258,47 @@ class Flight:
     path: Any
     started_at: Any
     ended_at: Any = None
+
+
+# -- ULog files ----------------------------------------------------------------------------
+
+_LAND_DETECTED = ("vehicle_land_detected:uint64_t timestamp;float alt_max;bool freefall;bool ground_contact;"
+                  "bool maybe_landed;bool landed;bool in_ground_effect;bool in_descend;uint8_t[2] _padding0;")
+# A nested type before takeoff_time, as a check of the offsets.
+_STAMP = "stamp:uint32_t seconds;uint32_t nanoseconds;"
+_VEHICLE_STATUS = ("vehicle_status:uint64_t timestamp;stamp armed_at;uint64_t takeoff_time;uint8_t arming_state;"
+                   "uint8_t[7] _padding0;")
+
+
+def _message(kind: bytes, payload: bytes) -> bytes:
+    return struct.pack("<HB", len(payload), kind[0]) + payload
+
+
+def make_ulog(*, landed: Sequence[int] = (1, 1), takeoff_times: Sequence[int] = (0,), padding: int = 0,
+              topics: Sequence[str] = ("vehicle_land_detected", "vehicle_status")) -> bytes:
+    """A small ULog file: ``landed`` samples of vehicle_land_detected, ``takeoff_times`` of vehicle_status.
+
+    ``padding`` adds that many log messages ('L') between the samples (a larger file).
+    """
+    out = bytearray(b"ULog\x01\x12\x35" + bytes([1]) + struct.pack("<Q", 1_000_000))
+    out += _message(b"B", bytes(40))
+    for fmt in (_STAMP, _LAND_DETECTED, _VEHICLE_STATUS):
+        out += _message(b"F", fmt.encode())
+    out += _message(b"I", bytes([len("char[3] ver")]) + b"char[3] ver" + b"v16")
+    ids = {"vehicle_land_detected": 3, "vehicle_status": 7}
+    for name in topics:
+        out += _message(b"A", bytes([0]) + struct.pack("<H", ids[name]) + name.encode())
+    stamp = 1_000_000
+    sync = b"\x2f\x73\x13\x20\x25\x0c\xbb\x12"
+    for index in range(max(len(landed), len(takeoff_times))):
+        stamp += 100_000
+        if "vehicle_land_detected" in topics and index < len(landed):
+            payload = struct.pack("<Qf6B2B", stamp, 0.0, 0, 1, 1, landed[index], 0, 0, 0, 0)
+            out += _message(b"D", struct.pack("<H", 3) + payload)
+        if "vehicle_status" in topics and index < len(takeoff_times):
+            payload = struct.pack("<QIIQB7B", stamp, 1, 2, takeoff_times[index], 2, *([0] * 7))
+            out += _message(b"D", struct.pack("<H", 7) + payload)
+        for _ in range(padding):
+            out += _message(b"L", bytes([ord("6")]) + struct.pack("<Q", stamp) + b"padding line" * 4)
+        out += _message(b"S", sync)
+    return bytes(out)

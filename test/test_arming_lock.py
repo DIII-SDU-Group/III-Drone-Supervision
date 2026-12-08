@@ -86,3 +86,20 @@ def test_release_without_a_refusal_or_without_waiting_returns_at_once():
     started = clock.now
     lock.release(wait=False)
     assert clock.now == started and inputs.published[-1] == 0
+
+
+def test_ready_only_while_the_arming_check_answers_px4():
+    clock = Clock()
+    inputs = FakeInputs(clock, answers=False)
+    lock = make(clock, inputs, held_timeout_s=10.0)
+    # III not booted and started: the mission executor's arming check never answered.
+    refusal = lock.ready()
+    assert "has not answered PX4 since the system daemon started" in refusal
+    assert "'iii system boot', then 'iii system start'" in refusal
+    assert inputs.published == []  # nothing was engaged to find out
+    # It answers PX4 (0: not refusing) every 3 s while it runs.
+    inputs._ack = (0, clock.now)
+    assert lock.ready() is None
+    clock.now += 12.0
+    assert "has not answered PX4 for 12 s" in lock.ready()
+    assert "ROS node is not running" in DownloadArmingLock(lambda: None).ready()

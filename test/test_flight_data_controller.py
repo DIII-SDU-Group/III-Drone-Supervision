@@ -89,8 +89,11 @@ class FakeDownloader:
         self.calls.append(("list_unless_listed", reason))
         return True
 
-    def request_download(self, flight_ids):
-        self.calls.append(("request_download", list(flight_ids)))
+    def request_download(self, flight_ids, px4_logs=None, *, list_logs=False):
+        if px4_logs is None and not list_logs:
+            self.calls.append(("request_download", list(flight_ids)))
+        else:
+            self.calls.append(("request_download", list(flight_ids), px4_logs, list_logs))
         return {"ok": True, "request": {"id": "1", "flights": list(flight_ids), "state": "queued"}}
 
     def cancel(self, reason="armed"):
@@ -511,6 +514,35 @@ def test_a_download_request_names_the_closed_flights_with_logs_on_px4(tmp_path):
     first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4")
     response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "flights": [first.id]})
     assert response["ok"] is True and response["result"]["request"]["flights"] == [first.id]
+
+
+def test_a_download_request_may_name_px4_logs_of_no_flight_or_only_list(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    FlightRecord.attach(first.path).set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "pulled")
+    # Only logs by name: passed on as checked selectors, with no flight.
+    reply = harness.controller.request_px4_download([], px4_logs=["latest-flown", "2026-12-04_14-06-04Z.ulg"])
+    assert reply["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [], [
+        {"kind": "latest_flown"}, {"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": 60.0}],
+        False)
+    refused = harness.controller.request_px4_download([], px4_logs=["someday"])
+    assert refused["ok"] is False and refused["code"] == "PX4_LOG_SELECTION_FAILED"
+    # Only a listing.
+    assert harness.controller.request_px4_download(list_logs=True)["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [], None, True)
+
+    from iii_drone_supervision.system_daemon import _px4_download
+    response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "flights": [],
+                                                  "px4_logs": [{"kind": "id", "id": 12}]})
+    assert response["ok"] is True
+    assert harness.downloader.calls[-1] == ("request_download", [], [{"kind": "id", "id": 12}], False)
+    response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "list": True})
+    assert response["ok"] is True and harness.downloader.calls[-1] == ("request_download", [], None, True)
+    assert _px4_download(harness.controller, {"command": "flight_data_px4_download", "px4_logs": "latest"})[
+        "error"] == "px4_logs must be a list of PX4 log selectors"
 
 
 def test_commands_are_refused_while_a_px4_log_downloads(tmp_path):
