@@ -26,7 +26,6 @@ _PROFILES = ("sim", "real", "opti_track", "hil")
 _CABLE_PROFILE_GRAPHS = {
     "sim": {
         "entities": [
-            "configuration_server",
             "hough_transformer",
             "pl_dir_computer",
             "pl_mapper",
@@ -62,7 +61,6 @@ _CABLE_PROFILE_GRAPHS = {
     },
     "real": {
         "entities": [
-            "configuration_server",
             "charger_gripper",
             "hough_transformer",
             "pl_dir_computer",
@@ -97,7 +95,6 @@ _CABLE_PROFILE_GRAPHS = {
     },
     "hil": {
         "entities": [
-            "configuration_server",
             "hough_transformer",
             "pl_dir_computer",
             "pl_mapper",
@@ -130,6 +127,21 @@ _CABLE_PROFILE_GRAPHS = {
 }
 
 
+def _without_configuration_server(dependencies: dict) -> dict:
+    stripped = {
+        node_id: {key: value for key, value in services.items() if key != "configuration_server"}
+        for node_id, services in dependencies.items()
+    }
+    return {node_id: services for node_id, services in stripped.items() if services}
+
+
+def _assert_parameter_entities_wait_for_the_configuration_server(profile) -> None:
+    dependencies = profile.service_dependencies()
+    for entity in profile.entities:
+        waits = dependencies.get(entity.entity_id, {}).get("configuration_server")
+        assert waits == ("ready" if entity.parameter_nodes else None), entity.entity_id
+
+
 def _lifecycle_edges(profile) -> dict:
     return {
         node_id: {
@@ -147,7 +159,6 @@ def test_sim_profile_contains_expected_entities_and_dependencies():
     entity_ids = set(profile.entity_map())
 
     assert {
-        "configuration_server",
         "sim_assets",
         "tf",
         "pl_mapper",
@@ -162,7 +173,10 @@ def test_sim_profile_contains_expected_entities_and_dependencies():
 
     supervision_config = profile.build_supervision_config()
 
-    assert "configuration_server" in supervision_config["managed_nodes"]
+    # The configuration server is a boot-level entity, not a lifecycle node.
+    assert "configuration_server" not in supervision_config["managed_nodes"]
+    assert "configuration_server" not in entity_ids
+    assert profile.service_map()["configuration_server"].boot_scoped
     assert (
         supervision_config["managed_nodes"]["hough_transformer"]["active_depend"]
         == {"sim_assets": "active", "tf": "active"}
@@ -174,8 +188,14 @@ def test_sim_profile_contains_expected_entities_and_dependencies():
         supervision_config["managed_nodes"]["maneuver_controller"]["config_depend"]
         == {"trajectory_generator": "active"}
     )
-    assert profile.service_dependencies()["mission_executor"] == {"micro_ros_agent": "ready"}
-    assert profile.service_dependencies()["custom_operation"] == {"micro_ros_agent": "ready"}
+    assert profile.service_dependencies()["mission_executor"] == {
+        "micro_ros_agent": "ready",
+        "configuration_server": "ready",
+    }
+    assert profile.service_dependencies()["custom_operation"] == {
+        "micro_ros_agent": "ready",
+        "configuration_server": "ready",
+    }
     assert supervision_config["managed_nodes"]["mission_executor"]["config_depend"] == {
         "maneuver_controller": "active"
     }
@@ -215,7 +235,10 @@ def test_real_profile_contains_hardware_entities():
         == {"pl_dir_computer": "active", "tf": "active", "mmwave": "active"}
     )
     assert "custom_operation" in entity_ids
-    assert profile.service_dependencies()["custom_operation"] == {"micro_ros_agent": "ready"}
+    assert profile.service_dependencies()["custom_operation"] == {
+        "micro_ros_agent": "ready",
+        "configuration_server": "ready",
+    }
 
 
 def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
@@ -224,7 +247,6 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
     profile = get_system_profile("opti_track")
 
     assert [entity.entity_id for entity in profile.entities] == [
-        "configuration_server",
         "trajectory_generator",
         "maneuver_controller",
         "mission_executor",
@@ -246,6 +268,7 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
         "sim_assets",
     }.isdisjoint(profile.entity_map())
     assert [service.service_id for service in profile.services] == [
+        "configuration_server",
         "micro_ros_agent",
         "arming_authority",
         "opti_track_pose_relay",
@@ -265,10 +288,11 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
         "custom_operation": {"active_depend": {"mission_executor": "active"}},
     }
     # custom_operation activates through mission_executor and shares its gate.
-    assert profile.service_dependencies() == {
+    assert _without_configuration_server(profile.service_dependencies()) == {
         "mission_executor": {"micro_ros_agent": "ready", "opti_track_pose_relay": "ready"},
         "custom_operation": {"micro_ros_agent": "ready", "opti_track_pose_relay": "ready"},
     }
+    _assert_parameter_entities_wait_for_the_configuration_server(profile)
 
 
 def test_opti_track_pose_relay_service_reads_the_profile_parameter_file(monkeypatch):
@@ -320,11 +344,16 @@ def test_cable_profile_graphs_are_unchanged_by_the_opti_track_graph(profile_name
 
     assert [entity.entity_id for entity in profile.entities] == expected["entities"]
     assert _lifecycle_edges(profile) == expected["lifecycle_edges"]
-    assert profile.service_dependencies() == {
+    assert _without_configuration_server(profile.service_dependencies()) == {
         "mission_executor": {"micro_ros_agent": "ready"},
         "custom_operation": {"micro_ros_agent": "ready"},
     }
-    assert [service.service_id for service in profile.services] == ["micro_ros_agent", "arming_authority"]
+    _assert_parameter_entities_wait_for_the_configuration_server(profile)
+    assert [service.service_id for service in profile.services] == [
+        "configuration_server",
+        "micro_ros_agent",
+        "arming_authority",
+    ]
 
 
 @pytest.mark.parametrize("profile_name", _PROFILES)
@@ -360,7 +389,7 @@ def test_hil_profile_runs_pi_px4_tf_without_pi_sensors_or_gazebo(monkeypatch):
     profile = get_system_profile("hil")
     entity_ids = set(profile.entity_map())
 
-    assert {"configuration_server", "tf", "pl_mapper", "mission_executor", "custom_operation"} <= entity_ids
+    assert {"tf", "pl_mapper", "mission_executor", "custom_operation"} <= entity_ids
     # The Pi publishes dynamic world->drone from PX4 odometry. Workstation
     # Gazebo must not publish a competing dynamic transform.
     assert profile.entity_map()["tf"].managed_node.node_name == "tf_real_launch_manager"
@@ -391,20 +420,22 @@ def test_hil_profile_runs_pi_px4_tf_without_pi_sensors_or_gazebo(monkeypatch):
 def test_onboard_nodes_use_sim_time_only_in_sim(monkeypatch):
     # HIL runs the onboard stack on wall time like the real drone; the 250 Hz
     # /clock cost each Pi node 4-5 % of a core. The configuration server
-    # needs no sim time in any profile.
+    # needs no sim time in any profile (it runs with the default, wall time).
     monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
     monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda profile_name: f"{profile_name}.yaml")
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
     for profile_name, expected in (("sim", True), ("hil", False)):
-        entities = get_system_profile(profile_name).entity_map()
+        profile = get_system_profile(profile_name)
+        entities = profile.entity_map()
         use_sim_time = {
             entity_id: entities[entity_id].launch_factory(profile_name)["parameters"][1]["use_sim_time"]
-            for entity_id in ("configuration_server", "maneuver_controller", "mission_executor")
+            for entity_id in ("maneuver_controller", "mission_executor")
         }
         assert use_sim_time == {
-            "configuration_server": False,
             "maneuver_controller": expected,
             "mission_executor": expected,
         }
+        assert "use_sim_time" not in profile.service_map()["configuration_server"].command(profile_name)
 
 
 def test_custom_operation_uses_sim_time_only_in_sim():
@@ -729,7 +760,11 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
     agents = [service for service in profile.services if "MicroXRCEAgent" in service.command(profile_name)
               or service.service_id == "micro_ros_agent"]
     assert [agent.service_id for agent in agents] == ["micro_ros_agent"]
-    assert {service.service_id for service in profile.boot_services()} == {"micro_ros_agent", "arming_authority"}
+    assert {service.service_id for service in profile.boot_services()} == {
+        "configuration_server",
+        "micro_ros_agent",
+        "arming_authority",
+    }
     authority = profile.service_map()["arming_authority"]
     assert authority.command(profile_name).startswith("/opt/iii_drone_mission/lib/iii_drone_mission/arming_authority")
     assert authority.readiness_topics[0].topic == "/arming_authority/status"
@@ -740,3 +775,39 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
     for service in profile.services:
         if service.service_id == "opti_track_pose_relay":
             assert service.scope == "start"
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_the_configuration_server_is_an_always_on_boot_level_entity(profile_name, monkeypatch):
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
+    profile = get_system_profile(profile_name)
+    server = profile.service_map()["configuration_server"]
+
+    # Boot-level: started at the boot, left alone by start/stop/restart; not a
+    # lifecycle node, so the supervisor never transitions it.
+    assert server.boot_scoped and server.autostart and server.restart_on_exit
+    assert "configuration_server" not in profile.entity_map()
+    assert "configuration_server" not in profile.build_supervision_config()["managed_nodes"]
+    # Restarted with the bounded backoff, and when its heartbeat stays away.
+    assert server.restart_delay_sec == 2.0 and server.restart_backoff_max_sec == 30.0
+    assert server.health_restart_after_sec == 15.0
+    # A stop waits longer than the server's own drain of a write in progress.
+    assert server.stop_timeout_sec > 15.0
+    assert [(topic.topic, topic.message_type) for topic in server.readiness_topics] == [
+        ("/configuration/configuration_server/heartbeat", "std_msgs/msg/Header")
+    ]
+    # Run directly with its profile and the nodes it may serve.
+    command = server.command(profile_name)
+    assert command.startswith("exec env ")
+    assert f"III_SYSTEM_PROFILE={profile_name} " in command
+    nodes = ",".join(profile.managed_parameter_nodes())
+    assert f"III_CONFIGURATION_MANAGED_PARAMETER_NODES={nodes} " in command
+    assert "/opt/iii_drone_configuration/lib/iii_drone_configuration/configuration_server_node.py" in command
+    assert command.endswith("--ros-args --disable-external-lib-logs")
+    assert "--params-file" not in command
+    _assert_parameter_entities_wait_for_the_configuration_server(profile)
+
+
+def test_the_tmux_session_keeps_the_configuration_server_log_window():
+    windows = {window.name: window for window in get_tmux_session_spec("sim").windows}
+    assert [pane.target for pane in windows["configuration"].panes] == ["configuration_server"]

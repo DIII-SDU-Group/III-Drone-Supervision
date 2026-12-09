@@ -522,9 +522,14 @@ class ServiceProcess:
                 generation=self._generation,
             )
         else:
+            when = (
+                "It is a boot-level entity: it starts with `iii system boot`"
+                if self.spec.boot_scoped
+                else "It starts during `iii system start` when required by the active profile"
+            )
             message = (
                 f"[system_manager] Service {self.spec.service_id} is loaded by the daemon and not running yet.\n"
-                "[system_manager] It starts during `iii system start` when required by the active profile, "
+                f"[system_manager] {when}, "
                 f"or via `iii system service start {self.spec.service_id}`.\n"
             )
             header = self._run_separator(
@@ -755,6 +760,21 @@ class ServiceProcess:
             time.sleep(0.2)
         snapshot = self.snapshot()
         return snapshot.ready, snapshot.ready_reason or last_reason
+
+    def wait_while_starting(self) -> tuple[bool, str]:
+        """Wait for readiness while the process is still within its
+        ``ready_timeout_sec`` of its start (a boot-level entity just booted
+        or restarted); a process that ran longer is not waited for."""
+        with self._lock:
+            process = self._process
+            started_at = self._started_at
+            alive = process is not None and process.poll() is None
+        if alive and started_at is not None:
+            remaining = self.spec.ready_timeout_sec - (time.monotonic() - started_at)
+            if remaining > 0:
+                return self.wait_ready(remaining)
+        snapshot = self.snapshot()
+        return snapshot.ready, snapshot.ready_reason
 
     def restart_state(self) -> dict:
         """Automatic restarts so far and the backoff (for the status)."""

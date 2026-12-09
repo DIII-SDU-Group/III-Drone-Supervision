@@ -93,7 +93,6 @@ def _active(supervisor) -> set[str]:
 
 
 CONTROL = {
-    "configuration_server",
     "tf",
     "trajectory_generator",
     "maneuver_controller",

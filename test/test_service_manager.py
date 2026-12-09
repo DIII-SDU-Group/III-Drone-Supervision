@@ -496,3 +496,93 @@ def test_a_running_process_without_its_heartbeat_is_restarted(tmp_path, monkeypa
         assert any(name == "node_stopped" and "heartbeat missing" in fields["reason"] for name, fields in events)
     finally:
         service.stop()
+
+
+def _configuration_server_spec(**changes):
+    import dataclasses
+
+    from iii_drone_supervision.system_spec import get_system_profile
+
+    spec = get_system_profile("sim").service_map()["configuration_server"]
+    return dataclasses.replace(spec, **changes)
+
+
+def test_the_configuration_server_is_restarted_with_a_backoff_after_an_exit(tmp_path, monkeypatch):
+    events = []
+    # The real entry with a command that exits at once (a server that cannot load).
+    spec = _configuration_server_spec(
+        command_factory=lambda profile: "exit 1", restart_delay_sec=0.05, restart_backoff_max_sec=0.1
+    )
+    assert spec.boot_scoped and spec.restart_on_exit
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "sim", _FakeNode(), tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert "boot-level entity: it starts with `iii system boot`" in (tmp_path / "output.log").read_text()
+        assert service.start()["success"] is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and service.restart_state()["restarts"] < 2:
+            time.sleep(0.02)
+        assert service.restart_state()["restarts"] >= 2
+        assert ("node_stopped", {"node": "configuration_server", "reason": "process exited (return code 1)"}) in events
+    finally:
+        service.stop()
+    # The production backoff: 2 s doubling to 30 s for quick exits in a row.
+    production = ServiceProcess(_configuration_server_spec(), "sim", _FakeNode(), tmp_path / "production")
+    delays = []
+    for quick_exits in range(1, 7):
+        production._quick_exits = quick_exits
+        delays.append(production.restart_delay())
+    assert delays == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_a_stop_gives_the_configuration_server_time_to_finish_its_write(tmp_path):
+    # SIGTERM first; the process drains its write in progress and exits on its own.
+    spec = _configuration_server_spec(
+        command_factory=lambda profile: "exec python3 -c \"import signal, sys, time; "
+        "signal.signal(signal.SIGTERM, lambda *a: (time.sleep(0.5), print('drained', flush=True), sys.exit(0))); "
+        "print('up', flush=True); time.sleep(30)\"",
+        restart_on_exit=False,
+    )
+    service = ServiceProcess(spec, "sim", _FakeNode(), tmp_path)
+    try:
+        service.start()
+        deadline = time.monotonic() + 5.0
+        # The command itself is in the log: wait for the process's own line.
+        while time.monotonic() < deadline and "\nup\n" not in (tmp_path / "output.log").read_text():
+            time.sleep(0.05)
+        started = time.monotonic()
+        assert service.stop()["success"] is True
+        assert time.monotonic() - started < spec.stop_timeout_sec
+        time.sleep(0.2)
+        log = (tmp_path / "output.log").read_text()
+        assert "drained" in log and "returncode=0" in log, log
+    finally:
+        service.destroy()
+
+
+def test_wait_while_starting_waits_only_within_the_ready_timeout_of_the_start(tmp_path, monkeypatch):
+    spec = SystemServiceSpec(
+        service_id="demo_boot",
+        command_factory=lambda profile: "sleep 30",
+        ready_timeout_sec=0.6,
+        restart_on_exit=False,
+        scope="boot",
+    )
+    service = ServiceProcess(spec, "sim", None, tmp_path)
+    readiness = {"ready": False}
+    monkeypatch.setattr(service._monitor, "readiness", lambda: (readiness["ready"], "waiting for topic(s): /x"))
+    try:
+        assert service.wait_while_starting() == (False, "service process is not running")
+        service.start()
+        started = time.monotonic()
+        ready, reason = service.wait_while_starting()
+        assert not ready and "waiting for topic" in reason
+        assert 0.3 <= time.monotonic() - started < 2.0
+        # Long past its start: not waited for again.
+        started = time.monotonic()
+        assert service.wait_while_starting()[0] is False
+        assert time.monotonic() - started < 0.3
+        readiness["ready"] = True
+        assert service.wait_while_starting() == (True, "waiting for topic(s): /x")
+    finally:
+        service.destroy()

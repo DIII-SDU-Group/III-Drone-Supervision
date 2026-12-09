@@ -579,8 +579,18 @@ class SystemManager:
         else:
             required_service_ids.update(service.service_id for service in profile.services if service.autostart)
         # Boot-level entities run from the boot on: a start never starts,
-        # stops or restarts them (it only waits for their readiness).
-        required_service_ids -= self._boot_service_ids()
+        # stops or restarts them (it only waits for their readiness). A
+        # selected start waits for those its nodes need while they are still
+        # starting (the configuration server right after the boot or an
+        # automatic restart); the whole-system start waits for every blocking
+        # one (_wait_for_service_blocks).
+        boot_service_ids = self._boot_service_ids()
+        if wait_ready and selected_nodes:
+            for service_id in sorted(required_service_ids & boot_service_ids):
+                service = self._service_runtimes.get(service_id)
+                if service is not None and hasattr(service, "wait_while_starting"):
+                    service.wait_while_starting()
+        required_service_ids -= boot_service_ids
 
         started = {}
         for service_id in sorted(required_service_ids):

@@ -165,10 +165,11 @@ not own.
 has no cable, so the profile runs only the control, mission, and runtime
 stack:
 
-- `configuration_server`, `tf` (the `tf_real_launch.yaml` wrapper; world->drone
-  comes from PX4 odometry), `trajectory_generator`, `maneuver_controller`,
-  `mission_executor`, and `custom_operation`
-- services `micro_ros_agent` and `opti_track_pose_relay`
+- `tf` (the `tf_real_launch.yaml` wrapper; world->drone comes from PX4
+  odometry), `trajectory_generator`, `maneuver_controller`, `mission_executor`,
+  and `custom_operation`
+- the boot-level services `configuration_server`, `micro_ros_agent` and
+  `arming_authority`, and the stack service `opti_track_pose_relay`
 
 Payload (`charger_gripper`), sensor (`cable_camera`, `mmwave`), perception
 (`hough_transformer`, `pl_dir_computer`, `pl_mapper`), and corridor overview
@@ -183,7 +184,9 @@ bag per flight (`flight_data/recorder.py`, `config/recording/<profile>.yaml`).
 
 ## Services And External Availability
 
-Daemon-managed services are runtime processes that are part of the III system but are not lifecycle nodes. `micro_ros_agent` is the first service in this scope.
+Daemon-managed services are runtime processes that are part of the III system but are not lifecycle nodes. The boot-level ones (`configuration_server`, `micro_ros_agent`, `arming_authority`) run whenever III is booted; `iii system start`, `stop` and warm `restart` leave them alone.
+
+`configuration_server` is III's parameter authority, a plain ROS 2 node. Every entity whose nodes use III managed parameters depends on `configuration_server: ready` (its 1 Hz heartbeat `/configuration/configuration_server/heartbeat`), so a start waits for it and the managed nodes find it ready when they configure. It stays up while the stack is stopped, so parameters can be adjusted for the booted profile at any time.
 
 `micro_ros_agent` bridges the external PX4 flight controller into ROS 2. In simulation, PX4 SITL/Gazebo is the external flight-controller availability source. On the real drone, the physical PX4 flight controller is the external availability source. The service can be alive while PX4 is unavailable; readiness becomes true only when the configured FMU heartbeat topics are being received.
 

@@ -8,6 +8,10 @@ the node-side Configurator: the system daemon and supervisor (this package,
 found from the spec so a new boot-level entity is checked without editing
 this test. Being a client of the configuration server (the Runtime API's
 manifest, apply and snapshots) is allowed; only the Configurator is not.
+
+The configuration server itself is a boot-level entity. It is allowed: it
+serves the Configurator (the managed nodes' parameters) and never uses it, so
+its sources are scanned like every other boot-level entity's.
 """
 
 from __future__ import annotations
@@ -70,7 +74,7 @@ def test_the_daemon_and_supervisor_use_no_configurator():
 
 def test_there_are_boot_level_entities_and_each_says_where_its_source_is():
     services = boot_services()
-    assert {"micro_ros_agent", "arming_authority"} <= set(services)
+    assert {"micro_ros_agent", "arming_authority", "configuration_server"} <= set(services)
     for service_id, service in services.items():
         assert service.external or service.sources, (
             f"boot-level entity {service_id} must name its sources (scanned for the Configurator) "
@@ -132,8 +136,31 @@ def test_only_managed_entities_name_parameter_nodes(profile_name):
 
 
 @pytest.mark.parametrize("profile_name", PROFILES)
-def test_the_configuration_server_is_given_the_managed_parameter_nodes(profile_name):
+def test_the_configuration_server_is_given_the_managed_parameter_nodes(profile_name, monkeypatch):
+    monkeypatch.setattr(system_spec, "get_package_prefix", lambda package: f"/opt/{package}")
     profile = get_system_profile(profile_name)
-    assert system_spec._configuration_server_parameters(profile_name) == {
-        "managed_parameter_nodes": list(profile.managed_parameter_nodes())
+    environment = system_spec.configuration_server_environment(profile_name)
+    assert environment == {
+        "III_SYSTEM_PROFILE": profile_name,
+        "III_CONFIGURATION_MANAGED_PARAMETER_NODES": ",".join(profile.managed_parameter_nodes()),
     }
+    # The server reads the list as it is written here (comma separated).
+    names = environment["III_CONFIGURATION_MANAGED_PARAMETER_NODES"].split(",")
+    assert names == list(profile.managed_parameter_nodes()) and all(names)
+    command = profile.service_map()["configuration_server"].command(profile_name)
+    assert f"III_CONFIGURATION_MANAGED_PARAMETER_NODES={environment['III_CONFIGURATION_MANAGED_PARAMETER_NODES']}" in command
+
+
+def test_the_configuration_server_serves_the_configurator_without_using_it():
+    server = boot_services()["configuration_server"]
+    assert server.sources and not server.external
+    scanned = [WORKSPACE_ROOT / source for source in server.sources]
+    if not all(path.exists() for path in scanned):
+        pytest.skip("III-Drone-Configuration is not checked out next to this package")
+    # The node-side Configurator lives beside it and is what it serves.
+    configurator = WORKSPACE_ROOT / "src/III-Drone-Configuration/iii_drone_configuration/configurator.py"
+    assert configurator not in scanned
+    for path in scanned:
+        assert not CONFIGURATOR.search(path.read_text()), path
+    # It is the server the managed nodes' Configurator announces itself to.
+    assert "/configuration/configuration_server/managed_node_available" in configurator.read_text()

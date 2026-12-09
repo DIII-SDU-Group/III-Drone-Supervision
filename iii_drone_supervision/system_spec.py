@@ -25,9 +25,11 @@ ServiceCommandFactory = Callable[[str], str]
 # ``iii system start``, ``stop`` and ``restart`` leave it alone unless it is
 # named in ``--select-nodes``; it is restarted with a bounded backoff when it
 # exits (or, with ``health_restart_after_sec``, when its heartbeat stays
-# away). The DDS agent and the arming authority are boot-level. A boot-level
-# entity uses no III managed parameters (the Configurator): only managed nodes
-# that the spec lists in ``parameter_nodes`` may (test_managed_parameters).
+# away). The DDS agent, the arming authority and the configuration server are
+# boot-level. A boot-level entity uses no III managed parameters (the
+# Configurator): only managed nodes that the spec lists in ``parameter_nodes``
+# may (test_managed_parameters). The configuration server serves the
+# Configurator; it does not use it.
 # ``start``: a stack service, run from ``iii system start`` to ``iii system
 # stop``.
 SERVICE_SCOPE_BOOT = "boot"
@@ -38,6 +40,10 @@ SERVICE_SCOPES = (SERVICE_SCOPE_BOOT, SERVICE_SCOPE_START)
 # which has no cable: payload, perception and overview entities run only in
 # the cable profiles. The payload may still be mounted; its drivers never start.
 _CABLE_PROFILES = ("sim", "real", "hil")
+
+# The configuration server's service id. It is always on while III is booted;
+# every entity whose nodes use III managed parameters waits for it.
+CONFIGURATION_SERVER = "configuration_server"
 
 # Capabilities: what a mission may need beyond flight control. An entity with
 # a capability is optional: when it fails to configure or activate, the start
@@ -367,16 +373,29 @@ def _node_entity(
             respawn_delay=2.0,
         )
 
+    parameter_nodes = (_fq_name(namespace, name or executable),) if uses_managed_parameters else ()
     return SystemEntitySpec(
         entity_id=entity_id,
         launch_factory=factory,
         managed_node=managed_node,
-        service_depend=dict(service_depend or {}),
+        service_depend=_with_configuration_server(service_depend, parameter_nodes),
         respawn=respawn,
         profiles=profiles,
         capability=capability,
-        parameter_nodes=(_fq_name(namespace, name or executable),) if uses_managed_parameters else (),
+        parameter_nodes=parameter_nodes,
     )
+
+
+def _with_configuration_server(
+    service_depend: dict[str, str] | None, parameter_nodes: tuple[str, ...]
+) -> dict[str, str]:
+    """An entity whose nodes use III managed parameters starts only once the
+    configuration server is ready: its nodes find the server when they
+    configure, and a start waits for it as for the DDS agent."""
+    dependencies = dict(service_depend or {})
+    if parameter_nodes:
+        dependencies[CONFIGURATION_SERVER] = "ready"
+    return dependencies
 
 
 def _fq_name(namespace: str | None, name: str) -> str:
@@ -410,7 +429,7 @@ def _managed_wrapper_entity(
         entity_id=entity_id,
         launch_factory=factory,
         managed_node=managed_node,
-        service_depend={},
+        service_depend=_with_configuration_server({}, tuple(parameter_nodes)),
         respawn=respawn,
         profiles=profiles,
         capability=capability,
@@ -426,9 +445,36 @@ def _mission_executor_parameters(profile_name: str) -> dict:
     return {"capability_lifecycle_nodes": list(nodes)} if nodes else {}
 
 
-def _configuration_server_parameters(profile_name: str) -> dict:
-    """The nodes the configuration server may serve: the managed parameter nodes."""
-    return {"managed_parameter_nodes": list(get_system_profile(profile_name).managed_parameter_nodes())}
+def configuration_server_environment(profile_name: str) -> dict[str, str]:
+    """What the configuration server is given: its profile, and the nodes it
+    may serve (the managed parameter nodes, comma separated)."""
+    return {
+        "III_SYSTEM_PROFILE": profile_name,
+        "III_CONFIGURATION_MANAGED_PARAMETER_NODES": ",".join(
+            get_system_profile(profile_name).managed_parameter_nodes()
+        ),
+    }
+
+
+def _configuration_server_command(profile_name: str) -> str:
+    """The configuration server (iii_drone_configuration), run directly.
+
+    A service inherits the daemon's environment, not an entity's launch
+    environment, so the profile and the managed parameter nodes are set here.
+    It reads the profile's living set itself (no --params-file) and runs on
+    wall time: its only timers are the reconcile pass and the heartbeat.
+    """
+    executable = (
+        Path(get_package_prefix("iii_drone_configuration"))
+        / "lib"
+        / "iii_drone_configuration"
+        / "configuration_server_node.py"
+    )
+    environment = " ".join(
+        f"{name}={shlex.quote(value)}"
+        for name, value in configuration_server_environment(profile_name).items()
+    )
+    return f"exec env {environment} {shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
 
 
 def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
@@ -450,24 +496,6 @@ def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
 
 
 _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
-    _node_entity(
-        "configuration_server",
-        package="iii_drone_configuration",
-        executable="configuration_server_node.py",
-        namespace="/configuration/configuration_server",
-        name="configuration_server",
-        managed_node=ManagedNodeSpec(
-            node_name="configuration_server",
-            node_namespace="/configuration/configuration_server",
-        ),
-        # Wall time: its only timer is the 2 s reconcile and its stamps are
-        # wall-clock. Sim time made rclpy handle every /clock message
-        # (125 Hz in HIL) in Python, ~13 % of a Pi core.
-        sim_time=False,
-        # It serves III managed parameters only to the profile's managed
-        # parameter nodes.
-        extra_parameters=_configuration_server_parameters,
-    ),
     _node_entity(
         "charger_gripper",
         package="iii_drone_core",
@@ -613,6 +641,39 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
 
 
 _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
+    SystemServiceSpec(
+        # III's configuration server (docs/configuration-system.md): always on
+        # while III is booted, so parameters can be read and written for the
+        # booted profile also while the stack is stopped (a value no running
+        # node declares is persisted and taken by its node when it starts). A
+        # plain ROS node, not a lifecycle node. Every entity whose nodes use
+        # III managed parameters waits for its readiness.
+        service_id=CONFIGURATION_SERVER,
+        command_factory=_configuration_server_command,
+        # Published once a second once the living set is loaded, the
+        # journal is open and every service is up.
+        readiness_topics=(
+            TopicReadinessSpec(
+                topic="/configuration/configuration_server/heartbeat",
+                message_type="std_msgs/msg/Header",
+                timeout_sec=3.0,
+            ),
+        ),
+        ready_timeout_sec=60.0,
+        # Its heartbeat timer has its own callback group: silence is a hang.
+        health_restart_after_sec=15.0,
+        # On SIGTERM it finishes the write in progress (up to 15 s) first.
+        stop_timeout_sec=20.0,
+        scope=SERVICE_SCOPE_BOOT,
+        # It serves the Configurator; it never uses it (test_managed_parameters).
+        sources=(
+            "src/III-Drone-Configuration/iii_drone_configuration/configuration_server_node.py",
+            "src/III-Drone-Configuration/iii_drone_configuration/tuning.py",
+            "src/III-Drone-Configuration/iii_drone_configuration/schema_utils.py",
+            "src/III-Drone-Configuration/iii_drone_configuration/parameter_handler.py",
+            "src/III-Drone-Configuration/iii_drone_configuration/installed_contracts.py",
+        ),
+    ),
     SystemServiceSpec(
         service_id="micro_ros_agent",
         command_factory=_micro_ros_agent_command,

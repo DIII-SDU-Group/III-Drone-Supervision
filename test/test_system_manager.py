@@ -570,11 +570,21 @@ class _FakeService:
         )
 
 
+def _ready_configuration_server():
+    """The always-on configuration server: a boot-level entity, ready."""
+    service = _FakeService(ready=True, reason="ready")
+    service.spec = SimpleNamespace(ready_timeout_sec=0.0, boot_scoped=True, scope="boot")
+    return service
+
+
 def test_full_start_waits_for_blocked_service_nodes_after_starting_unblocked_nodes():
     manager = SystemManager.__new__(SystemManager)
     manager._booted = True
     manager._profile_name = "sim"
-    manager._service_runtimes = {"micro_ros_agent": _FakeService(ready=False, ready_after_wait=True)}
+    manager._service_runtimes = {
+        "micro_ros_agent": _FakeService(ready=False, ready_after_wait=True),
+        "configuration_server": _ready_configuration_server(),
+    }
 
     class _Supervisor:
         def __init__(self):
@@ -609,7 +619,10 @@ def test_full_start_retries_all_nodes_after_unblocked_prestart_failure_once_serv
     manager = SystemManager.__new__(SystemManager)
     manager._booted = True
     manager._profile_name = "sim"
-    manager._service_runtimes = {"micro_ros_agent": _FakeService(ready=False, ready_after_wait=True)}
+    manager._service_runtimes = {
+        "micro_ros_agent": _FakeService(ready=False, ready_after_wait=True),
+        "configuration_server": _ready_configuration_server(),
+    }
 
     class _Supervisor:
         def __init__(self):
@@ -655,7 +668,10 @@ def test_selected_service_blocked_node_fails_without_lifecycle_transition():
     manager = SystemManager.__new__(SystemManager)
     manager._booted = True
     manager._profile_name = "sim"
-    manager._service_runtimes = {"micro_ros_agent": _FakeService(ready=False)}
+    manager._service_runtimes = {
+        "micro_ros_agent": _FakeService(ready=False),
+        "configuration_server": _ready_configuration_server(),
+    }
 
     class _Supervisor:
         def __init__(self):
@@ -769,7 +785,10 @@ def test_service_restart_restarts_active_dependents_after_service_is_ready(monke
     manager = SystemManager.__new__(SystemManager)
     manager._booted = True
     manager._profile_name = "sim"
-    manager._service_runtimes = {"micro_ros_agent": _RestartableService(ready=True)}
+    manager._service_runtimes = {
+        "micro_ros_agent": _RestartableService(ready=True),
+        "configuration_server": _ready_configuration_server(),
+    }
     manager._supervisor = _Supervisor()
     monkeypatch.setattr(manager, "_return_with_health", lambda result: result)
 
@@ -800,6 +819,7 @@ def _opti_track_manager(monkeypatch, supervisor):
     manager._service_runtimes = {
         "micro_ros_agent": _FakeService(ready=True, reason="ready"),
         "opti_track_pose_relay": _UnreadyRelay(ready=False, reason=_RELAY_WAITING),
+        "configuration_server": _ready_configuration_server(),
     }
     manager._supervisor = supervisor
     monkeypatch.setattr(manager, "_ensure_ros_runtime", lambda: None)
@@ -829,7 +849,11 @@ def test_opti_track_selected_mission_start_is_blocked_by_the_pose_relay(monkeypa
     assert result["success"] is False
     assert result["blocked_nodes"] == {"mission_executor": {"opti_track_pose_relay": _RELAY_WAITING}}
     assert "opti_track_pose_relay" in result["error"]
-    assert all(service.start_called for service in manager._service_runtimes.values())
+    # A start never starts a boot-level entity (the configuration server).
+    assert all(
+        service.start_called != getattr(service.spec, "boot_scoped", False)
+        for service in manager._service_runtimes.values()
+    )
     assert supervisor.start_calls == []
 
 
@@ -849,7 +873,6 @@ def test_opti_track_full_start_keeps_mission_nodes_behind_the_pose_relay(monkeyp
     }
     assert len(supervisor.start_calls) == 1
     assert set(supervisor.start_calls[0]["select_nodes"]) == {
-        "configuration_server",
         "trajectory_generator",
         "maneuver_controller",
         "tf",
@@ -1270,6 +1293,7 @@ def _boot_level_manager(monkeypatch):
     manager._service_runtimes = {
         "micro_ros_agent": _BootService("micro_ros_agent", alive=False, ready=False),
         "arming_authority": _BootService("arming_authority", alive=False, ready=False),
+        "configuration_server": _BootService("configuration_server", alive=False, ready=False),
         "opti_track_pose_relay": _StackService("opti_track_pose_relay", alive=False, ready=True),
     }
     manager._supervisor = _StoppingSupervisor()
@@ -1285,9 +1309,12 @@ def test_boot_level_entities_start_at_boot_and_stop_and_start_leave_them_alone(m
     authority = manager._service_runtimes["arming_authority"]
     relay = manager._service_runtimes["opti_track_pose_relay"]
 
+    server = manager._service_runtimes["configuration_server"]
+
     results = manager._start_boot_services(reason="system boot")
-    assert set(results) == {"micro_ros_agent", "arming_authority"}
+    assert set(results) == {"micro_ros_agent", "arming_authority", "configuration_server"}
     assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == []
+    assert server.calls == ["start"]
     assert ("node_started", {"node": "arming_authority", "reason": "system boot"}) in manager._flight_data.events
     # Not part of the flight stack (the PX4 reboot's "III running" check).
     assert manager.running_entities() == set()
@@ -1297,12 +1324,15 @@ def test_boot_level_entities_start_at_boot_and_stop_and_start_leave_them_alone(m
     assert result["success"] is True
     assert set(result["services"]) == {"opti_track_pose_relay"}
     assert agent.calls == ["start"] and authority.calls == ["start"]
+    # The configuration server survives the stack's stop.
+    assert server.calls == ["start"] and server.alive
 
     # A start never starts, stops or restarts them; it waits for the agent's readiness.
     agent.ready = True
     started = manager._start_profile_services([], wait_ready=False)
     assert set(started) == {"opti_track_pose_relay"}
     assert agent.calls == ["start"] and authority.calls == ["start"]
+    assert server.calls == ["start"]
 
     # Named in --select-nodes, they are acted on.
     stops = len(manager._supervisor.stop_calls)
@@ -1407,3 +1437,37 @@ def test_a_failed_boot_leaves_nothing_behind_and_can_be_tried_again(monkeypatch)
     assert destroyed == ["service"]
     assert result["booted"] is True and manager._booted is True
     assert attempts["launched"] == 1
+
+
+def test_a_start_waits_for_the_configuration_server_like_the_dds_agent(monkeypatch):
+    manager = _boot_level_manager(monkeypatch)
+    manager._start_boot_services(reason="system boot")
+    server = manager._service_runtimes["configuration_server"]
+    agent = manager._service_runtimes["micro_ros_agent"]
+    agent.ready = True
+
+    # Every entity with managed parameter nodes needs it ready.
+    blocked = manager._nodes_blocked_by_services([])
+    assert set(blocked) >= {"trajectory_generator", "maneuver_controller", "mission_executor", "tf"}
+    assert all("configuration_server" in services for services in blocked.values() if "opti_track_pose_relay" not in services)
+
+    # A selected start waits for it while it is still starting...
+    waited = []
+
+    def wait_while_starting():
+        waited.append("configuration_server")
+        server.ready = True
+        return True, "ready"
+
+    server.wait_while_starting = wait_while_starting
+    manager._start_profile_services(["trajectory_generator"], wait_ready=True)
+    assert waited == ["configuration_server"]
+    assert manager._nodes_blocked_by_services(["trajectory_generator"]) == {}
+
+    # ...and the whole-system start waits for it; neither restarts it.
+    server.ready = False
+    server.ready_after_wait = True
+    results = {}
+    manager._wait_for_service_blocks({"trajectory_generator": {"configuration_server": "waiting"}}, results)
+    assert results["configuration_server"]["ready"] is True
+    assert server.calls == ["start"]
