@@ -13,6 +13,21 @@ for candidate in [
         sys.path.insert(0, str(candidate))
 
 
+# --- A private ROS domain ---------------------------------------------------
+# Domain 0 is the live SIM's: test_flight_record_integration published fake
+# mission events ("integration-hover") there and they landed in the running
+# SIM's flight record (2026-12-09). Every test of this package, and every
+# process it starts (recorders, dry-configure launches), uses a private domain
+# with localhost discovery unless one other than 0 is set already. Set before
+# any test initializes rclpy.
+import os as _domain_os
+import random as _domain_random
+
+if _domain_os.environ.get("ROS_DOMAIN_ID", "0") in ("", "0"):
+    _domain_os.environ["ROS_DOMAIN_ID"] = str(100 + _domain_random.randrange(100))
+_domain_os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+
+
 # --- Live configuration roots: isolated and guarded ------------------------
 # The same block is in the test conftest of every III package whose tests can
 # reach the developer configuration (Configuration, Supervision, Runtime, GC,
