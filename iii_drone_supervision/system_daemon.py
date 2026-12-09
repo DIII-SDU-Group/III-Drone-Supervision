@@ -57,6 +57,16 @@ It also owns live visualization (``visualization.controller``,
 docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
 ``{"command": "viz_stop"}`` and ``{"command": "viz_status"}``, answered at
 once, and ``visualization`` in the ``status`` reply.
+
+Auto-boot (``autoboot``): when the daemon starts on a host with a provisioned
+aircraft profile it boots III (never starts the stack), retrying a failed boot
+a bounded number of times. An explicit ``shutdown`` holds III down through
+later daemon starts until the next explicit ``boot``. ``{"command":
+"autoboot"}`` reports it and ``{"command": "autoboot", "enabled": false}``
+switches it (persisted), answered at once; ``autoboot`` is also in the
+``ping``, ``status`` and ``runtime_status`` replies::
+
+    {"ok": true, "result": {"autoboot": {"enabled": true, "state": "booted", "settled": true, ...}}}
 """
 
 from __future__ import annotations
@@ -77,6 +87,7 @@ import sys
 from threading import Event, Lock, Thread
 import traceback
 
+from . import autoboot as autoboot_policy
 from .arming_holds import ArmingHolds
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
@@ -244,6 +255,32 @@ def _px4_reboot_status(flight_data) -> dict:
         return {"ok": False, "error": f"the PX4 reboot status failed: {exc}"}
 
 
+def _autoboot_status(autoboot) -> dict:
+    if autoboot is None:
+        return {"available": False, "detail": "auto-boot is not running in this daemon"}
+    try:
+        return autoboot.snapshot()
+    except Exception as exc:  # never fail the status
+        return {"available": False, "detail": f"auto-boot status failed: {exc}"}
+
+
+def _autoboot_command(autoboot, request: dict) -> dict:
+    """``autoboot``: the auto-boot state, or ``"enabled": true|false`` to switch it."""
+    if autoboot is None:
+        return {"ok": False, "error": "auto-boot is not running in this daemon"}
+    enabled = request.get("enabled")
+    if enabled is None:
+        return {"ok": True, "result": {"autoboot": _autoboot_status(autoboot)}}
+    if not isinstance(enabled, bool):
+        return {"ok": False, "error": "enabled must be true or false"}
+    try:
+        snapshot = autoboot.set_enabled(enabled)
+    except Exception as exc:  # never fail the daemon
+        return {"ok": False, "error": f"switching auto-boot failed: {exc}"}
+    print(f"[system_daemon] auto-boot switched {'on' if enabled else 'off'}", flush=True)
+    return {"ok": True, "result": {"autoboot": snapshot}}
+
+
 class _DaemonHandler(socketserver.StreamRequestHandler):
     def handle(self):
         raw = self.rfile.readline()
@@ -251,10 +288,19 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             return
         request = json.loads(raw.decode("utf-8"))
         command = request.get("command")
+        runtime = getattr(self.server, "runtime", None)
+        autoboot = getattr(runtime, "autoboot", None)
         if command == "ping":
             response = {"ok": True, "result": {"booted": self.server.manager.booted}}  # type: ignore[attr-defined]
+            if autoboot is not None:
+                response["result"]["autoboot"] = _autoboot_status(autoboot)
         elif command == "runtime_status":
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
+            if autoboot is not None:
+                response["result"]["autoboot"] = _autoboot_status(autoboot)
+        elif command == "autoboot":
+            # Answered at once, not behind a running lifecycle command.
+            response = _autoboot_command(autoboot, request)
         elif command == "flight_data_status":
             # Answered at once, not behind a running lifecycle command.
             response = {"ok": True, "result": {"flight_data": _flight_data_status(self.server.flight_data)}}  # type: ignore[attr-defined]
@@ -263,7 +309,6 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
         elif command == "flight_data_px4_download":
             response = _px4_download(self.server.flight_data, request)  # type: ignore[attr-defined]
         elif command == "px4_reboot":
-            runtime = getattr(self.server, "runtime", None)
             if runtime is None:
                 response = _px4_reboot(self.server.manager, self.server.flight_data, request)  # type: ignore[attr-defined]
             else:
@@ -303,10 +348,12 @@ class _DaemonRuntime:
         manager: SystemManager,
         flight_data: FlightDataController | None = None,
         arming_holds: ArmingHolds | None = None,
+        autoboot: "autoboot_policy.AutoBoot | None" = None,
     ):
         self.manager = manager
         self.flight_data = flight_data
         self.arming_holds = arming_holds
+        self.autoboot = autoboot
         self.visualization = None
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
@@ -349,8 +396,9 @@ class _DaemonRuntime:
                 try:
                     queued.response = await _handle_request(
                         self.manager, queued.request, self.flight_data, visualization=self.visualization,
-                        arming_holds=self.arming_holds,
+                        arming_holds=self.arming_holds, autoboot=self.autoboot,
                     )
+                    self._record_boot_intent(command, queued.request, queued.response)
                 finally:
                     if holding:
                         self._release_hold()
@@ -361,8 +409,74 @@ class _DaemonRuntime:
                 queued.done.set()
                 processed = True
 
+            if not processed and self.autoboot is not None and self.autoboot.due():
+                await self._autoboot_attempt()
+                processed = True
+
             if not processed:
                 await asyncio.sleep(0.05)
+
+    def _record_boot_intent(self, command, request: dict, response: dict | None) -> None:
+        """An explicit shutdown holds III down through later daemon starts; an explicit boot lifts that."""
+        if self.autoboot is None or command not in ("boot", "shutdown") or not (response or {}).get("ok"):
+            return
+        # The operator's command takes over from pending auto-boot attempts.
+        self.autoboot.cancel(f"an explicit {command}")
+        try:
+            if command == "shutdown":
+                self.autoboot.policy.record_shutdown(_reason(request))
+                print("[system_daemon] operator shutdown recorded: III stays down until iii system boot",
+                      flush=True)
+            elif self.manager.booted:
+                self.autoboot.policy.clear_shutdown()
+        except Exception as exc:  # never fail the command
+            print(f"[system_daemon] recording the {command} for auto-boot failed: {exc}", flush=True)
+
+    async def _autoboot_attempt(self) -> None:
+        """One auto-boot attempt, serialized with the operator's commands like one of them."""
+        autoboot = self.autoboot
+        profile = autoboot.begin()
+        print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+        with self.lifecycle_lock:
+            self._lifecycle.append("boot")
+        holding = self._hold_for("boot")
+        try:
+            response = await _handle_request(
+                self.manager,
+                {"command": "boot", "profile": profile, "reason": "auto-boot at daemon start"},
+                self.flight_data,
+                visualization=self.visualization,
+                arming_holds=self.arming_holds,
+            )
+        except Exception as exc:  # pragma: no cover - _handle_request answers errors itself
+            response = {"ok": False, "error": str(exc)}
+        finally:
+            if holding:
+                self._release_hold()
+            with self.lifecycle_lock:
+                if "boot" in self._lifecycle:
+                    self._lifecycle.remove("boot")
+        if response.get("ok") and getattr(self.manager, "booted", False):
+            autoboot.succeeded(response.get("result"))
+            print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+            self._flight_event("auto_boot", profile=profile, attempt=autoboot.attempts, outcome="booted")
+            return
+        error = str(response.get("error") or "the boot did not leave III booted")
+        delay = autoboot.failed(error)
+        print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+        self._flight_event(
+            "auto_boot", profile=profile, attempt=autoboot.attempts,
+            outcome="retrying" if delay is not None else "failed", error=error,
+        )
+
+    def _flight_event(self, name: str, **fields) -> None:
+        event = getattr(self.manager, "_flight_event", None)
+        if event is None:
+            return
+        try:
+            event(name, **fields)
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_daemon] flight event {name} failed: {exc}", flush=True)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -410,7 +524,8 @@ def _arming_status(arming_holds) -> dict:
 
 
 async def _handle_request(
-    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None
+    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None,
+    autoboot=None,
 ) -> dict:
     command = request["command"]
     refusal = _gate(flight_data, command)
@@ -472,6 +587,8 @@ async def _handle_request(
             status["flight_data"] = _flight_data_status(flight_data)
             status["visualization"] = _visualization_status(visualization)
             status["arming"] = _arming_status(arming_holds)
+            if autoboot is not None:
+                status["autoboot"] = _autoboot_status(autoboot)
             return {"ok": True, "result": status}
         if command == "flight_data_status":
             return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
@@ -485,6 +602,8 @@ async def _handle_request(
             return _px4_reboot_status(flight_data)
         if command == "runtime_status":
             return {"ok": True, "result": manager.runtime_snapshot()}
+        if command == "autoboot":
+            return _autoboot_command(autoboot, request)
         if command == "list_nodes":
             return {"ok": True, "result": {"managed_nodes": manager.managed_node_ids()}}
         if command == "list_services":
@@ -537,7 +656,14 @@ def serve(socket_path: Path) -> None:
             arming_holds.start()
         except Exception:  # arming holds never keep the daemon from serving
             traceback.print_exc()
-        runtime = _DaemonRuntime(manager, arming_holds=arming_holds)
+        autoboot = None
+        try:
+            # Decided once, at this daemon start (docs: "Auto-boot").
+            autoboot = autoboot_policy.at_daemon_start()
+            print(f"[system_daemon] auto-boot: {autoboot.state}: {autoboot.detail}", flush=True)
+        except Exception:  # auto-boot never keeps the daemon from serving
+            traceback.print_exc()
+        runtime = _DaemonRuntime(manager, arming_holds=arming_holds, autoboot=autoboot)
         flight_data = None
         try:
             flight_data = FlightDataController(arming_holds=arming_holds)

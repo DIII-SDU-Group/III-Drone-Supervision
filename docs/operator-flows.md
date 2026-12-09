@@ -55,9 +55,13 @@ and `iii-runtime-api.service`, grouped by `iii.target`. Both run from the
 editable workspace: they source `/opt/ros/jazzy/setup.bash` and
 `/home/iii/ws/install/setup.bash`, read `/etc/iii/runtime.env` (profile, ROS
 domain, daemon socket `/run/iii/system_manager.sock`), and are reinstalled and
-restarted by `iii deploy dev --restart`. Starting them does not boot the ROS
-graph: boot and start it with `iii system boot` and `iii system start` on the
-Pi, or with **Start aircraft system** in the GUI.
+restarted by `iii deploy dev --restart`. When the daemon starts on a
+provisioned Pi it boots III by itself (auto-boot: the DDS agent and the arming
+authority run, the stack stays stopped; `iii system autoboot off` disables it,
+and an explicit `iii system shutdown` holds III down until the next `iii system
+boot`). Start the stack with `iii system start` on the Pi, or with **Start
+aircraft system** in the GUI. See the workspace's
+`docs/supervision-and-process-management.md`, section 8.
 
 On aircraft profiles the runtime API refuses runtime lifecycle commands unless
 live PX4 state shows the aircraft disarmed and landed, and it refuses arming and

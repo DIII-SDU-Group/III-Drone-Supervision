@@ -479,22 +479,34 @@ class SystemManager:
                 }
 
             profile = get_system_profile(profile_name)
+            previous_profile = self._profile_name
             self._profile_name = profile.name
             self._launch_generation += 1
             generation = self._launch_generation
             # The flight opens before anything is launched, so every node's
             # output lands in it.
             self._flight_call("on_boot", profile.name)
-            self._launch_service = LaunchService()
-            launch_description = self._build_launch_description(profile.name, generation)
-            self._build_services(profile.name)
-            self._launch_service.include_launch_description(launch_description)
-            self._launch_task = asyncio.get_running_loop().create_task(self._launch_service.run_async())
-            self._supervisor = Supervisor(
-                profile.build_supervision_config(),
-                monitor_node_states=False,
-                node=self._node,
-            )
+            # Everything that can fail comes before the launch runs, so a
+            # failed boot leaves nothing behind and can be tried again (the
+            # daemon's auto-boot retries).
+            supervisor = None
+            try:
+                launch_service = LaunchService()
+                launch_description = self._build_launch_description(profile.name, generation)
+                self._build_services(profile.name)
+                supervisor = Supervisor(
+                    profile.build_supervision_config(),
+                    monitor_node_states=False,
+                    node=self._node,
+                )
+                launch_service.include_launch_description(launch_description)
+                loop = asyncio.get_running_loop()
+            except BaseException:
+                self._discard_partial_boot(supervisor, previous_profile)
+                raise
+            self._launch_service = launch_service
+            self._launch_task = loop.create_task(launch_service.run_async())
+            self._supervisor = supervisor
             self._supervisor.state_change_callback = self._on_lifecycle_state_observed
             self._supervisor.state_sweep_callback = self._report_lifecycle_drift
             self._reported_drift = set()
@@ -513,6 +525,21 @@ class SystemManager:
             "boot_entities": boot_services,
             **self._log_location(),
         })
+
+    def _discard_partial_boot(self, supervisor, previous_profile: str | None) -> None:
+        """Undo what a failed boot built before its launch ran (lock held)."""
+        for service in getattr(self, "_service_runtimes", {}).values():
+            try:
+                service.destroy()
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                print(f"[system_manager] discarding a service of the failed boot failed: {exc}", flush=True)
+        self._service_runtimes = {}
+        if supervisor is not None:
+            try:
+                supervisor.destroy()
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                print(f"[system_manager] discarding the supervisor of the failed boot failed: {exc}", flush=True)
+        self._profile_name = previous_profile
 
     def _require_booted(self) -> None:
         if not self._booted or self._supervisor is None:

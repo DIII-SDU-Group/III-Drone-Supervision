@@ -1335,3 +1335,75 @@ def test_the_status_shows_the_scope_of_each_service(monkeypatch):
     assert statuses["arming_authority"]["scope"] == "boot"
     assert statuses["opti_track_pose_relay"]["scope"] == "start"
     assert statuses["micro_ros_agent"]["restarts"] == 0
+
+
+def test_a_failed_boot_leaves_nothing_behind_and_can_be_tried_again(monkeypatch):
+    """The daemon's auto-boot retries a failed boot: the failure must not leave
+    services, a supervisor or a running launch behind."""
+
+    manager = SystemManager.__new__(SystemManager)
+    manager._lock = Lock()
+    manager._booted = False
+    manager._profile_name = None
+    manager._launch_generation = 0
+    manager._entity_states = {}
+    manager._service_runtimes = {}
+    manager._launch_service = None
+    manager._launch_task = None
+    manager._supervisor = None
+    manager._node = None
+    manager._flight_data = None
+    manager._ensure_ros_runtime = lambda: None
+    manager.tmux_session_spec = lambda: {}
+    manager._return_with_health = lambda payload: payload
+    manager._start_boot_services = lambda **_kwargs: {}
+    monkeypatch.setattr(system_manager_module.time, "sleep", lambda _seconds: None)
+
+    destroyed = []
+
+    class _Service:
+        def destroy(self):
+            destroyed.append("service")
+
+    class _Supervisor:
+        def __init__(self, *_args, **_kwargs):
+            if attempts["supervisor_failures"]:
+                attempts["supervisor_failures"] -= 1
+                raise RuntimeError("supervisor could not be created")
+
+        def destroy(self):
+            destroyed.append("supervisor")
+
+    class _LaunchService:
+        def include_launch_description(self, _description):
+            return None
+
+        async def run_async(self):
+            attempts["launched"] += 1
+            await asyncio.sleep(0)
+
+    attempts = {"supervisor_failures": 1, "launched": 0}
+
+    def build_services(profile_name):
+        manager._service_runtimes = {"micro_ros_agent": _Service()}
+
+    monkeypatch.setattr(system_manager_module, "Supervisor", _Supervisor)
+    monkeypatch.setattr(system_manager_module, "LaunchService", _LaunchService)
+    manager._build_launch_description = lambda profile_name, generation: object()
+    manager._build_services = build_services
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="supervisor could not be created"):
+            manager.boot("hil")
+        failed_state = (manager._booted, manager._service_runtimes, manager._launch_task, manager._profile_name)
+        result = manager.boot("hil")
+        await asyncio.sleep(0)
+        return failed_state, result
+
+    failed_state, result = asyncio.run(exercise())
+
+    # Nothing of the failed attempt runs: no launch, no services, no profile.
+    assert failed_state == (False, {}, None, None)
+    assert destroyed == ["service"]
+    assert result["booted"] is True and manager._booted is True
+    assert attempts["launched"] == 1
