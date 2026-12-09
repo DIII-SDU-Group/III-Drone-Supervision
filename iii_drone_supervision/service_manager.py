@@ -532,6 +532,14 @@ class ServiceProcess:
         # Why the process is down on purpose for a moment (a restart after a
         # missing heartbeat), for the state.
         self._restarting_reason: str | None = None
+        # Automatic restarts in a row (reset once a run lasted
+        # restart_stable_after_sec). A stack service gives up after
+        # restart_max_attempts of them; a boot-level entity escalates (its
+        # health is an error) and keeps restarting.
+        self._consecutive_restarts = 0
+        self._gave_up = False
+        self._escalated = False
+        self._last_failure: str | None = None
         self._write_prepared_log()
 
     def _event(self, name: str, **fields) -> None:
@@ -541,6 +549,67 @@ class ServiceProcess:
             self._on_event(name, {"node": self.spec.service_id, **fields})
         except Exception:
             pass
+
+    def _count_restart(self, failure: str) -> str:
+        """Count one more automatic restart in a row (lock held): ``restart``,
+        ``give_up`` (a stack service past its attempts) or ``escalate`` (a
+        boot-level entity past them, the first time)."""
+        ran = time.monotonic() - (self._started_at or time.monotonic())
+        if ran >= self.spec.restart_stable_after_sec:
+            self._consecutive_restarts = 0
+            self._escalated = False
+        self._last_failure = failure
+        if self._consecutive_restarts >= self.spec.restart_max_attempts:
+            if not self.spec.boot_scoped:
+                self._gave_up = True
+                return "give_up"
+            first = not self._escalated
+            self._escalated = True
+            self._consecutive_restarts += 1
+            return "escalate" if first else "restart"
+        self._consecutive_restarts += 1
+        return "restart"
+
+    def _escalation_active(self) -> bool:
+        """Escalated and not yet stable again (lock held)."""
+        if not self._escalated:
+            return False
+        process = self._process
+        if process is not None and process.poll() is None and self._started_at is not None:
+            if time.monotonic() - self._started_at >= self.spec.restart_stable_after_sec:
+                return False
+        return True
+
+    def _after_automatic_restart(self, result: dict, reason: str) -> None:
+        """An automatic restart's start: ``node_started``, then ``node_recovered`` once it is ready."""
+        if not result.get("success") or result.get("already_running"):
+            return
+        with self._lock:
+            self._restart_count += 1
+            attempt = self._consecutive_restarts
+        self._event("node_started", reason=reason, pid=result.get("pid"),
+                    attempt=attempt, max_attempts=self.spec.restart_max_attempts)
+        ready, _detail = self.wait_ready(self.spec.ready_timeout_sec)
+        with self._lock:
+            current = self._process is not None and self._process.pid == result.get("pid")
+        if ready and current:
+            self._event("node_recovered", reason=self._last_failure or reason, attempt=attempt)
+
+    def _give_up_event(self, failure: str, *, gave_up: bool) -> None:
+        self._event(
+            "recovery_failed",
+            reason=failure,
+            attempts=self.spec.restart_max_attempts,
+            max_attempts=self.spec.restart_max_attempts,
+            gave_up=gave_up,
+            detail=(
+                f"gave up after {self.spec.restart_max_attempts} automatic restarts in a row; "
+                f"start it with `iii system service start {self.spec.service_id}`"
+                if gave_up else
+                f"{self.spec.restart_max_attempts} automatic restarts in a row; a boot-level entity keeps "
+                f"restarting every {self.spec.restart_backoff_max_sec:.0f} s"
+            ),
+        )
 
     def restart_delay(self) -> float:
         """The delay before the next automatic restart: doubles per quick exit, bounded."""
@@ -616,6 +685,7 @@ class ServiceProcess:
             self._generation += 1
             generation = self._generation
             self._stop_requested = False
+            self._gave_up = False
             self._monitor.reset()
             try:
                 # A command can resolve files (the profile parameter file);
@@ -694,17 +764,25 @@ class ServiceProcess:
         returncode = process.wait()
         restart = False
         delay = self.spec.restart_delay_sec
+        decision = None
+        failure = f"exited with return code {returncode}"
         with self._lock:
             current = self._process is process and self._generation == generation
             unexpected = current and not self._stop_requested
             if current:
                 self._exit_count += 1
                 self._last_returncode = returncode
-                self._process = None
                 restart = self.spec.restart_on_exit and not self._stop_requested
                 ran = time.monotonic() - (self._started_at or time.monotonic())
                 self._quick_exits = self._quick_exits + 1 if ran < QUICK_EXIT_SECONDS else 1
                 delay = self.restart_delay()
+                if restart:
+                    decision = self._count_restart(failure)
+                    if decision == "give_up":
+                        restart = False
+                    elif self._escalated:
+                        delay = max(delay, self.spec.restart_backoff_max_sec)
+                self._process = None
                 self._next_restart_in = delay if restart else None
 
         footer = self._run_separator(
@@ -716,13 +794,26 @@ class ServiceProcess:
         )
         self._write(footer)
         if unexpected:
-            self._event("node_stopped", reason=f"process exited (return code {returncode})")
+            self._event(
+                "node_stopped",
+                reason=f"process exited (return code {returncode})",
+                **({"restart_in_s": round(delay, 1)} if restart else {}),
+            )
+        if decision == "give_up":
+            self._write(
+                f"[system_manager] {self.spec.service_id} exited unexpectedly (return code {returncode}) after "
+                f"{self.spec.restart_max_attempts} automatic restarts in a row; giving up. Start it with "
+                f"`iii system service start {self.spec.service_id}`\n"
+            )
+            self._give_up_event(failure, gave_up=True)
+        elif decision == "escalate":
+            self._give_up_event(failure, gave_up=False)
 
         if restart and rclpy.ok():
             self._write(
                 f"[system_manager] {self.spec.service_id} exited unexpectedly (return code {returncode}); "
-                f"restarting in {delay:.1f} s (exit {self._quick_exits} in a row within "
-                f"{QUICK_EXIT_SECONDS:.0f} s of its start; the delay doubles up to "
+                f"restarting in {delay:.1f} s (automatic restart {self._consecutive_restarts} in a row; the delay "
+                f"doubles per exit within {QUICK_EXIT_SECONDS:.0f} s of its start, up to "
                 f"{self.spec.restart_backoff_max_sec:.0f} s)\n"
             )
             time.sleep(delay)
@@ -730,11 +821,7 @@ class ServiceProcess:
                 if self._stop_requested:
                     return
             result = self.start()
-            if result.get("success") and not result.get("already_running"):
-                with self._lock:
-                    self._restart_count += 1
-                self._event("node_started", reason=f"restarted automatically after {delay:.1f} s",
-                            pid=result.get("pid"))
+            self._after_automatic_restart(result, f"restarted automatically after {delay:.1f} s")
 
     def _watch_health(self) -> None:
         """Restart a running process whose heartbeat stays away (a hung process)."""
@@ -757,17 +844,29 @@ class ServiceProcess:
             self._unhealthy_since = since
             if now - since < limit:
                 continue
-            self._write(
-                f"[system_manager] {self.spec.service_id} runs but its heartbeat is missing for "
-                f"{now - since:.0f} s ({reason}); restarting it\n"
-            )
-            self._event("node_stopped", reason=f"heartbeat missing for {now - since:.0f} s ({reason})")
+            failure = f"heartbeat missing for {now - since:.0f} s ({reason})"
             with self._lock:
+                decision = self._count_restart(failure)
                 self._quick_exits += 1
                 delay = self.restart_delay()
+                if self._escalated:
+                    delay = max(delay, self.spec.restart_backoff_max_sec)
                 self._restarting_reason = (
-                    f"heartbeat missing for {now - since:.0f} s ({reason}); restarting in {delay:.1f} s"
+                    None if decision == "give_up" else f"{failure}; restarting in {delay:.1f} s"
                 )
+            self._write(
+                f"[system_manager] {self.spec.service_id} runs but its {failure}; "
+                + ("giving up after "
+                   f"{self.spec.restart_max_attempts} automatic restarts in a row\n"
+                   if decision == "give_up" else "restarting it\n")
+            )
+            self._event("node_stopped", reason=failure)
+            if decision == "give_up":
+                self.stop()
+                self._give_up_event(failure, gave_up=True)
+                return
+            if decision == "escalate":
+                self._give_up_event(failure, gave_up=False)
             self.stop()
             time.sleep(delay)
             with self._lock:
@@ -776,9 +875,8 @@ class ServiceProcess:
             result = self.start()
             if result.get("success"):
                 with self._lock:
-                    self._restart_count += 1
                     self._stop_requested = False
-                self._event("node_started", reason="restarted after a missing heartbeat", pid=result.get("pid"))
+            self._after_automatic_restart(result, "restarted after a missing heartbeat")
 
     def stop(self) -> dict:
         with self._lock:
@@ -819,6 +917,14 @@ class ServiceProcess:
             return stop_result
         return self.start()
 
+    def reset_restarts(self) -> None:
+        """The operator acted on it (start, restart): automatic restarts count from zero."""
+        with self._lock:
+            self._consecutive_restarts = 0
+            self._gave_up = False
+            self._escalated = False
+            self._last_failure = None
+
     def wait_ready(self, timeout_sec: float) -> tuple[bool, str]:
         deadline = time.monotonic() + timeout_sec
         last_reason = "not checked"
@@ -855,6 +961,13 @@ class ServiceProcess:
                 "restarts": self._restart_count,
                 "quick_exits": self._quick_exits,
                 "next_restart_in_s": self._next_restart_in,
+                "consecutive_restarts": self._consecutive_restarts,
+                "max_restarts": self.spec.restart_max_attempts,
+                # A stack service that stopped restarting itself.
+                "gave_up": self._gave_up,
+                # A boot-level entity past its restarts in a row (its health is an error).
+                "escalated": self._escalation_active(),
+                "last_failure": self._last_failure,
             }
 
     @property
@@ -879,6 +992,8 @@ class ServiceProcess:
             stop_requested = self._stop_requested
             next_restart_in = self._next_restart_in
             restarting_reason = self._restarting_reason
+            gave_up = self._gave_up
+            last_failure = self._last_failure
 
         state_detail: str | None = None
         detail = None
@@ -907,6 +1022,13 @@ class ServiceProcess:
                 state, state_detail = "not_ready", restarting_reason
             elif start_count == 0:
                 state, state_detail = "stopped", "not started yet"
+            elif gave_up:
+                state = "exited"
+                state_detail = (
+                    f"{last_failure or f'exited with return code {last_returncode}'}; gave up after "
+                    f"{self.spec.restart_max_attempts} automatic restarts in a row (start it with "
+                    f"`iii system service start {self.spec.service_id}`)"
+                )
             elif stop_requested:
                 state, state_detail = "stopped", "stopped"
             else:
