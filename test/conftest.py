@@ -13,6 +13,53 @@ for candidate in [
         sys.path.insert(0, str(candidate))
 
 
+# --- A ROS domain of the session's own ----------------------------------------
+# The same block is in the test conftest of Configuration, Supervision, Runtime
+# and Simulation; keep the copies identical.
+#
+# pytest inherits the shell's ROS domain, 0 in the devcontainer: the domain of
+# a developer SIM, and of every other test run in the container. Supervision's
+# flight record integration test published its fake mission
+# ("integration-hover") there, into the running SIM's flight record
+# (2026-12-09). Before any test initializes rclpy or starts a ROS subprocess,
+# the session takes a coordinated free domain, never the inherited one or a
+# live stack's, with discovery limited to this host; subprocesses inherit it.
+# A process that test/ros_domain_isolated_runner.py already isolated keeps its
+# domain. Tests that pick their own domain still do.
+
+import contextlib as _ros_contextlib
+import os as _ros_os
+
+_LIVE_STACK_DOMAINS = {42, 74}  # III_HIL_ROS_DOMAIN_ID and III_DATASET_ROS_DOMAIN_ID defaults
+_ROS_DOMAIN_HOLD = _ros_contextlib.ExitStack()
+
+
+def _reserved_ros_domains() -> set[int]:
+    reserved = set(_LIVE_STACK_DOMAINS)
+    for name in ("ROS_DOMAIN_ID", "III_HIL_ROS_DOMAIN_ID", "III_DATASET_ROS_DOMAIN_ID"):
+        value = _ros_os.environ.get(name, "").strip()
+        if value.isdigit():
+            reserved.add(int(value))
+    return reserved
+
+
+def _take_private_ros_domain() -> None:
+    if _ros_os.environ.get("III_ROS_TEST_DOMAIN_ISOLATED") == "1":
+        return
+    try:
+        import domain_coordinator
+    except ImportError:  # no ROS: nothing here can join a graph
+        return
+    candidates = iter([domain for domain in range(1, 101) if domain not in _reserved_ros_domains()] * 2)
+    domain = _ROS_DOMAIN_HOLD.enter_context(domain_coordinator.domain_id(lambda: next(candidates)))
+    _ros_os.environ["ROS_DOMAIN_ID"] = str(domain)
+    _ros_os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+    _ros_os.environ["III_ROS_TEST_DOMAIN_ISOLATED"] = "1"
+
+
+_take_private_ros_domain()
+
+
 # --- Live configuration roots: isolated and guarded ------------------------
 # The same block is in the test conftest of every III package whose tests can
 # reach the developer configuration (Configuration, Supervision, Runtime, GC,

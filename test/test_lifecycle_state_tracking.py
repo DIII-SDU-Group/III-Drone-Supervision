@@ -33,8 +33,9 @@ def _wait(predicate, timeout_s=10.0):
 def ros():
     initialized_here = not rclpy.ok()
     if initialized_here:
-        # A domain of its own: no live stack is disturbed and none answers.
-        rclpy.init(domain_id=150 + os.getpid() % 80)
+        # The session's own coordinated domain (conftest): no live stack is
+        # disturbed and none answers.
+        rclpy.init()
     executor = MultiThreadedExecutor()
     spinner = threading.Thread(target=executor.spin, daemon=True)
     spinner.start()

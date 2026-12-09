@@ -80,6 +80,11 @@ def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
     executable = flight_recorder_executable() if recorder_name == "flight_recorder" else None
     if recorder_name == "flight_recorder" and executable is None:
         pytest.skip("iii_drone_core's flight_recorder is not installed")
+    # It publishes a fake mission and configuration updates on the real topic
+    # names: only ever in the session's own domain on this host (conftest),
+    # never into a running SIM's flight record.
+    assert os.environ.get("III_ROS_TEST_DOMAIN_ISOLATED") == "1", "no private ROS domain (conftest)"
+    assert os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") == "LOCALHOST"
     if not rclpy.ok():
         rclpy.init()
     workspace = tmp_path / "ws"
