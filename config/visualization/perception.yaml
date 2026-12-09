@@ -5,7 +5,7 @@
 #
 # hough_transformer publishes no image, only the cable yaw angle. The
 # perception nodes publish once they run (/perception/begin_running).
-description: mmWave point cloud, compressed cable-camera image, Hough and direction outputs, power-line map, TF.
+description: mmWave point cloud, compressed cable-camera image, Hough and direction outputs, power-line map, TF, PX4's EKF origin (for the true structure).
 rviz: rviz/perception.rviz
 topics:
   - name: /tf
@@ -50,3 +50,10 @@ topics:
     type: iii_drone_interfaces/msg/Powerline
     qos: {reliability: reliable, durability: volatile, depth: 1}
     max_rate_hz: 5
+  # PX4's EKF origin (ref_lat/ref_lon/ref_alt) for the ground layers on the
+  # laptop (ground_layers_node.py: the site's true structure and the stored
+  # overviews in world). 1 Hz of a ~200-byte message; origin changes are rare.
+  - name: /fmu/out/vehicle_local_position
+    type: px4_msgs/msg/VehicleLocalPosition
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 1

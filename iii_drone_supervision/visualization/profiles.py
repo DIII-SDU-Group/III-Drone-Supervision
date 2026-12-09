@@ -52,6 +52,9 @@ MAX_DOMAIN_ID = 101
 RELIABILITY = ("reliable", "best_effort")
 DURABILITY = ("volatile", "transient_local")
 # Too heavy for the Wi-Fi link at their native rate: always rate-limited.
+# Published on the ground computer by ground_layers_node.py (the site's true
+# structure and the stored overviews), never forwarded: RViz views may show them.
+GROUND_LAYER_TOPICS = ("/viz/ground/site_truth", "/viz/ground/overviews")
 RATE_LIMITED_TYPES = ("sensor_msgs/msg/PointCloud2", "sensor_msgs/msg/CompressedImage")
 REFUSED_TYPES = {
     "sensor_msgs/msg/Image": "raw images are never forwarded; use the .../compressed topic (sensor_msgs/msg/CompressedImage)",

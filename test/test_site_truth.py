@@ -1,0 +1,259 @@
+"""The site's true structure: geodesy, the world-frame projection, origin changes and the datum estimate."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import random
+
+import pytest
+import yaml
+
+from iii_drone_supervision.visualization import profiles, site_truth
+from iii_drone_supervision.visualization.ground_layers_node import GroundLayers
+
+PACKAGE = Path(__file__).resolve().parents[1]
+
+
+def _workspace_candidates() -> list[Path]:
+    """This checkout and, for a git worktree, the main checkout (submodules and flight data live there)."""
+    root = PACKAGE.parents[1]
+    found = [root]
+    for parent in root.parents:
+        if (parent / ".git").is_dir() and (parent / "deps" / "submodule-lock.txt").is_file():
+            found.append(parent)
+            break
+    return found
+
+
+def _find(relative: str) -> Path | None:
+    for root in _workspace_candidates():
+        if (root / relative).exists():
+            return root / relative
+    return None
+
+
+SITE = _find("deployment/sites/hca/powerline_truth.yaml")
+CONDUCTORS = _find("src/III-Drone-Simulation/Gazebo-simulation-assets/world_models/hcaa_pylon_setup/conductors.yaml")
+FIELD_BAG = _find("flight-data/real/2026-12-08/2026-12-08_14-36-17Z/rosbag")
+
+
+def origin(lat: float, lon: float, alt: float = 0.0, stamp: int = 1) -> site_truth.Origin:
+    return site_truth.Origin(stamp, lat, lon, alt)
+
+
+# ------------------------------------------------- the projection (PX4 = overview provider)
+
+# PX4 lib/geo MapProjection outputs, the same vectors as III-Drone-Mission's
+# test/overview_gnss_persistence_test.cpp (MatchesPx4MapProjection*).
+PX4_REPROJECT = [
+    (55.367500000, 10.431200000, 0.000, 0.000, 55.367500000000, 10.431200000000),
+    (55.367500000, 10.431200000, 123.250, -47.500, 55.368608411574, 10.430448316403),
+    (55.367500000, 10.431200000, 1500.000, 2500.000, 55.380983434910, 10.470774673087),
+    (55.367500000, 10.431200000, -4200.000, 3100.000, 55.329718683284, 10.480209092996),
+    (47.397742000, 8.545594000, 812.500, -1937.750, 47.405046105731, 8.519845894351),
+    (-33.900000000, 18.400000000, -2500.000, -1200.000, -33.922482356881, 18.386994522429),
+]
+PX4_PROJECT = [
+    (55.367500000, 10.431200000, 55.376500000, 10.451200000, 1000.9358, 1263.5775),
+    (55.367500000, 10.431200000, 55.350000000, 10.390000000, -1945.1407, -2604.7131),
+    (47.397742000, 8.545594000, 47.410000000, 8.520000000, 1363.3441, -1925.9712),
+]
+
+
+def test_world_projection_matches_px4_and_the_overview_provider_to_the_millimetre():
+    for lat0, lon0, x, y, lat, lon in PX4_REPROJECT:
+        got = site_truth.world_to_gnss(x, -y, 0.0, origin(lat0, lon0))  # world y = -east
+        assert got[0] == pytest.approx(lat, abs=1e-9) and got[1] == pytest.approx(lon, abs=1e-9)  # 0.1 mm
+    for lat0, lon0, lat, lon, x, y in PX4_PROJECT:
+        north, west, _ = site_truth.gnss_to_world(lat, lon, 0.0, origin(lat0, lon0))
+        assert north == pytest.approx(x, abs=1e-3) and -west == pytest.approx(y, abs=1e-3)
+
+
+def test_world_axes_are_north_west_up_about_a_float32_ref_alt():
+    o = origin(55.0, 10.0, -0.91409206390380859)
+    assert o.ref_alt_m == pytest.approx(-0.914092063903808, abs=1e-12)  # float32, as PX4 sends it
+    assert site_truth.world_to_gnss(100.0, 0.0, 0.0, o)[0] > 55.0
+    assert site_truth.world_to_gnss(0.0, 100.0, 0.0, o)[1] < 10.0
+    assert site_truth.gnss_to_world(55.0, 10.0, 16.0, o)[2] == pytest.approx(16.0 - o.ref_alt_m, abs=1e-12)
+    rng = random.Random(3)
+    for _ in range(200):
+        world = (rng.uniform(-3000, 3000), rng.uniform(-3000, 3000), rng.uniform(-100, 100))
+        back = site_truth.gnss_to_world(*site_truth.world_to_gnss(*world, o), o)
+        assert math.dist(back, world) < 1e-6
+
+
+# ----------------------------------------------------------- extraction geodesy
+
+
+def test_gazebo_enu_round_trips_through_wgs84():
+    rng = random.Random(7)
+    for _ in range(200):
+        enu = (rng.uniform(-200, 200), rng.uniform(-200, 200), rng.uniform(-5, 40))
+        geo = site_truth.enu_to_geodetic(*enu, 55.47009678, 10.32940528, 16.0)
+        assert math.dist(site_truth.geodetic_to_enu(*geo, 55.47009678, 10.32940528, 16.0), enu) < 1e-6
+    # 100 m north at 55.47 deg is 0.000898 deg of latitude on WGS84.
+    lat, lon, h = site_truth.enu_to_geodetic(0.0, 100.0, 0.0, 55.47009678, 10.32940528, 16.0)
+    assert lat - 55.47009678 == pytest.approx(100.0 / 111334.0, rel=2e-3) and lon == pytest.approx(10.32940528)
+
+
+@pytest.mark.skipif(SITE is None, reason="no site file in this checkout")
+def test_the_site_file_holds_the_sim_conductors_and_pylons():
+    site = site_truth.load_site(SITE)
+    assert [c.id for c in site.conductors] == ["conductor_1", "conductor_2", "conductor_3", "conductor_4"]
+    assert len(site.pylons) == 2 and site.vertical_datum and site.ground_alt == pytest.approx(16.0)
+    raw = yaml.safe_load(SITE.read_text())
+    gz = raw["source"]["gazebo_origin"]
+    lat0, lon0, h0 = gz["latitude_deg"], gz["longitude_deg"], gz["elevation_m"]
+    if CONDUCTORS is not None:
+        samples = yaml.safe_load(CONDUCTORS.read_text())["conductors"]
+        for conductor, raw_conductor in zip(site.conductors, samples):
+            for point, sample in zip(conductor.points, raw_conductor["samples"]):
+                back = site_truth.geodetic_to_enu(point.lat, point.lon, point.alt, lat0, lon0, h0)
+                assert math.dist(back, sample) < 2e-3  # the file rounds to 1e-10 deg and 0.1 mm
+    # The pylons stand at the conductor ends: the first and last sample of each
+    # conductor lie inside a pylon's footprint (in Gazebo ENU).
+    footprints = []
+    for pylon in site.pylons:
+        corners = [site_truth.geodetic_to_enu(q.lat, q.lon, q.alt, lat0, lon0, h0) for q in pylon.footprint]
+        footprints.append((min(c[0] for c in corners), max(c[0] for c in corners),
+                           min(c[1] for c in corners), max(c[1] for c in corners)))
+        assert pylon.top_alt - pylon.base_alt == pytest.approx(9.71, abs=0.05)
+    for conductor in site.conductors:
+        for end in (conductor.points[0], conductor.points[-1]):
+            e, n, _ = site_truth.geodetic_to_enu(end.lat, end.lon, end.alt, lat0, lon0, h0)
+            assert any(x0 - 0.5 <= e <= x1 + 0.5 and y0 - 0.5 <= n <= y1 + 0.5 for x0, x1, y0, y1 in footprints)
+
+
+@pytest.mark.skipif(SITE is None, reason="no site file in this checkout")
+def test_field_alignment_applies_to_real_flights_only():
+    site = site_truth.load_site(SITE)
+    assert site.alignment_for("real") is not None and site.alignment_for("sim") is None
+    o = origin(55.470206325183696, 10.329188222818917, -0.914)
+    plain = site_truth.site_in_world(site, o)
+    shifted = site_truth.site_in_world(site, o, alignment=site.field_alignment)
+    a, b = plain["conductors"]["conductor_1"][0], shifted["conductors"]["conductor_1"][0]
+    assert b[0] - a[0] == pytest.approx(site.field_alignment.north_m)
+    assert b[1] - a[1] == pytest.approx(-site.field_alignment.east_m)
+
+
+def test_pylon_alignment_pairs_captures_by_agreement():
+    site = _square_site()
+    ref = site.pylons[0].footprint[0]
+    o = origin(ref.lat, ref.lon)
+    shift = (4.0, -7.0)  # north, west in world
+
+    def captured(pylon):
+        cx = sum(site_truth.gnss_to_world(q.lat, q.lon, 0, o)[0] for q in pylon.footprint) / 4
+        cy = sum(site_truth.gnss_to_world(q.lat, q.lon, 0, o)[1] for q in pylon.footprint) / 4
+        return site_truth.GeoPoint(*site_truth.world_to_gnss(cx + shift[0], cy + shift[1], 10.0, o))
+
+    north, east, spread = site_truth.pylon_alignment(site, [captured(site.pylons[1]), captured(site.pylons[0])])
+    assert north == pytest.approx(4.0, abs=1e-6) and east == pytest.approx(7.0, abs=1e-6) and spread < 1e-6
+
+
+# ------------------------------------------------------- origin and datum
+
+
+def _square_site(alignment: dict | None = None) -> site_truth.Site:
+    lat0, lon0 = 55.47, 10.33
+
+    def geo(e, n, u):
+        return list(site_truth.enu_to_geodetic(e, n, u, lat0, lon0, 16.0))
+
+    raw = {
+        "format": site_truth.SITE_FORMAT, "format_version": 1, "site": "test", "horizontal_datum": "WGS84",
+        "vertical_datum": {"name": "test"}, "ground": {"altitude_m": 16.0},
+        "conductors": [{"id": "c1", "points": [geo(0, 0, 8), geo(30, 0, 8)]}],
+        "pylons": [{"id": f"p{i}", "base_altitude_m": 16.0, "top_altitude_m": 26.0,
+                    "footprint": [geo(x, -1, 0), geo(x + 2, -1, 0), geo(x + 2, 1, 0), geo(x, 1, 0)]}
+                   for i, x in ((1, -1), (2, 29))],
+    }
+    if alignment:
+        raw["field_alignment"] = alignment
+    return site_truth.parse_site(raw)
+
+
+def test_layers_reproject_when_the_px4_origin_changes():
+    layers = GroundLayers(_square_site(), datum_offset=0.0)
+    assert not layers.needs_publish()  # nothing to draw without an origin
+    a = origin(55.47, 10.33, 1.0, stamp=10)
+    assert layers.update_origin(a) and layers.needs_publish()
+    first = layers.truth()["conductors"]["c1"][0]
+    layers.mark_published()
+    assert not layers.update_origin(origin(55.47, 10.33, 1.0, stamp=10)) and not layers.needs_publish()
+    b = origin(55.4701, 10.3302, 3.0, stamp=20)  # a new EKF origin ~11 m north, ~13 m east, 2 m higher
+    assert layers.update_origin(b) and layers.needs_publish()
+    second = layers.truth()["conductors"]["c1"][0]
+    # Same place on Earth: the shift is the old origin's position in the new frame.
+    expected = site_truth.gnss_to_world(a.ref_lat_deg, a.ref_lon_deg, a.ref_alt_m, b)
+    assert math.dist([second[i] - first[i] for i in range(3)], expected) < 1e-3
+    # And the projection is exactly the overview provider's under the new origin.
+    p = layers.site.conductors[0].points[0]
+    assert math.dist(second, site_truth.gnss_to_world(p.lat, p.lon, p.alt, b)) < 1e-9
+
+
+def test_datum_auto_estimate_waits_for_the_ground_and_ignores_flight():
+    layers = GroundLayers(_square_site(), datum_offset="auto", clearance_m=0.1, required_samples=5)
+    layers.update_origin(origin(55.47, 10.33, -0.9))
+    assert "provisional" in layers.datum_text() and layers.datum_offset == 0.0
+    for i in range(20):  # flying: ignored
+        layers.add_ground_sample(t_s=i, landed=False, z_ned=-10.0)
+    assert layers.estimator.offset() is None
+    for i in range(20, 30):  # standing: PX4 altitude -0.9 + 17.0 = 16.1 m, minus 0.1 clearance, minus 16.0 ground
+        layers.add_ground_sample(t_s=i, landed=True, z_ned=-17.0)
+    assert layers.datum_offset == pytest.approx(0.0, abs=1e-5)
+    assert "auto" in layers.datum_text() and layers.needs_publish()
+    fixed = GroundLayers(_square_site(), datum_offset="-0.5")
+    fixed.update_origin(origin(55.47, 10.33))
+    assert fixed.datum_offset == -0.5 and fixed.truth()["ground_z"] == pytest.approx(15.5)
+
+
+@pytest.mark.skipif(FIELD_BAG is None or SITE is None, reason="the 2026-12-08 field bag is not pulled here")
+def test_datum_auto_estimate_on_a_recorded_pre_takeoff_segment():
+    """2026-12-08 14:36, P2 approach flight: 60 s standing on the ground before takeoff (519 s)."""
+    rosbag2_py = pytest.importorskip("rosbag2_py")
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
+    layers = GroundLayers(site_truth.load_site(SITE), profile="real", datum_offset="auto")
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(FIELD_BAG)), rosbag2_py.ConverterOptions("", ""))
+    types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+    topics = ["/fmu/out/vehicle_local_position", "/fmu/out/vehicle_land_detected"]
+    reader.set_filter(rosbag2_py.StorageFilter(topics=topics))
+    classes = {name: get_message(types[name]) for name in topics}
+    start, landed = None, None
+    while reader.has_next():
+        name, data, stamp = reader.read_next()
+        start = stamp if start is None else start
+        if stamp - start > 60e9:
+            break
+        msg = deserialize_message(data, classes[name])
+        if name.endswith("land_detected"):
+            landed = bool(msg.landed)
+        elif landed is not None:
+            layers.update_origin(site_truth.origin_from_local_position(msg))
+            layers.add_ground_sample(t_s=msg.timestamp * 1e-6, landed=landed, z_ned=float(msg.z))
+    assert layers.origin is not None and layers.origin.ref_alt_m == pytest.approx(-0.914, abs=1e-3)
+    offset = layers.estimator.offset()
+    assert offset is not None
+    # PX4 put the standing aircraft at 16.06 m AMSL: the SIM world's 16.0 m elevation is ~AMSL.
+    assert offset == pytest.approx(-0.04, abs=0.1)
+
+
+# ------------------------------------------------------------- RViz views
+
+
+def test_the_replay_view_shows_profile_and_ground_layer_topics_only():
+    directory = PACKAGE / "config" / "visualization"
+    known = {t for name in profiles.available_profiles(directory)
+             for t in profiles.load_profile(name, directory).topic_names}
+    path = directory / "rviz" / "replay.rviz"
+    assert profiles.rviz_fixed_frame(path) == "world"
+    shown = {topic for _, topic in profiles.rviz_topics(path)}
+    assert shown <= known | set(profiles.GROUND_LAYER_TOPICS), shown - known
+    assert set(profiles.GROUND_LAYER_TOPICS) <= shown
+    perception = {topic for _, topic in profiles.rviz_topics(directory / "rviz" / "perception.rviz")}
+    assert set(profiles.GROUND_LAYER_TOPICS) <= perception
+    assert "/fmu/out/vehicle_local_position" in profiles.load_profile("perception", directory).topic_names

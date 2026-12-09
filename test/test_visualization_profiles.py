@@ -79,6 +79,8 @@ TOPIC_SOURCES = {
     "/mission/powerline_overview_provider/overview_status": (
         "III-Drone-Mission/src/mission/powerline_overview_provider_node/powerline_overview_provider_node.cpp",
         '"overview_status"', "/mission/powerline_overview_provider"),
+    "/fmu/out/vehicle_local_position": (
+        "../PX4-Autopilot/src/modules/uxrce_dds_client/dds_topics.yaml", "/fmu/out/vehicle_local_position", None),
     "/payload/charger_gripper/gripper_status": (
         "III-Drone-Core/scripts/payload/charger_gripper_node/charger_gripper_node.py", '"gripper_status"',
         "/payload/charger_gripper"),
@@ -154,6 +156,8 @@ def test_rviz_configurations_show_only_profile_topics_with_matching_qos():
         assert shown, profile.name
         for display_class, topic_name in shown:
             assert display_class.startswith("rviz_default_plugins/")
+            if topic_name in profiles.GROUND_LAYER_TOPICS:
+                continue  # published on the laptop, not forwarded
             topic = profile.topic(topic_name)  # KeyError: RViz shows a topic the profile does not forward
             settings = next(d["Topic"] for d in displays if d.get("Topic", {}).get("Value") == topic_name)
             # A reliable reader never matches a best-effort writer.

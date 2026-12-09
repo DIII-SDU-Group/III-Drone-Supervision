@@ -1,5 +1,6 @@
 # RViz configuration of the visualization profile `perception` (../perception.yaml).
-# Every display's topic and QoS match the profile; docs/live-visualization.md.
+# Every display's topic and QoS match the profile, except the ground layers (/viz/ground/*), which
+# ground_layers_node.py publishes on the laptop; docs/live-visualization.md.
 Panels:
 - Class: rviz_common/Displays
   Name: Displays
@@ -151,6 +152,28 @@ Visualization Manager:
       History Policy: Keep Last
       Reliability Policy: Reliable
       Value: /perception/pl_dir_computer/powerline_direction_pose
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: True structure (site file, ground layers)
+    Namespaces: {}
+    Topic:
+      Depth: 5
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /viz/ground/site_truth
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: Stored overviews (files, ground layers)
+    Namespaces: {}
+    Topic:
+      Depth: 5
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /viz/ground/overviews
     Value: true
   Enabled: true
   Global Options:
