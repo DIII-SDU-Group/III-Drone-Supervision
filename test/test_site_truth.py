@@ -1,10 +1,14 @@
-"""The site's true structure: geodesy, the world-frame projection, origin changes and the datum estimate."""
+"""The site's true structure: geodesy, the world-frame projection, the world's meshes and conductor cylinders,
+origin changes and the datum estimate."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
 import random
+import re
+import struct
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
@@ -34,7 +38,10 @@ def _find(relative: str) -> Path | None:
 
 
 SITE = _find("deployment/sites/hca/powerline_truth.yaml")
-CONDUCTORS = _find("src/III-Drone-Simulation/Gazebo-simulation-assets/world_models/hcaa_pylon_setup/conductors.yaml")
+ASSETS = "src/III-Drone-Simulation/Gazebo-simulation-assets"
+CONDUCTORS = _find(f"{ASSETS}/world_models/hcaa_pylon_setup/conductors.yaml")
+MODEL_SDF = _find(f"{ASSETS}/world_models/hcaa_pylon_setup/model.sdf")
+WORLD_SDF = _find(f"{ASSETS}/worlds/hca_full_pylon_setup.sdf")
 FIELD_BAG = _find("flight-data/real/2026-12-08/2026-12-08_14-36-17Z/rosbag")
 
 
@@ -101,7 +108,7 @@ def test_gazebo_enu_round_trips_through_wgs84():
 def test_the_site_file_holds_the_sim_conductors_and_pylons():
     site = site_truth.load_site(SITE)
     assert [c.id for c in site.conductors] == ["conductor_1", "conductor_2", "conductor_3", "conductor_4"]
-    assert len(site.pylons) == 2 and site.vertical_datum and site.ground_alt == pytest.approx(16.0)
+    assert len(site.pylons) == 2 and site.vertical_datum and site.ground_alt == pytest.approx(15.97, abs=1e-4)
     raw = yaml.safe_load(SITE.read_text())
     gz = raw["source"]["gazebo_origin"]
     lat0, lon0, h0 = gz["latitude_deg"], gz["longitude_deg"], gz["elevation_m"]
@@ -152,6 +159,113 @@ def test_pylon_alignment_pairs_captures_by_agreement():
     assert north == pytest.approx(4.0, abs=1e-6) and east == pytest.approx(7.0, abs=1e-6) and spread < 1e-6
 
 
+# ----------------------------------------------------- the world's meshes
+
+
+def _stl_corners(path: Path) -> list[tuple[float, float, float]]:
+    data = path.read_bytes()
+    (count,) = struct.unpack_from("<I", data, 80)
+    assert len(data) == 84 + 50 * count
+    corners = []
+    for i in range(count):
+        values = struct.unpack_from("<12f", data, 84 + 50 * i)
+        corners += [values[3:6], values[6:9], values[9:12]]
+    return corners
+
+
+def test_meshes_are_placed_through_the_projection_with_yaw_alignment_and_datum(tmp_path):
+    site = site_truth.parse_site({
+        "format": site_truth.SITE_FORMAT, "format_version": 2, "site": "t", "horizontal_datum": "WGS84",
+        "vertical_datum": {"name": "t"}, "ground": {"altitude_m": 16.0},
+        "conductors": [{"id": "c", "points": [[55.47, 10.33, 20.0], [55.4701, 10.33, 20.0]]}],
+        "pylons": [{"id": "p", "base_altitude_m": 16.0, "top_altitude_m": 26.0, "footprint": [[55.47, 10.33, 16.0]],
+                    "mesh": {"file": "meshes/p.stl", "position": [55.47, 10.33, 16.0], "yaw_deg": 30.0}}],
+        "field_alignment": {"north_m": 5.0, "east_m": -20.0, "applies_to": ["real"]},
+    }, tmp_path / "site.yaml")
+    o = origin(55.47, 10.33, 1.0)
+    plain = site_truth.site_in_world(site, o)["pylons"]["p"]["mesh"]
+    # At the origin; 30 deg counterclockwise from east is -60 deg from north in world (x north, y west), up to
+    # the turn of directions between the WGS84 ellipsoid (Gazebo) and PX4's sphere (0.05 deg at 55 deg north):
+    # the mesh turns with the projected conductors and footprints.
+    assert plain["position"] == pytest.approx((0.0, 0.0, 15.0), abs=1e-9)
+    assert math.degrees(plain["yaw"]) == pytest.approx(-60.0, abs=0.1)
+    assert plain["scale"] == 1.0 and plain["rgba"] is None
+    assert plain["path"] == (tmp_path / "meshes" / "p.stl").resolve()
+    moved = site_truth.site_in_world(site, o, datum_offset_m=-0.5, alignment=site.field_alignment)["pylons"]["p"]["mesh"]
+    assert moved["position"] == pytest.approx((5.0, 20.0, 14.5), abs=1e-9)  # 5 m north, 20 m west, 0.5 m down
+    assert moved["yaw"] == pytest.approx(plain["yaw"], abs=1e-12)
+    # About another origin 2 km away the yaw follows the projection (PX4's azimuthal frame) as well.
+    far = site_truth.site_in_world(site, origin(55.48, 10.36))["pylons"]["p"]["mesh"]
+    assert math.degrees(far["yaw"]) == pytest.approx(math.degrees(plain["yaw"]), abs=0.05)
+
+
+def test_conductor_cylinders_join_consecutive_points_with_overlap():
+    cylinders = site_truth.segment_cylinders([(0, 0, 0), (3, 4, 0), (3, 4, 0), (3, 4, 2)], 0.0125)
+    assert len(cylinders) == 2  # the repeated point draws nothing
+    assert cylinders[0]["centre"] == pytest.approx((1.5, 2.0, 0.0)) and cylinders[0]["length"] == pytest.approx(5.025)
+    assert cylinders[0]["axis"] == pytest.approx((0.6, 0.8, 0.0))
+    rng = random.Random(5)
+    for _ in range(100):
+        axis = [rng.uniform(-1, 1) for _ in range(3)]
+        norm = math.sqrt(sum(v * v for v in axis))
+        axis = [v / norm for v in axis]
+        x, y, z, w = site_truth.quaternion_z_to(axis)
+        # The rotated +z (third column of the rotation matrix).
+        rotated = (2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y))
+        assert rotated == pytest.approx(axis, abs=1e-9)
+    assert site_truth.quaternion_z_to((0.0, 0.0, -1.0)) == (1.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.skipif(None in (CONDUCTORS, MODEL_SDF, WORLD_SDF), reason="Gazebo-simulation-assets is not checked out")
+def test_conductor_cylinders_are_the_sim_worlds_collision_cylinders():
+    """The same cylinders as the world's model.sdf conductor collisions: centre, length, axis and radius."""
+    raw = yaml.safe_load(CONDUCTORS.read_text())
+    include = re.search(r"<uri>model://hcaa_pylon_setup</uri>\s*<pose[^>]*>([^<]+)</pose>", WORLD_SDF.read_text())
+    offset = [float(v) for v in include.group(1).split()[:3]]
+    collisions = {}
+    for collision in ET.fromstring(MODEL_SDF.read_text()).iter("collision"):
+        if "_segment_" in collision.get("name"):
+            x, y, z, _roll, pitch, yaw = (float(v) for v in collision.findtext("pose").split())
+            collisions[collision.get("name")] = ((x + offset[0], y + offset[1], z + offset[2]), pitch, yaw,
+                                                 float(collision.findtext(".//radius")),
+                                                 float(collision.findtext(".//length")))
+    drawn = 0
+    for conductor in raw["conductors"]:
+        for index, cylinder in enumerate(site_truth.segment_cylinders(conductor["samples"],
+                                                                      raw["conductor_radius_m"])):
+            centre, pitch, yaw, radius, length = collisions[f"{conductor['id']}_segment_{index:02d}"]
+            assert cylinder["centre"] == pytest.approx(centre, abs=2e-6)
+            assert cylinder["length"] == pytest.approx(length, abs=2e-6) and radius == raw["conductor_radius_m"]
+            axis = (math.sin(pitch) * math.cos(yaw), math.sin(pitch) * math.sin(yaw), math.cos(pitch))
+            assert cylinder["axis"] == pytest.approx(axis, abs=1e-6)
+            drawn += 1
+    assert drawn == len(collisions) == 96
+
+
+@pytest.mark.skipif(SITE is None, reason="no site file in this checkout")
+def test_the_site_meshes_exist_and_sit_on_the_pylon_boxes():
+    """Each pylon's STL, placed by its world pose (SIM and real), fills its bounding box from the world's mesh."""
+    site = site_truth.load_site(SITE)
+    assert all(path.is_file() for path in site.mesh_paths()), site.mesh_paths()
+    assert site.ground_mesh is not None and site.ground_mesh.rgba is None  # the ground uses its texture
+    o = origin(55.470206325183696, 10.329188222818917, -0.914)
+    for alignment in (None, site.field_alignment):
+        world = site_truth.site_in_world(site, o, alignment=alignment)
+        for pylon in world["pylons"].values():
+            pose = pylon["mesh"]
+            c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+            corners = _stl_corners(pose["path"])
+            placed = [(pose["position"][0] + pose["scale"] * (c * x - s * y),
+                       pose["position"][1] + pose["scale"] * (s * x + c * y),
+                       pose["position"][2] + pose["scale"] * z) for x, y, z in corners]
+            # The box (axis-aligned in Gazebo ENU) is a rectangle in world, up to the projection's scale (~0.3 %).
+            box = pylon["base"] + pylon["top"]
+            for axis in range(3):
+                low, high = min(p[axis] for p in box), max(p[axis] for p in box)
+                assert min(p[axis] for p in placed) == pytest.approx(low, abs=0.04)
+                assert max(p[axis] for p in placed) == pytest.approx(high, abs=0.04)
+
+
 # ------------------------------------------------------- origin and datum
 
 
@@ -162,12 +276,16 @@ def _square_site(alignment: dict | None = None) -> site_truth.Site:
         return list(site_truth.enu_to_geodetic(e, n, u, lat0, lon0, 16.0))
 
     raw = {
-        "format": site_truth.SITE_FORMAT, "format_version": 1, "site": "test", "horizontal_datum": "WGS84",
-        "vertical_datum": {"name": "test"}, "ground": {"altitude_m": 16.0},
-        "conductors": [{"id": "c1", "points": [geo(0, 0, 8), geo(30, 0, 8)]}],
+        "format": site_truth.SITE_FORMAT, "format_version": 2, "site": "test", "horizontal_datum": "WGS84",
+        "vertical_datum": {"name": "test"},
+        "ground": {"altitude_m": 16.0, "mesh": {"file": "meshes/ground.dae", "position": geo(15, 0, 0),
+                                                "yaw_deg": 0.0, "scale": 0.5}},
+        "conductors": [{"id": "c1", "radius_m": 0.0125, "points": [geo(0, 0, 8), geo(15, 0, 7), geo(30, 0, 8)]}],
         "pylons": [{"id": f"p{i}", "base_altitude_m": 16.0, "top_altitude_m": 26.0,
-                    "footprint": [geo(x, -1, 0), geo(x + 2, -1, 0), geo(x + 2, 1, 0), geo(x, 1, 0)]}
-                   for i, x in ((1, -1), (2, 29))],
+                    "footprint": [geo(x, -1, 0), geo(x + 2, -1, 0), geo(x + 2, 1, 0), geo(x, 1, 0)],
+                    "mesh": {"file": "meshes/pylon.stl", "position": geo(x + 1, 0, 0), "yaw_deg": yaw, "scale": 1.0,
+                             "rgba": [0.45, 0.48, 0.5, 1.0]}}
+                   for i, x, yaw in ((1, -1, 0.0), (2, 29, 90.0))],
     }
     if alignment:
         raw["field_alignment"] = alignment
@@ -239,7 +357,7 @@ def test_datum_auto_estimate_on_a_recorded_pre_takeoff_segment():
     offset = layers.estimator.offset()
     assert offset is not None
     # PX4 put the standing aircraft at 16.06 m AMSL: the SIM world's 16.0 m elevation is ~AMSL.
-    assert offset == pytest.approx(-0.04, abs=0.1)
+    assert offset == pytest.approx(-0.01, abs=0.1)  # against the SIM ground at 15.97 m
 
 
 # ------------------------------------------------------------- RViz views

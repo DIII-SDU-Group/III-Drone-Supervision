@@ -6,9 +6,6 @@ Panels:
   Name: Displays
 - Class: rviz_common/Views
   Name: Views
-- Class: rviz_common/Time
-  Name: Time
-  SyncMode: 0
 Visualization Manager:
   Class: ''
   Displays:
@@ -155,7 +152,7 @@ Visualization Manager:
     Value: true
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
-    Name: True structure (site file, ground layers)
+    Name: True structure (SIM world meshes, ground layers)
     Namespaces: {}
     Topic:
       Depth: 5

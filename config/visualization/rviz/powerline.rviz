@@ -5,9 +5,6 @@ Panels:
   Name: Displays
 - Class: rviz_common/Views
   Name: Views
-- Class: rviz_common/Time
-  Name: Time
-  SyncMode: 0
 Visualization Manager:
   Class: ''
   Displays:

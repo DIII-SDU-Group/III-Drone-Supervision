@@ -6,8 +6,13 @@ domain, never on the Pi. It subscribes to PX4's ``/fmu/out/vehicle_local_positio
 (the live forwarded topic in ``iii viz open perception``, the bag's in
 ``iii viz play``) and publishes:
 
-- ``/viz/ground/site_truth`` (MarkerArray): conductors, pylons, the ground and
-  a caption, from the site file (``site_truth.py``);
+- ``/viz/ground/site_truth`` (MarkerArray): the SIM world's own structure, from
+  the site file (``site_truth.py``): the pylon meshes (MESH_RESOURCE, placed and
+  scaled as the world places them), the conductors as the world's collision
+  cylinders (true diameter), the satellite-textured ground quad, labels and a
+  caption. Mesh URIs are ``file://`` paths resolved here from the site file's
+  location, so RViz must see the same filesystem: it does, both run in the
+  ground computer's devcontainer (``iii viz open`` and ``iii viz play``);
 - ``/viz/ground/overviews`` (MarkerArray): the stored powerline and pylon
   overviews, from ``powerline_overview.yaml`` / ``pylon_overview.yaml``.
 
@@ -39,9 +44,8 @@ if __package__ in (None, ""):
 from iii_drone_supervision.visualization import site_truth  # noqa: E402
 
 
-CONDUCTOR_RGBA = (1.0, 0.78, 0.0, 1.0)
-PYLON_RGBA = (0.55, 0.65, 0.8, 0.35)
-GROUND_RGBA = (0.35, 0.45, 0.3, 0.18)
+CONDUCTOR_RGBA = (1.0, 0.78, 0.0, 1.0)  # the SIM draws them near black; yellow stands out in RViz
+PYLON_LABEL_RGBA = (0.8, 0.85, 1.0, 1.0)
 OVERVIEW_LINE_RGBA = (0.0, 0.85, 1.0, 0.9)
 OVERVIEW_PYLON_RGBA = (1.0, 0.2, 1.0, 0.8)
 SAMPLE_PERIOD_S = 0.5
@@ -123,6 +127,9 @@ class GroundLayers:
                  if self.alignment else "no field alignment")
         return f"TRUE STRUCTURE (site {self.site.name}): {shift}; {self.datum_text()}"
 
+    def missing_meshes(self) -> list[Path]:
+        return [path for path in self.site.mesh_paths() if not path.is_file()]
+
     def overview_items(self) -> dict[str, list]:
         assert self.origin is not None
         items: dict[str, list] = {"lines": [], "pylons": []}
@@ -181,7 +188,11 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
             # Republished every second as well: RViz clears markers when a replay jumps back in time.
             self.create_timer(1.0, lambda: self._publish(force=True))
             self.get_logger().info(
-                f"site {site_file}; overviews {', '.join(str(p) for p in overviews.values()) or 'none'}")
+                f"site {site_file}; meshes {', '.join(str(p) for p in self.layers.site.mesh_paths())}; "
+                f"overviews {', '.join(str(p) for p in overviews.values()) or 'none'}")
+            for path in self.layers.missing_meshes():
+                self.get_logger().warning(f"mesh {path} does not exist: RViz cannot draw it "
+                                          "(regenerate with scripts/workspace/extract_powerline_truth.py)")
 
         def _now(self) -> float:
             return self.get_clock().now().nanoseconds * 1e-9
@@ -217,50 +228,51 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
             m.text = text
             return m
 
+        def _mesh(self, ns: str, marker_id: int, pose: dict) -> Marker:
+            """A world mesh at its world pose: the site's colour, or the mesh's own materials (textured ground)."""
+            embedded = pose["rgba"] is None
+            m = self._marker(ns, marker_id, Marker.MESH_RESOURCE, (1.0, 1.0, 1.0, 1.0) if embedded else pose["rgba"])
+            m.mesh_resource = pose["path"].as_uri()
+            m.mesh_use_embedded_materials = embedded
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = pose["position"]
+            q = site_truth.quaternion_yaw(pose["yaw"])
+            m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = q
+            m.scale.x = m.scale.y = m.scale.z = pose["scale"]
+            return m
+
         def _publish(self, force: bool = False) -> None:
             if self.layers.origin is None or (not force and not self.layers.needs_publish()):
                 return
             self.layers.mark_published()
             truth = self.layers.truth()
             array = MarkerArray()
+            segment_id = 0
             for index, (cid, points) in enumerate(sorted(truth["conductors"].items())):
-                strip = self._marker("conductors", index, Marker.LINE_STRIP, CONDUCTOR_RGBA)
-                strip.scale.x = 0.06
-                strip.points = [Point(x=p[0], y=p[1], z=p[2]) for p in points]
-                array.markers.append(strip)
+                radius = truth["conductor_radius"][cid]
+                for cylinder in site_truth.segment_cylinders(points, radius):
+                    m = self._marker("conductors", segment_id, Marker.CYLINDER, CONDUCTOR_RGBA)
+                    segment_id += 1
+                    m.pose.position.x, m.pose.position.y, m.pose.position.z = cylinder["centre"]
+                    q = site_truth.quaternion_z_to(cylinder["axis"])
+                    m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = q
+                    m.scale.x = m.scale.y = 2.0 * radius
+                    m.scale.z = cylinder["length"]
+                    array.markers.append(m)
                 end = points[-1]
                 array.markers.append(self._text("conductor_labels", index, (end[0], end[1], end[2] + 0.5),
                                                 cid, CONDUCTOR_RGBA, 0.4))
-            for index, (pid, box) in enumerate(sorted(truth["pylons"].items())):
-                base, top = box["base"], box["top"]
-                frame = self._marker("pylons", index, Marker.LINE_LIST, (*PYLON_RGBA[:3], 1.0))
-                frame.scale.x = 0.05
-                for i in range(len(base)):
-                    j = (i + 1) % len(base)
-                    for a, b in ((base[i], base[j]), (top[i], top[j]), (base[i], top[i])):
-                        frame.points += [Point(x=a[0], y=a[1], z=a[2]), Point(x=b[0], y=b[1], z=b[2])]
-                array.markers.append(frame)
-                cube = self._marker("pylon_volumes", index, Marker.CUBE, PYLON_RGBA)
+            for index, (pid, pylon) in enumerate(sorted(truth["pylons"].items())):
+                array.markers.append(self._mesh("pylons", index, pylon["mesh"]))
+                base, top = pylon["base"], pylon["top"]
                 cx = sum(p[0] for p in base) / len(base)
                 cy = sum(p[1] for p in base) / len(base)
-                edge_a = (base[1][0] - base[0][0], base[1][1] - base[0][1])
-                edge_b = (base[3][0] - base[0][0], base[3][1] - base[0][1])
-                yaw = math.atan2(edge_a[1], edge_a[0])
-                cube.pose.position.x, cube.pose.position.y = cx, cy
-                cube.pose.position.z = (base[0][2] + top[0][2]) / 2
-                cube.pose.orientation.z, cube.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
-                cube.scale.x, cube.scale.y = math.hypot(*edge_a), math.hypot(*edge_b)
-                cube.scale.z = top[0][2] - base[0][2]
-                array.markers.append(cube)
                 array.markers.append(self._text("pylon_labels", index, (cx, cy, top[0][2] + 0.8), pid,
-                                                (0.8, 0.85, 1.0, 1.0), 0.5))
+                                                PYLON_LABEL_RGBA, 0.5))
+            if truth["ground_mesh"] is not None:
+                array.markers.append(self._mesh("ground", 0, truth["ground_mesh"]))
             all_points = [p for pts in truth["conductors"].values() for p in pts]
             cx = sum(p[0] for p in all_points) / len(all_points)
             cy = sum(p[1] for p in all_points) / len(all_points)
-            ground = self._marker("ground", 0, Marker.CUBE, GROUND_RGBA)
-            ground.pose.position.x, ground.pose.position.y, ground.pose.position.z = cx, cy, truth["ground_z"] - 0.01
-            ground.scale.x, ground.scale.y, ground.scale.z = 70.0, 70.0, 0.02
-            array.markers.append(ground)
             top_z = max(p[2] for p in all_points)
             array.markers.append(self._text("caption", 0, (cx, cy, top_z + 3.0), self.layers.caption(),
                                             (1.0, 0.9, 0.5, 1.0), 0.6))

@@ -3,7 +3,9 @@
 A *site file* (``deployment/sites/<site>/powerline_truth.yaml`` in the
 workspace, written by ``scripts/workspace/extract_powerline_truth.py`` from the
 SIM world) holds the conductors and pylons in WGS84 latitude/longitude plus an
-altitude whose vertical datum the file states. This module is the shared,
+altitude whose vertical datum the file states, and places the world's own
+meshes (pylons, ground; ``meshes/`` next to it) by a WGS84 position, a yaw and
+a scale. This module is the shared,
 ROS-free part: it reads site files and the stored overview files, converts
 between Gazebo's local ENU frame and WGS84 the way Gazebo does (extraction),
 and between WGS84 and the stack's ``world`` frame the way PX4 does
@@ -37,7 +39,7 @@ import yaml
 
 
 SITE_FORMAT = "iii_powerline_truth"
-SITE_FORMAT_VERSION = 1
+SITE_FORMAT_VERSION = 2
 
 # PX4 lib/geo CONSTANTS_RADIUS_OF_EARTH (and overview_gnss::kPx4EarthRadiusM).
 PX4_EARTH_RADIUS_M = 6371000.0
@@ -176,6 +178,17 @@ class GeoPoint:
 
 
 @dataclass(frozen=True)
+class MeshPlacement:
+    """A world mesh where the world puts it: its frame's origin, turn about up and uniform scale."""
+
+    file: str                 # relative to the site file
+    position: GeoPoint        # the mesh frame's origin
+    yaw_deg: float            # counterclockwise from east (local ENU at ``position``)
+    scale: float
+    rgba: tuple[float, float, float, float] | None = None  # None: the mesh's own (embedded) materials
+
+
+@dataclass(frozen=True)
 class Conductor:
     id: str
     radius_m: float
@@ -188,6 +201,7 @@ class Pylon:
     footprint: tuple[GeoPoint, ...]   # corners at the base altitude, in order
     base_alt: float
     top_alt: float
+    mesh: MeshPlacement
 
 
 @dataclass(frozen=True)
@@ -210,6 +224,18 @@ class Site:
     source: Mapping[str, Any] = field(default_factory=dict)
     path: Path | None = None
     field_alignment: FieldAlignment | None = None
+    ground_mesh: MeshPlacement | None = None
+
+    def mesh_path(self, mesh: MeshPlacement) -> Path:
+        """The mesh file, absolute: relative paths are relative to the site file."""
+        path = Path(mesh.file)
+        if not path.is_absolute() and self.path is not None:
+            path = Path(self.path).parent / path
+        return path.resolve()
+
+    def mesh_paths(self) -> list[Path]:
+        meshes = [p.mesh for p in self.pylons] + ([self.ground_mesh] if self.ground_mesh else [])
+        return sorted({self.mesh_path(m) for m in meshes})
 
     def alignment_for(self, profile: str | None) -> FieldAlignment | None:
         """The field alignment when it applies to the runtime profile (real flights), else None."""
@@ -224,6 +250,21 @@ def _geo(raw: Any, where: str) -> GeoPoint:
     if abs(lat) > 90 or abs(lon) > 180:
         raise SiteError(f"{where}: latitude/longitude out of range: {raw!r}")
     return GeoPoint(lat, lon, alt)
+
+
+def _mesh(raw: Any, where: str) -> MeshPlacement:
+    if not isinstance(raw, Mapping) or not raw.get("file"):
+        raise SiteError(f"{where}: mesh needs file, position, yaw_deg and scale")
+    rgba = raw.get("rgba")
+    if rgba is not None:
+        rgba = tuple(float(v) for v in rgba)
+        if len(rgba) != 4:
+            raise SiteError(f"{where}: mesh rgba needs 4 values")
+    scale = float(raw.get("scale", 1.0))
+    if not scale > 0:
+        raise SiteError(f"{where}: mesh scale must be positive")
+    return MeshPlacement(str(raw["file"]), _geo(raw.get("position"), f"{where}: mesh position"),
+                         float(raw.get("yaw_deg", 0.0)), scale, rgba)
 
 
 def parse_site(raw: Mapping[str, Any], path: Path | None = None) -> Site:
@@ -243,7 +284,8 @@ def parse_site(raw: Mapping[str, Any], path: Path | None = None) -> Site:
     )
     pylons = tuple(
         Pylon(str(p["id"]), tuple(_geo(q, f"{path}: pylon {p['id']}") for q in p["footprint"]),
-              float(p["base_altitude_m"]), float(p["top_altitude_m"]))
+              float(p["base_altitude_m"]), float(p["top_altitude_m"]),
+              _mesh(p.get("mesh"), f"{path}: pylon {p['id']}"))
         for p in raw.get("pylons") or ()
     )
     if not conductors:
@@ -253,8 +295,9 @@ def parse_site(raw: Mapping[str, Any], path: Path | None = None) -> Site:
         a = raw["field_alignment"]
         alignment = FieldAlignment(float(a["north_m"]), float(a["east_m"]),
                                    tuple(str(p) for p in a.get("applies_to") or ()), str(a.get("source", "")))
+    ground_mesh = _mesh(raw["ground"]["mesh"], f"{path}: ground") if raw["ground"].get("mesh") else None
     return Site(str(raw.get("site", "")), str(datum["name"]), float(raw["ground"]["altitude_m"]),
-                conductors, pylons, dict(raw.get("source") or {}), path, alignment)
+                conductors, pylons, dict(raw.get("source") or {}), path, alignment, ground_mesh)
 
 
 def load_site(path: Path | str) -> Site:
@@ -268,11 +311,12 @@ def load_site(path: Path | str) -> Site:
 
 def site_in_world(site: Site, origin: Origin, datum_offset_m: float = 0.0,
                   alignment: FieldAlignment | None = None) -> dict[str, Any]:
-    """Conductor polylines and pylon boxes in the world frame.
+    """The site in the world frame: conductor polylines, pylon boxes and the meshes' poses.
 
     ``datum_offset_m`` is added to the site's altitudes to give PX4's (AMSL)
     altitude: world z = site altitude + offset - ref_alt. ``alignment`` shifts
     the site horizontally (north_m, east_m) to where it lies in the field.
+    A mesh pose is {path, position, yaw (about world z), scale, rgba}.
     """
     dx, dy = (alignment.north_m, -alignment.east_m) if alignment is not None else (0.0, 0.0)
 
@@ -280,15 +324,60 @@ def site_in_world(site: Site, origin: Origin, datum_offset_m: float = 0.0,
         x, y, z = gnss_to_world(p.lat, p.lon, (p.alt if alt is None else alt) + datum_offset_m, origin)
         return x + dx, y + dy, z
 
+    def pose(mesh: MeshPlacement) -> dict[str, Any]:
+        # The yaw in world: the mesh's x axis, 10 m of it, through the same projection.
+        yaw = math.radians(mesh.yaw_deg)
+        p = mesh.position
+        ahead = GeoPoint(*enu_to_geodetic(10.0 * math.cos(yaw), 10.0 * math.sin(yaw), 0.0, p.lat, p.lon, p.alt))
+        start, end = point(p), point(ahead)
+        return {"path": site.mesh_path(mesh), "position": start,
+                "yaw": math.atan2(end[1] - start[1], end[0] - start[0]), "scale": mesh.scale, "rgba": mesh.rgba}
+
     return {
         "conductors": {c.id: [point(p) for p in c.points] for c in site.conductors},
+        "conductor_radius": {c.id: c.radius_m for c in site.conductors},
         "pylons": {
             p.id: {"base": [point(q, p.base_alt) for q in p.footprint],
-                   "top": [point(q, p.top_alt) for q in p.footprint]}
+                   "top": [point(q, p.top_alt) for q in p.footprint],
+                   "mesh": pose(p.mesh)}
             for p in site.pylons
         },
         "ground_z": site.ground_alt + datum_offset_m - origin.ref_alt_m,
+        "ground_mesh": pose(site.ground_mesh) if site.ground_mesh is not None else None,
     }
+
+
+def segment_cylinders(points: Sequence[Sequence[float]], radius: float) -> list[dict[str, Any]]:
+    """A conductor as the SIM world's collisions model it: one cylinder per pair of consecutive points.
+
+    Each is {centre, length, axis (unit, start to end)}; it is extended by the
+    radius at both ends so that the joints leave no gap (Gazebo-simulation-assets
+    scripts/generate_conductor_collisions.py).
+    """
+    cylinders = []
+    for start, end in zip(points, points[1:]):
+        delta = [end[i] - start[i] for i in range(3)]
+        length = math.sqrt(sum(v * v for v in delta))
+        if length == 0.0:
+            continue
+        cylinders.append({"centre": tuple((start[i] + end[i]) / 2.0 for i in range(3)),
+                          "length": length + 2.0 * radius, "axis": tuple(v / length for v in delta)})
+    return cylinders
+
+
+def quaternion_z_to(axis: Sequence[float]) -> tuple[float, float, float, float]:
+    """(x, y, z, w): the shortest rotation of +z onto a unit ``axis`` (a cylinder marker's orientation)."""
+    ax, ay, az = axis
+    w = 1.0 + az
+    if w < 1e-12:  # pointing down: half a turn about x
+        return 1.0, 0.0, 0.0, 0.0
+    x, y = -ay, ax  # (0, 0, 1) x axis
+    norm = math.sqrt(x * x + y * y + w * w)
+    return x / norm, y / norm, 0.0, w / norm
+
+
+def quaternion_yaw(yaw: float) -> tuple[float, float, float, float]:
+    return 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)
 
 
 # --------------------------------------------------------- datum estimation
