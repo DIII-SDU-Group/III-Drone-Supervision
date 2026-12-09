@@ -346,7 +346,7 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     assert status["flight"]["mission_active"] is True and status["flight"]["mission_id"] == "opti-track-hover"
     assert status["flight"]["missions"] == ["opti-track-hover"]
     assert set(status["recording"]) == {"active", "pid", "bag_dir", "size_bytes", "topic_count", "started_at", "error",
-                                        "blocked"}
+                                        "blocked", "recorder"}
     assert status["recording"]["active"] is True
     assert set(status["px4_link"]) == {"connected", "armed", "in_air", "landed_state", "error"}
     assert status["px4_log"]["state"] == "idle"

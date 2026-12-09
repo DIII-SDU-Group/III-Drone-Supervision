@@ -1883,6 +1883,8 @@ class FlightDataController:
             "started_at": status.get("started_at"),
             "error": self._recording_blocked or status.get("error"),
             "blocked": self._recording_blocked is not None,
+            # flight_recorder, or ros2 bag record where it is not installed.
+            "recorder": status.get("recorder"),
         }
 
     def _px4_link_status(self) -> dict:

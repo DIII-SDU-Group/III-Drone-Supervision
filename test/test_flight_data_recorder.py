@@ -30,7 +30,11 @@ class FakeProcess:
         self.returncode = None
         self.ignore = set(ignore)
         self.signals = []
-        output = Path(command[command.index("--output") + 1])
+        if "--output" in command:
+            output = Path(command[command.index("--output") + 1])
+        else:  # flight_recorder: the bag folder is in its parameter file
+            parameters = yaml.safe_load(Path(command[command.index("--params-file") + 1]).read_text())
+            output = Path(parameters["/rosbag2_recorder"]["ros__parameters"]["storage"]["uri"])
         output.mkdir()
         (output / "bag_0.mcap").write_bytes(b"\x89MCAP")
         stdout.write(b"[INFO] [rosbag2_recorder]: Subscribed to topic '/tf'\n")
@@ -80,6 +84,8 @@ class Harness:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def recorder(self, manifest=None, **kwargs):
+        # ros2 bag record unless a test names flight_recorder.
+        kwargs.setdefault("recorder_executable", lambda: None)
         return BagRecorder(
             manifest or recorder.fallback_manifest("sim"),
             clock=lambda: self.time,
@@ -148,6 +154,7 @@ def test_all_topics_command_excludes_images():
         "--storage", "mcap",
         "--storage-preset-profile", "zstd_fast",
         "--max-bag-duration", "3600",
+        "--polling-interval", "100",
         "--all-topics",
         "--exclude-topic-types", "sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage",
         "--exclude-regex", "(/compressed|/compressedDepth|/theora|/zstd)$",
@@ -180,6 +187,8 @@ def test_qos_overrides_cover_px4_inputs():
     assert yaml.safe_load(listed) == {
         "/fmu/in/trajectory_setpoint": {
             "history": "keep_last", "depth": 100, "reliability": "best_effort", "durability": "volatile",
+            "deadline": {"sec": 0, "nsec": 0}, "lifespan": {"sec": 0, "nsec": 0}, "liveliness": "automatic",
+            "liveliness_lease_duration": {"sec": 0, "nsec": 0}, "avoid_ros_namespace_conventions": False,
         }
     }
     assert qos_overrides_yaml(RecordingManifest(topics=("/a",))) == ""
@@ -321,7 +330,7 @@ def test_start_failure_schedules_a_restart(tmp_path):
 
     bag = BagRecorder(
         recorder.fallback_manifest(), clock=lambda: harness.time, popen=failing_popen,
-        killpg=harness.killpg, run=harness.run,
+        killpg=harness.killpg, run=harness.run, recorder_executable=lambda: None,
     )
     events = bag.start(tmp_path / "rosbag", tmp_path / "output.log")
     assert events[0].name == "recording_stopped" and "cannot start" in events[0].fields["error"]
@@ -440,3 +449,95 @@ def test_a_stop_ends_the_overlap_at_once(tmp_path):
     events = bag.stop()
     assert time.monotonic() - started < 5.0
     assert sorted(e.bag_dir.parent.name for e in events if e.name == "recording_stopped") == ["a", "b"]
+
+
+def _parameters(text):
+    document = yaml.safe_load(text)
+    assert list(document) == ["/rosbag2_recorder"]
+    return document["/rosbag2_recorder"]["ros__parameters"]
+
+
+def test_flight_recorder_parameters_match_the_ros2_bag_command():
+    parameters = _parameters(
+        recorder.recorder_parameters_yaml(recorder.fallback_manifest("real"), Path("/f/rosbag"), Path("/f/q.yaml"))
+    )
+    assert parameters == {
+        "record": {
+            "include_hidden_topics": True,
+            "disable_keyboard_controls": True,
+            "topic_polling_interval": {"sec": 0, "nsec": 100_000_000},
+            "all_topics": True,
+            "exclude_topic_types": ["sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage"],
+            "exclude_regex": "(/compressed|/compressedDepth|/theora|/zstd)$",
+            "qos_profile_overrides_path": "/f/q.yaml",
+        },
+        "storage": {
+            "uri": "/f/rosbag", "storage_id": "mcap", "storage_preset_profile": "zstd_fast",
+            "max_bagfile_duration": 3600,
+        },
+    }
+    regex = RecordingManifest(topics=("/a/b",), regex="^/mission/modes/[^/]+/status$")
+    record = _parameters(recorder.recorder_parameters_yaml(regex, Path("/f/rosbag")))["record"]
+    assert record["regex"] == "^(/a/b)$|^/mission/modes/[^/]+/status$"
+    assert "all_topics" not in record and "topics" not in record and "qos_profile_overrides_path" not in record
+    listed = _parameters(recorder.recorder_parameters_yaml(RecordingManifest(topics=("/a", "/b")), Path("/f/r")))
+    assert listed["record"]["topics"] == ["/a", "/b"] and "regex" not in listed["record"]
+
+
+def test_installed_opti_track_manifest_gives_the_same_regex_to_both_recorders():
+    manifest = load_manifest("opti_track")
+    record = _parameters(recorder.recorder_parameters_yaml(manifest, Path("/f/rosbag")))["record"]
+    command = build_record_command(manifest, Path("/f/rosbag"))
+    assert record["regex"] == command[command.index("--regex") + 1]
+
+
+def test_start_runs_flight_recorder_where_installed(tmp_path):
+    harness = Harness()
+    bag = harness.recorder(recorder_executable=lambda: "/opt/core/lib/iii_drone_core/flight_recorder")
+    flight = tmp_path / "flight"
+    log = flight / "logs" / "ros2_bag" / "output.log"
+
+    events = bag.start(flight / "rosbag", log)
+
+    assert [(e.name, e.fields) for e in events] == [("recording_started", {"bag": "rosbag"})]
+    parameters_path = log.parent / "recorder_parameters.yaml"
+    assert harness.processes[0].command == [
+        "/opt/core/lib/iii_drone_core/flight_recorder", "--ros-args", "--params-file", str(parameters_path),
+    ]
+    record = _parameters(parameters_path.read_text())
+    assert record["storage"]["uri"] == str(flight / "rosbag")
+    assert record["record"]["qos_profile_overrides_path"] == str(log.parent / "qos_overrides.yaml")
+    status = bag.status()
+    assert status["recorder"] == "flight_recorder" and status["topic_count"] == 2
+    assert bag.stop()[0].name == "recording_stopped"
+    assert (flight / "rosbag" / "metadata.yaml").exists()
+
+
+def test_status_names_ros2_bag_record_without_flight_recorder(tmp_path):
+    harness = Harness()
+    bag = harness.recorder()
+    assert bag.status()["recorder"] is None
+    bag.start(tmp_path / "rosbag", tmp_path / "logs" / "output.log")
+    assert bag.status()["recorder"] == "ros2 bag record"
+    assert not (tmp_path / "logs" / "recorder_parameters.yaml").exists()
+
+
+def test_flight_recorder_executable(tmp_path, monkeypatch):
+    assert recorder.flight_recorder_executable({"III_FLIGHT_RECORDER": "ros2"}) is None
+    prefix = tmp_path / "core"
+    executable = prefix / "lib" / "iii_drone_core" / "flight_recorder"
+    executable.parent.mkdir(parents=True)
+    import ament_index_python.packages as packages
+
+    monkeypatch.setattr(packages, "get_package_prefix", lambda name: str(prefix))
+    assert recorder.flight_recorder_executable({}) is None  # not installed
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    assert recorder.flight_recorder_executable({}) == str(executable)
+    assert recorder.flight_recorder_executable({"III_FLIGHT_RECORDER": "ROS2"}) is None
+
+    def missing(name):
+        raise LookupError(name)
+
+    monkeypatch.setattr(packages, "get_package_prefix", missing)
+    assert recorder.flight_recorder_executable({}) is None

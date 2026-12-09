@@ -1,6 +1,6 @@
-"""The per-flight ``ros2 bag record`` (docs/flight-data.md "Recording").
+"""The per-flight bag recorder (docs/flight-data.md "Recording").
 
-One ``ros2 bag record`` per flight, with the runtime profile's topic selection
+One recording per flight, with the runtime profile's topic selection
 (``config/recording/<profile>.yaml`` of iii_drone_supervision). At a cut the
 new bag starts first and the old one keeps recording ``HANDOVER_OVERLAP_S``
 longer (a new ``ros2 bag record`` needs seconds to subscribe), so the bags
@@ -8,8 +8,19 @@ overlap and nothing goes unrecorded. An
 unexpected exit restarts the recording after a back-off (1, 2, 4, 8, 10 s)
 into a new sibling bag folder of the same flight (``rosbag_2``, ...).
 
-Recording arguments (ported from the retired iii_drone_mission
-rosbag_recorder_node): MCAP storage with the ``zstd_fast`` preset, hourly
+The recorder is iii_drone_core's ``flight_recorder``: rosbag2's own recorder
+(``rosbag2_transport::Recorder``) on rclcpp's events executor, configured by a
+parameter file (``recorder_parameters_yaml``, written beside the recorder's
+output log as ``recorder_parameters.yaml``). ``ros2 bag record`` runs the
+same recorder on a single-threaded executor that waits over every
+subscription for every message, which took about three times the CPU with
+every topic recorded. Where ``flight_recorder`` is not installed (or
+``III_FLIGHT_RECORDER=ros2`` says so) ``ros2 bag record`` records with the
+same settings.
+
+Recording settings (ported from the retired iii_drone_mission
+rosbag_recorder_node): MCAP storage with the ``zstd_fast`` preset, topic
+discovery every ``TOPIC_POLLING_INTERVAL_MS``, hourly
 files (``--max-bag-duration 3600``; a closed file is complete even if the
 recorder dies), a QoS overrides file making PX4 input topics (``/fmu/in/*``,
 mixed reliable/best-effort publishers) best-effort volatile subscriptions,
@@ -45,7 +56,11 @@ API:
   ``fallback_manifest(profile)`` (every topic but images);
   ``load_manifest_or_fallback(profile) -> (manifest, error | None)``.
 - ``topic_selection_arguments(manifest)``, ``qos_overrides_yaml(manifest)``,
-  ``build_record_command(manifest, bag_dir, qos_overrides_path=None) -> list[str]``.
+  ``build_record_command(manifest, bag_dir, qos_overrides_path=None) -> list[str]``
+  (``ros2 bag record``).
+- ``flight_recorder_executable(environ=os.environ) -> str | None``;
+  ``recorder_parameters_yaml(manifest, bag_dir, qos_overrides_path=None) -> str``;
+  ``build_flight_recorder_command(executable, parameters_path) -> list[str]``.
 - ``restart_backoff_s(failures) -> float``.
 - ``bag_directories(flight_dir)``, ``bags_size(flight_dir) -> int``.
 - ``reindex_bag(bag_dir, *, run=subprocess.run) -> bool``,
@@ -54,7 +69,8 @@ API:
 - ``RecorderEvent(name, bag_dir, fields)``: a timeline event (``recording_started``
   / ``recording_stopped``, ``fields`` has ``bag`` = the bag folder name and
   maybe ``error``) for the flight that owns ``bag_dir`` (``bag_dir.parent``).
-- ``BagRecorder(manifest, *, clock=time.monotonic, popen=subprocess.Popen, ...)``:
+- ``BagRecorder(manifest, *, clock=time.monotonic, popen=subprocess.Popen,
+  recorder_executable=flight_recorder_executable, ...)``:
   ``start(bag_dir, output_log)``, ``handover(new_bag_dir, new_output_log, *,
   wait=True)``, ``stop(timeout_s=None)``, ``poll()`` each return the
   ``RecorderEvent`` list that happened (``poll`` also returns events of
@@ -85,11 +101,28 @@ PACKAGE_NAME = "iii_drone_supervision"
 MANIFEST_DIRECTORY = ("config", "recording")
 
 STORAGE = "mcap"
+# Chunk compression at zstd's fastest level halves the bag for next to no
+# CPU: measured against "fastwrite" (no chunks, no compression) and "none"
+# (chunks with CRCs) on a replay of a 12-08 flight (docs/flight-data.md
+# "Recorder cost"), the recorder's CPU is per message, not per byte.
 STORAGE_PRESET_PROFILE = "zstd_fast"
 MAX_BAG_DURATION_S = 3600
+# How often the recorder looks for new topics: ros2 bag record's default.
+# flight_recorder must be told (rosbag2's node parameter defaults to 1 ms).
+# A slower look saved no measurable CPU on the events executor, and a topic
+# that appears later (/mission/behavior_tree/powerline_waypoints sends one
+# volatile message per mission) must be subscribed before it publishes.
+TOPIC_POLLING_INTERVAL_MS = 100
 DEFAULT_EXCLUDE_TOPIC_TYPES = ("sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage")
 DEFAULT_EXCLUDE_REGEX = "(/compressed|/compressedDepth|/theora|/zstd)$"
 QOS_OVERRIDES_FILE = "qos_overrides.yaml"
+RECORDER_PARAMETERS_FILE = "recorder_parameters.yaml"
+# iii_drone_core's recorder (lib/iii_drone_core/flight_recorder) and its node.
+FLIGHT_RECORDER_PACKAGE = "iii_drone_core"
+FLIGHT_RECORDER_EXECUTABLE = "flight_recorder"
+FLIGHT_RECORDER_NODE = "/rosbag2_recorder"
+# "ros2": record with ``ros2 bag record`` even where flight_recorder exists.
+FLIGHT_RECORDER_ENV = "III_FLIGHT_RECORDER"
 
 # PX4 input topics have publishers with mixed QoS (reliable/transient-local
 # mode executors and tools next to best-effort/volatile nodes). ros2 bag
@@ -273,12 +306,21 @@ def qos_overrides_yaml(manifest: RecordingManifest) -> str:
     for topic in candidates:
         if not topic.startswith("/fmu/in/") or f"{topic}:\n" in text:
             continue
+        # Every key of a profile: flight_recorder (rosbag2's parameter path)
+        # refuses a profile with one missing; ros2 bag record reads them too.
+        # A zero duration is the middleware default (no deadline, lifespan or
+        # lease).
         text += (
             f"{topic}:\n"
             "  history: keep_last\n"
             "  depth: 100\n"
             "  reliability: best_effort\n"
             "  durability: volatile\n"
+            "  deadline: {sec: 0, nsec: 0}\n"
+            "  lifespan: {sec: 0, nsec: 0}\n"
+            "  liveliness: automatic\n"
+            "  liveliness_lease_duration: {sec: 0, nsec: 0}\n"
+            "  avoid_ros_namespace_conventions: false\n"
         )
     return text
 
@@ -293,6 +335,7 @@ def build_record_command(
         "--storage", STORAGE,
         "--storage-preset-profile", STORAGE_PRESET_PROFILE,
         "--max-bag-duration", str(MAX_BAG_DURATION_S),
+        "--polling-interval", str(TOPIC_POLLING_INTERVAL_MS),
         *topic_selection_arguments(manifest),
     ]
     if manifest.include_hidden_topics:
@@ -301,6 +344,70 @@ def build_record_command(
         command += ["--qos-profile-overrides-path", str(qos_overrides_path)]
     command += ["--output", str(bag_dir)]
     return command
+
+
+def flight_recorder_executable(environ: dict[str, str] | None = None) -> str | None:
+    """iii_drone_core's installed ``flight_recorder``; None: use ``ros2 bag record``."""
+    environ = os.environ if environ is None else environ
+    if environ.get(FLIGHT_RECORDER_ENV, "").strip().lower() == "ros2":
+        return None
+    try:
+        from ament_index_python.packages import get_package_prefix
+
+        prefix = Path(get_package_prefix(FLIGHT_RECORDER_PACKAGE))
+    except Exception:
+        return None
+    candidate = prefix / "lib" / FLIGHT_RECORDER_PACKAGE / FLIGHT_RECORDER_EXECUTABLE
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def recorder_parameters_yaml(
+    manifest: RecordingManifest,
+    bag_dir: Path,
+    qos_overrides_path: Path | None = None,
+) -> str:
+    """flight_recorder's parameters: the settings of ``build_record_command``."""
+    record: dict[str, Any] = {
+        "include_hidden_topics": manifest.include_hidden_topics,
+        "disable_keyboard_controls": True,
+        "topic_polling_interval": {
+            "sec": TOPIC_POLLING_INTERVAL_MS // 1000,
+            "nsec": (TOPIC_POLLING_INTERVAL_MS % 1000) * 1_000_000,
+        },
+    }
+    # The same selection as topic_selection_arguments.
+    if manifest.all_topics:
+        record["all_topics"] = True
+        if manifest.exclude_topic_types:
+            record["exclude_topic_types"] = list(manifest.exclude_topic_types)
+        if manifest.exclude_regex:
+            record["exclude_regex"] = manifest.exclude_regex
+    elif manifest.regex:
+        pattern = manifest.regex
+        if manifest.topics:
+            listed = "|".join(re.escape(topic) for topic in manifest.topics)
+            pattern = f"^({listed})$|{manifest.regex}"
+        record["regex"] = pattern
+        if manifest.exclude_regex:
+            record["exclude_regex"] = manifest.exclude_regex
+    else:
+        record["topics"] = list(manifest.topics)
+    if qos_overrides_path is not None:
+        record["qos_profile_overrides_path"] = str(qos_overrides_path)
+    storage = {
+        "uri": str(bag_dir),
+        "storage_id": STORAGE,
+        "storage_preset_profile": STORAGE_PRESET_PROFILE,
+        "max_bagfile_duration": MAX_BAG_DURATION_S,
+    }
+    document = {FLIGHT_RECORDER_NODE: {"ros__parameters": {"record": record, "storage": storage}}}
+    return yaml.safe_dump(document, sort_keys=False)
+
+
+def build_flight_recorder_command(executable: str, parameters_path: Path) -> list[str]:
+    return [executable, "--ros-args", "--params-file", str(parameters_path)]
 
 
 def restart_backoff_s(failures: int) -> float:
@@ -480,8 +587,14 @@ class BagRecorder:
         sync_period_s: float = SYNC_PERIOD_S,
         sync: Callable[[Path], None] = sync_bag,
         handover_overlap_s: float = HANDOVER_OVERLAP_S,
+        recorder_executable: Callable[[], str | None] | None = None,
     ):
         self.manifest = manifest
+        # Looked up at every launch: a deployment can add or replace it.
+        self._recorder_executable = recorder_executable or (
+            lambda: flight_recorder_executable(environment if environment is not None else os.environ)
+        )
+        self._recorder_name = ""
         self._clock = clock
         self._popen = popen
         self._killpg = killpg
@@ -522,7 +635,17 @@ class BagRecorder:
             if overrides:
                 overrides_path = output_log.parent / QOS_OVERRIDES_FILE
                 layout.write_atomically(overrides_path, overrides)
-            command = build_record_command(self.manifest, bag_dir, overrides_path)
+            executable = self._recorder_executable()
+            if executable:
+                parameters_path = output_log.parent / RECORDER_PARAMETERS_FILE
+                layout.write_atomically(
+                    parameters_path, recorder_parameters_yaml(self.manifest, bag_dir, overrides_path)
+                )
+                command = build_flight_recorder_command(executable, parameters_path)
+                recorder_name = FLIGHT_RECORDER_EXECUTABLE
+            else:
+                command = build_record_command(self.manifest, bag_dir, overrides_path)
+                recorder_name = "ros2 bag record"
             log_stream = output_log.open("ab")
             log_offset = log_stream.tell()
         except OSError as error:
@@ -538,7 +661,8 @@ class BagRecorder:
             )
         except (OSError, subprocess.SubprocessError) as error:
             log_stream.close()
-            return self._launch_failed(bag_dir, f"cannot start ros2 bag record: {error}")
+            return self._launch_failed(bag_dir, f"cannot start {recorder_name}: {error}")
+        self._recorder_name = recorder_name
         self._active = _Recording(
             process=process,
             bag_dir=bag_dir,
@@ -757,6 +881,8 @@ class BagRecorder:
                 "closing": self._closing_count,
                 "manifest": self.manifest.profile,
                 "manifest_path": str(self.manifest.path) if self.manifest.path else None,
+                # flight_recorder, or ros2 bag record where it is not installed.
+                "recorder": self._recorder_name or None,
             }
 
     def subscribed_topics(self) -> set[str]:

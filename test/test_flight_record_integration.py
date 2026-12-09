@@ -25,7 +25,11 @@ flight_record = pytest.importorskip("iii_drone_contracts.flight_record")
 
 from iii_drone_supervision.flight_data import layout  # noqa: E402
 from iii_drone_supervision.flight_data.controller import FlightDataController  # noqa: E402
-from iii_drone_supervision.flight_data.recorder import BagRecorder, parse_manifest  # noqa: E402
+from iii_drone_supervision.flight_data.recorder import (  # noqa: E402
+    BagRecorder,
+    flight_recorder_executable,
+    parse_manifest,
+)
 from iii_drone_supervision.flight_data.runtime_events import RuntimeEventCopier  # noqa: E402
 from iii_drone_supervision.flight_data.software import software_version  # noqa: E402
 
@@ -67,11 +71,15 @@ def _wait(condition, timeout: float = 15.0) -> bool:
     return condition()
 
 
-def test_a_flight_is_recorded_completely(tmp_path):
+@pytest.mark.parametrize("recorder_name", ["flight_recorder", "ros2 bag record"])
+def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
     from std_msgs.msg import String
     from rclpy.qos import DurabilityPolicy, QoSProfile
     from iii_drone_interfaces.msg import MissionModeStatus
 
+    executable = flight_recorder_executable() if recorder_name == "flight_recorder" else None
+    if recorder_name == "flight_recorder" and executable is None:
+        pytest.skip("iii_drone_core's flight_recorder is not installed")
     if not rclpy.ok():
         rclpy.init()
     workspace = tmp_path / "ws"
@@ -92,7 +100,9 @@ def test_a_flight_is_recorded_completely(tmp_path):
         link=link,
         clock_keeper_factory=lambda *args, **kwargs: _Nothing(),
         downloader_factory=lambda *args, **kwargs: _Nothing(),
-        recorder_factory=lambda manifest_: BagRecorder(manifest_, handover_overlap_s=1.0),
+        recorder_factory=lambda manifest_: BagRecorder(
+            manifest_, handover_overlap_s=1.0, recorder_executable=lambda: executable
+        ),
         manifest_loader=lambda name: (manifest, None),
         journal=FakeJournal(),
         fallback_logs_dir=tmp_path / "runtime-logs",
@@ -167,6 +177,14 @@ def test_a_flight_is_recorded_completely(tmp_path):
     first_bag = [p for p in (first.path / "rosbag").glob("*.mcap")]
     second_bag = [p for p in (second.path / "rosbag").glob("*.mcap")]
     assert first_bag and second_bag
+    # Stopped cleanly (SIGINT): the recorder wrote the bag's metadata itself,
+    # with every topic of the manifest.
+    metadata = (first.path / "rosbag" / "metadata.yaml").read_text()
+    for topic in (ACTIVE_SET, UPDATES, "/mission/status"):
+        assert f"name: {topic}" in metadata, topic
+    log = (first.path / "logs" / "ros2_bag" / "output.log").read_text()
+    assert f"Subscribed to topic '{ACTIVE_SET}'" in log
+    assert (first.path / "logs" / "ros2_bag" / "recorder_parameters.yaml").is_file() == (executable is not None)
     assert os.path.getsize(first.path / "resources.jsonl") > 0
 
 
