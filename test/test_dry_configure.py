@@ -6,8 +6,8 @@ consistency").
 For each profile (sim, real, opti_track, hil) the test seeds a private
 configuration root from the installed configuration contract (the profile's
 tracked default, through its parameter family), starts the configuration
-server exactly as the system specification launches it (its
-managed_parameter_nodes allowlist included), and then launches the profile's
+server exactly as the system specification starts it (its managed-node
+allowlist included), and then launches the profile's
 managed-parameter entities ONE AT A TIME, each the way the system daemon does
 (a node entity through build_entity_launch_group, a wrapped process through
 its installed node-management command):
@@ -447,8 +447,12 @@ def _start_peers(system_spec, spec, profile, entity, env, work, graph, findings)
 def _run_profile(system_spec, profile: str, env: dict, work: Path, graph: Graph, default: dict, coverage: dict):
     findings: dict[str, str] = {}
     spec = system_spec.get_system_profile(profile)
-    server_entity = spec.entity_map()["configuration_server"]
-    server = _start_entity(system_spec, profile, server_entity, env, work)
+    server_service = spec.service_map().get("configuration_server")
+    if server_service is not None:
+        # The always-on configuration server: a boot-level service with its command.
+        server = Process(server_service.command(profile), env, work / f"{profile}_configuration_server.log", shell=True)
+    else:
+        server = _start_entity(system_spec, profile, spec.entity_map()["configuration_server"], env, work)
     try:
         assert _wait(lambda: graph.has_node(CONFIGURATION_SERVER), 30.0), (
             "configuration server did not start:\n" + server.tail()
