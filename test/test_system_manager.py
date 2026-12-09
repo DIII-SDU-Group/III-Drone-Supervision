@@ -12,6 +12,15 @@ from iii_drone_supervision.system_manager import EntityRuntimeState, SystemManag
 import iii_drone_supervision.system_manager as system_manager_module
 
 
+@pytest.fixture(autouse=True)
+def _no_ros_runtime(monkeypatch):
+    """The managers here are built with __new__ and never boot ROS: the lazy
+    _ensure_ros_runtime would create a real system_manager node and health
+    publisher in the inherited ROS domain (a live stack's) and publish half
+    built health states from managers without a lock."""
+    monkeypatch.setattr(SystemManager, "_ensure_ros_runtime", lambda self: None)
+
+
 class _FlightData:
     """Records what the manager hands the flight data module."""
 

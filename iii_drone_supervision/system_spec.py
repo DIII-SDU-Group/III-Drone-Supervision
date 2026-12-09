@@ -364,6 +364,7 @@ def _node_entity(
     capability: str | None = None,
     extra_parameters: Callable[[str], dict] | None = None,
     uses_managed_parameters: bool = False,
+    hosted_parameter_nodes: tuple[str, ...] = (),
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "") -> Node:
         extra = extra_parameters(profile_name) if extra_parameters is not None else {}
@@ -389,6 +390,8 @@ def _node_entity(
         )
 
     parameter_nodes = (_fq_name(namespace, name or executable),) if uses_managed_parameters else ()
+    # Nodes the process creates beside its own that use the Configurator too.
+    parameter_nodes += tuple(hosted_parameter_nodes)
     return SystemEntitySpec(
         entity_id=entity_id,
         launch_factory=factory,
@@ -652,6 +655,9 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         ),
         extra_parameters=_mission_executor_parameters,
         uses_managed_parameters=True,
+        # The behavior tree node (TreeProvider) the executor creates in its
+        # process has its own Configurator: served like the executor.
+        hosted_parameter_nodes=("/mission/behavior_tree/behavior_tree",),
     ),
 )
 
