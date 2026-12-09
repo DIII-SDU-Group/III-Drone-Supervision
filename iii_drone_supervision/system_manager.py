@@ -9,6 +9,7 @@ import time
 import os
 import signal
 import traceback
+import uuid
 
 from launch import LaunchDescription, LaunchService
 from launch.actions import GroupAction, SetEnvironmentVariable
@@ -52,6 +53,10 @@ class EntityRuntimeState:
     pid: int | None = None
     desired_active: bool = False
     recovery_in_progress: bool = False
+
+
+# The boot identity the daemon gives every service it starts (see _build_services).
+BOOT_ID_ENV = "III_SYSTEM_BOOT_ID"
 
 
 class SystemManager:
@@ -193,6 +198,11 @@ class SystemManager:
 
     def _build_services(self, profile_name: str) -> None:
         profile = get_system_profile(profile_name)
+        # One identity per boot, the same for every start of a service in it
+        # (III_SYSTEM_BOOT_ID): the configuration server tells its first start
+        # in a new boot, where every node process reads the active set anew,
+        # from an automatic restart within the boot.
+        self._boot_id = uuid.uuid4().hex
         for service in profile.services:
             service_id = service.service_id
             self._service_runtimes[service_id] = ServiceProcess(
@@ -200,6 +210,7 @@ class SystemManager:
                 profile_name,
                 self._node,
                 lambda text, service_id=service_id: self._write_entity_log(service_id, text),
+                environment={BOOT_ID_ENV: self._boot_id},
                 on_event=self._service_event,
             )
 

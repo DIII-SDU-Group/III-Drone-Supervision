@@ -1472,3 +1472,27 @@ def test_a_start_waits_for_the_configuration_server_like_the_dds_agent(monkeypat
     manager._wait_for_service_blocks({"trajectory_generator": {"configuration_server": "waiting"}}, results)
     assert results["configuration_server"]["ready"] is True
     assert server.calls == ["start"]
+
+
+def test_every_boot_gives_its_services_one_new_boot_identity(monkeypatch):
+    # The configuration server tells its first start in a new boot (every node
+    # process reads the active set anew) from a restart within the boot.
+    created = []
+
+    class _Process:
+        def __init__(self, spec, profile_name, node, log, **kwargs):
+            created.append((spec.service_id, kwargs.get("environment")))
+
+    monkeypatch.setattr(system_manager_module, "ServiceProcess", _Process)
+    manager = SystemManager.__new__(SystemManager)
+    manager._node = None
+    manager._service_runtimes = {}
+    manager._build_services("sim")
+    first = {service_id: environment for service_id, environment in created}
+    created.clear()
+    manager._build_services("sim")
+    second = {service_id: environment for service_id, environment in created}
+
+    boot_ids = {environment["III_SYSTEM_BOOT_ID"] for environment in first.values()}
+    assert len(boot_ids) == 1 and "configuration_server" in first
+    assert {environment["III_SYSTEM_BOOT_ID"] for environment in second.values()} != boot_ids

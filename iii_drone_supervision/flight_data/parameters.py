@@ -11,7 +11,8 @@ writes them into the open flight:
   and SHA-256, the revision and the boot-only values pending a restart;
   flight.yaml gets a ``parameters`` summary and the timeline
   ``parameters_recorded``; ``parameters_pending_at_boot`` when the server
-  started in this flight (III booted) with values pending;
+  started in this flight with values pending (a new boot puts the pending
+  values in force first, so this means they are not in force);
 - ``parameters/updates.jsonl``: every update during the flight, one line per
   WAL record (time, source: GUI, CLI, MCP, sync, ..., result per parameter:
   applied live, saved for its node's start, pending boot-only, rejected), and
@@ -167,8 +168,9 @@ class ParameterRecorder:
                     "parameters_pending_at_boot",
                     at=self._now(),
                     names=pending,
-                    detail="III booted while boot-only values were pending a restart: the server "
-                           "holds them as pending, not in force",
+                    detail="the server started in this flight with boot-only values pending a "
+                           "restart (a new boot puts them in force; these are not): a running node "
+                           "holds another value, or the server restarted within the boot",
                 )
             self._last_error = None
         except Exception as exc:
