@@ -101,6 +101,19 @@ def test_installed_manifests_parse():
     assert "/mission/status" in opti_track.topics
     sim = load_manifest("sim")
     assert sim.all_topics and sim.include_hidden_topics and sim.exclude_regex
+    # The pre-arm recording gate's topics, and the configuration feed recorded.
+    for profile in ("sim", "hil", "real", "opti_track"):
+        required = dict(parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile).required_topics)
+        assert required["/fmu/out/vehicle_local_position"] == "px4_msgs/msg/VehicleLocalPosition"
+    source = parse_manifest(yaml.safe_load((MANIFEST_DIR / "opti_track.yaml").read_text()), "opti_track")
+    assert "/configuration/configuration_server/parameter_updates" in source.topics
+
+
+def test_required_topics_must_name_their_types():
+    with pytest.raises(ManifestError):
+        parse_manifest({"all_topics": True, "required_topics": ["/a"]})
+    with pytest.raises(ManifestError):
+        parse_manifest({"all_topics": True, "required_topics": {"/a": "NoType"}})
 
 
 def test_load_manifest_of_an_unknown_profile_falls_back():
@@ -245,7 +258,7 @@ def test_handover_starts_the_new_bag_before_stopping_the_old(tmp_path):
 
 def test_handover_without_waiting_reports_the_stop_on_poll(tmp_path):
     harness = Harness()
-    bag = harness.recorder()
+    bag = harness.recorder(handover_overlap_s=0.0)
     bag.start(tmp_path / "a" / "rosbag", tmp_path / "a" / "out.log")
     events = bag.handover(tmp_path / "b" / "rosbag", tmp_path / "b" / "out.log", wait=False)
     assert [e.name for e in events] == ["recording_started"]
@@ -400,3 +413,30 @@ def test_sync_bag_fsyncs_every_file_and_the_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(recorder.os, "fsync", lambda fd: synced.append(os.readlink(f"/proc/self/fd/{fd}")) or real_fsync(fd))
     recorder.sync_bag(bag_dir)
     assert sorted(synced) == sorted([str(bag_dir), str(bag_dir / "rosbag_0.mcap"), str(bag_dir / "metadata.yaml")])
+
+
+def test_handover_keeps_the_old_bag_recording_for_the_overlap(tmp_path):
+    import time
+
+    harness = Harness()
+    bag = harness.recorder(handover_overlap_s=0.6)
+    bag.start(tmp_path / "a" / "rosbag", tmp_path / "a" / "out.log")
+    bag.handover(tmp_path / "b" / "rosbag", tmp_path / "b" / "out.log", wait=False)
+    time.sleep(0.2)
+    assert bag.poll() == []  # the old bag still records: no gap after the cut
+    for thread in bag._closing:
+        thread.join(3)
+    assert [(e.name, e.bag_dir) for e in bag.poll()] == [("recording_stopped", tmp_path / "a" / "rosbag")]
+
+
+def test_a_stop_ends_the_overlap_at_once(tmp_path):
+    import time
+
+    harness = Harness()
+    bag = harness.recorder(handover_overlap_s=30.0)
+    bag.start(tmp_path / "a" / "rosbag", tmp_path / "a" / "out.log")
+    bag.handover(tmp_path / "b" / "rosbag", tmp_path / "b" / "out.log", wait=False)
+    started = time.monotonic()
+    events = bag.stop()
+    assert time.monotonic() - started < 5.0
+    assert sorted(e.bag_dir.parent.name for e in events if e.name == "recording_stopped") == ["a", "b"]

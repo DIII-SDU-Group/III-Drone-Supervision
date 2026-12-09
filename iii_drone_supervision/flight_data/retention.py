@@ -227,6 +227,40 @@ def _free_bytes(profile_root: Path, disk_usage: Callable[[str], Any]) -> int | N
         return None
 
 
+# A flight split off while idle (``idle_split``) in which nothing happened but
+# these is only idle recording: when storage is short it is deleted like a
+# pulled flight, oldest first, also on the aircraft profiles (a SIM or bench
+# III left booted for days must not fill the disk with idle bags).
+IDLE_SPLIT = "idle_split"
+QUIET_IDLE_EVENTS = frozenset({
+    "flight_opened", "flight_closed", "recording_started", "recording_stopped", "recording_dropped",
+    "processes_running", "parameters_recorded", "px4_log_listing", "px4_sd_card", "px4_clock_set",
+    "clock_unsynchronized", "clock_synchronized", "storage_warning", "storage_recovered",
+    "recording_unhealthy", "recording_healthy", "px4_log_listed",
+})
+
+
+def is_quiet_idle(path: Path) -> bool:
+    """An idle-split flight, not flown, in which nothing but idle recording happened."""
+    data = layout.read_flight_yaml(path)
+    if IDLE_SPLIT not in (data.get("start_reason"), data.get("end_reason")):
+        return False
+    if data.get("flown") or int(data.get("takeoffs") or 0) or data.get("px4_logs"):
+        return False
+    try:
+        with (Path(path) / layout.TIMELINE_FILE).open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    name = json.loads(line).get("event")
+                except (ValueError, AttributeError):
+                    continue
+                if name not in QUIET_IDLE_EVENTS:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def enforce(
     profile_root: Path,
     *,
@@ -262,7 +296,7 @@ def enforce(
             elif name.startswith(f"{layout.PX4_ONLY_DIRECTORY}/"):
                 pulled = px4_only_log_pulled(profile_root, path)
             else:
-                pulled = is_pulled(path)
+                pulled = is_pulled(path) or is_quiet_idle(path)
             if not pulled:
                 result.kept_unpulled.append(name)
                 result.kept_unpulled_bytes += size

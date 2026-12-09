@@ -2,7 +2,9 @@
 
 One ``ros2 bag record`` per flight, with the runtime profile's topic selection
 (``config/recording/<profile>.yaml`` of iii_drone_supervision). At a cut the
-new bag starts before the old one stops, so nothing goes unrecorded. An
+new bag starts first and the old one keeps recording ``HANDOVER_OVERLAP_S``
+longer (a new ``ros2 bag record`` needs seconds to subscribe), so the bags
+overlap and nothing goes unrecorded. An
 unexpected exit restarts the recording after a back-off (1, 2, 4, 8, 10 s)
 into a new sibling bag folder of the same flight (``rosbag_2``, ...).
 
@@ -70,7 +72,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 from typing import Any, Callable
 
@@ -108,6 +110,11 @@ TERM_TIMEOUT_S = 2.0
 HEALTHY_RECORDING_S = 60.0
 # How often the active bag is fsynced (what a power loss can cost).
 SYNC_PERIOD_S = 5.0
+# At a cut the old bag keeps recording this long after the new one started:
+# a new ``ros2 bag record`` needs 1.6-2.6 s to discover and subscribe, and the
+# seconds after a disarm (gripper, land state) must be in a bag (the 12-08
+# flight review, R-8). The bags overlap instead of leaving a gap.
+HANDOVER_OVERLAP_S = 5.0
 
 _SUBSCRIBED = re.compile(r"Subscribed to topic '([^']+)'")
 
@@ -126,6 +133,9 @@ class RecordingManifest:
     exclude_regex: str = ""
     exclude_topic_types: tuple[str, ...] = DEFAULT_EXCLUDE_TOPIC_TYPES
     path: Path | None = None
+    # {topic: type} that must flow and be recorded before the aircraft may arm
+    # (the pre-arm recording gate, docs/flight-data.md "Recording health").
+    required_topics: tuple[tuple[str, str], ...] = ()
 
 
 def parse_manifest(document: Any, profile: str = "", path: Path | None = None) -> RecordingManifest:
@@ -155,6 +165,14 @@ def parse_manifest(document: Any, profile: str = "", path: Path | None = None) -
     if exclude_regex and not (all_topics or regex):
         # ros2 bag exits at once on exclusions of an explicit topic list.
         raise ManifestError("recording manifest exclude_regex needs all_topics or regex")
+    required_value = document.get("required_topics") or {}
+    if not isinstance(required_value, dict):
+        raise ManifestError("recording manifest required_topics must map topics to their types")
+    required = []
+    for topic, type_name in required_value.items():
+        if not str(topic).startswith("/") or str(type_name).count("/") != 2:
+            raise ManifestError(f"recording manifest required topic is malformed: {topic}: {type_name}")
+        required.append((str(topic), str(type_name)))
     return RecordingManifest(
         profile=profile,
         topics=tuple(topics),
@@ -163,6 +181,7 @@ def parse_manifest(document: Any, profile: str = "", path: Path | None = None) -
         include_hidden_topics=bool(document.get("include_hidden_topics", False)),
         exclude_regex=exclude_regex,
         path=path,
+        required_topics=tuple(required),
     )
 
 
@@ -460,6 +479,7 @@ class BagRecorder:
         healthy_after_s: float = HEALTHY_RECORDING_S,
         sync_period_s: float = SYNC_PERIOD_S,
         sync: Callable[[Path], None] = sync_bag,
+        handover_overlap_s: float = HANDOVER_OVERLAP_S,
     ):
         self.manifest = manifest
         self._clock = clock
@@ -474,6 +494,9 @@ class BagRecorder:
         self._healthy_after_s = healthy_after_s
         self._sync_period_s = sync_period_s
         self._sync = sync
+        self._handover_overlap_s = handover_overlap_s
+        # Set by stop(): the overlap of a background stop ends at once.
+        self._overlap_wait = Event()
         self._lock = Lock()
         self._active: _Recording | None = None
         # Where recording should go while it is wanted: the flight's bag base
@@ -578,8 +601,10 @@ class BagRecorder:
             fields["error"] = error
         return RecorderEvent("recording_stopped", recording.bag_dir, fields)
 
-    def _stop_in_background(self, recording: _Recording, timeout_s: float) -> None:
+    def _stop_in_background(self, recording: _Recording, timeout_s: float, *, overlap_s: float = 0.0) -> None:
         def stop() -> None:
+            if overlap_s > 0:
+                self._overlap_wait.wait(overlap_s)
             event = self._stop_recording(recording, timeout_s)
             with self._lock:
                 self._pending.append(event)
@@ -609,6 +634,7 @@ class BagRecorder:
 
     def start(self, bag_dir: Path, output_log: Path) -> list[RecorderEvent]:
         """Record into ``bag_dir`` (the next free sibling if it exists)."""
+        self._overlap_wait.clear()
         with self._lock:
             if self._active is not None:
                 raise RuntimeError("a recording is already active; use handover()")
@@ -623,6 +649,7 @@ class BagRecorder:
         ``wait=False`` stops the old recording in a background thread; its
         ``recording_stopped`` event is returned by a later ``poll()``.
         """
+        self._overlap_wait.clear()
         with self._lock:
             old = self._active
             self._active = None
@@ -631,7 +658,7 @@ class BagRecorder:
             self._error = ""
             events = self._launch(Path(new_bag_dir), Path(new_output_log), restart=False)
             if old is not None and not wait:
-                self._stop_in_background(old, self._stop_timeout_s)
+                self._stop_in_background(old, self._stop_timeout_s, overlap_s=self._handover_overlap_s)
         if old is not None and wait:
             events.append(self._stop_recording(old, self._stop_timeout_s))
         return events
@@ -645,6 +672,7 @@ class BagRecorder:
             self._wanted = None
             self._restart_at = None
         events = []
+        self._overlap_wait.set()
         if recording is not None:
             events.append(self._stop_recording(recording, timeout))
         for thread in list(self._closing):
@@ -730,6 +758,15 @@ class BagRecorder:
                 "manifest": self.manifest.profile,
                 "manifest_path": str(self.manifest.path) if self.manifest.path else None,
             }
+
+    def subscribed_topics(self) -> set[str]:
+        """The topics the active recording subscribed to (empty when none runs)."""
+        with self._lock:
+            recording = self._active
+            if recording is None:
+                return set()
+            self._read_topics(recording)
+            return set(recording.topics)
 
     def reindex(self, bag_dir: Path) -> bool:
         return reindex_bag(Path(bag_dir), run=self._run)

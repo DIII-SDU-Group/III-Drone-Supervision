@@ -156,6 +156,9 @@ class SystemManager:
                 [
                     SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
                     SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
+                    # Each line reaches the flight's log at once (a pipe is
+                    # block buffered); C/C++ output: stdbuf (system_spec).
+                    SetEnvironmentVariable("PYTHONUNBUFFERED", "1"),
                     target_action,
                 ]
             )
@@ -278,6 +281,27 @@ class SystemManager:
         flight_id, logs_dir = flight
         return {"log_session_id": flight_id, "log_session_dir": logs_dir}
 
+    def process_roots(self) -> dict[str, int]:
+        """``{entity or service id: pid}`` of every live process III runs.
+
+        The flight data module names them in each flight (``processes_running``,
+        a header in each process's log) and samples their resources.
+        """
+        roots: dict[str, int] = {}
+        with self._lock:
+            for entity_id, state in getattr(self, "_entity_states", {}).items():
+                if state.alive and state.pid:
+                    roots[entity_id] = int(state.pid)
+            services = dict(getattr(self, "_service_runtimes", {}))
+        for service_id, service in services.items():
+            try:
+                pid = service.running_pid
+            except Exception:
+                pid = None
+            if pid:
+                roots[service_id] = int(pid)
+        return roots
+
     def running_entities(self) -> set[str]:
         """Managed nodes wanted active with a live process, and live services."""
         running = set()
@@ -326,6 +350,10 @@ class SystemManager:
             self._write_entity_log(entity_id, header)
             if respawned:
                 self._flight_event("node_started", node=entity_id, reason="process respawned", pid=event.pid)
+            else:
+                # Its process runs from now on (activated later, at the start):
+                # the flight expects its log (docs/flight-data.md).
+                self._flight_event("process_started", node=entity_id, pid=event.pid)
             # A new process starts unconfigured, whatever its predecessor was.
             self._invalidate_lifecycle_state(entity_id)
             if recover_after_respawn:

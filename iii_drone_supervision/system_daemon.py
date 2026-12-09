@@ -164,6 +164,16 @@ def _flight_data_status(flight_data) -> dict:
         return {"available": False, "error": f"flight data status failed: {exc}"}
 
 
+def _software_status(flight_data) -> dict:
+    """The software the flights record (the deployment stamp): ``iii system status``."""
+    if flight_data is None:
+        return {"source": "none", "summary": "unknown (flight data is not running)"}
+    try:
+        return flight_data.status_software()
+    except Exception as exc:  # never fail the status
+        return {"source": "none", "summary": f"unknown ({exc})"}
+
+
 def _kill_session(flight_data) -> dict:
     refusal = _gate(flight_data, "kill_session")
     if refusal is not None:
@@ -300,6 +310,7 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
             if autoboot is not None:
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
+            response["result"]["software"] = _software_status(self.server.flight_data)  # type: ignore[attr-defined]
         elif command == "autoboot":
             # Answered at once, not behind a running lifecycle command.
             response = _autoboot_command(autoboot, request)
@@ -607,6 +618,7 @@ async def _handle_request(
             status["flight_data"] = _flight_data_status(flight_data)
             status["visualization"] = _visualization_status(visualization)
             status["arming"] = _arming_status(arming_holds)
+            status["software"] = _software_status(flight_data)
             if autoboot is not None:
                 status["autoboot"] = _autoboot_status(autoboot)
             return {"ok": True, "result": status}
@@ -687,14 +699,24 @@ def serve(socket_path: Path) -> None:
             traceback.print_exc()
         runtime = _DaemonRuntime(manager, arming_holds=arming_holds, autoboot=autoboot)
         flight_data = None
+        viz = None
+
+        def processes() -> dict:
+            """Every live process III runs, the live visualization's included."""
+            roots = manager.process_roots()
+            service = getattr(viz, "_process", None)
+            pid = getattr(service, "running_pid", None) if service is not None else None
+            if pid:
+                roots[visualization.SERVICE_ID] = pid
+            return roots
+
         try:
-            flight_data = FlightDataController(arming_holds=arming_holds)
+            flight_data = FlightDataController(arming_holds=arming_holds, processes=processes)
             manager.set_flight_data(flight_data)
             runtime.flight_data = flight_data
             flight_data.start()
         except Exception:  # flight data never keeps the daemon from serving
             traceback.print_exc()
-        viz = None
         try:
             # Off until `iii viz start`; its output goes to the open flight.
             viz = visualization.VisualizationController(

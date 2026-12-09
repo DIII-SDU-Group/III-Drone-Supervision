@@ -1,6 +1,8 @@
 """The runtime units' journal into the open flight (docs/flight-data.md "III logs").
 
-Each unit's journal from the flight start on is appended to
+Each unit's journal from the flight start on (this boot only: a flight
+opened before the clock synchronized has a stale start, which must not pull
+in earlier boots' history) is appended to
 ``<flight>/logs/journal/<name>.log`` (``short-iso-precise``) at every copy,
 resuming after the cursor kept in ``logs/journal/.<name>.cursor`` of that
 flight, so a power loss loses at most one copy period. The daemon copies
@@ -11,7 +13,11 @@ nothing happens.
 API:
 
 - ``JOURNAL_UNITS``: ``{"runtime_api": "iii-runtime-api.service",
-  "system_daemon": "iii-system-daemon.service"}``; ``COPY_PERIOD_S`` (30).
+  "system_daemon": "iii-system-daemon.service", "px4_link":
+  "iii-px4-link.service", "kernel": KERNEL}`` (``KERNEL``: the kernel's ring
+  buffer, ``journalctl -k``: USB disconnects, under-voltage, the OOM killer);
+  ``COPY_PERIOD_S`` (30). The Runtime API's access lines for the GUI's session
+  heartbeat (one per second) are left out, counted in one line per copy.
 - ``JournalCopier(units=None, *, run=subprocess.run, journalctl=None,
   timeout_s=10.0)``; ``.available``.
 - ``.copy_into(logs_dir, since)``: append new lines of every unit to
@@ -32,10 +38,16 @@ from . import layout
 from ..log_retention import DEFAULT_DAEMON_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
 
 
+KERNEL = "kernel"
 JOURNAL_UNITS = {
     "runtime_api": "iii-runtime-api.service",
     "system_daemon": "iii-system-daemon.service",
+    "px4_link": "iii-px4-link.service",
+    "kernel": KERNEL,
 }
+# Access log lines left out of the copy (the GUI's session heartbeat, about
+# 94 % of the Runtime API's journal).
+NOISE = ('"POST /session/heartbeat',)
 COPY_PERIOD_S = 30.0
 _CURSOR_PREFIX = "-- cursor: "
 
@@ -93,7 +105,8 @@ class JournalCopier:
             cursor = ""
         command = [
             str(self.journalctl),
-            "--unit", unit,
+            *(["--dmesg"] if unit == KERNEL else ["--unit", unit]),
+            "--boot",
             "--output", "short-iso-precise",
             "--no-pager",
             "--quiet",
@@ -116,13 +129,18 @@ class JournalCopier:
             return
         lines = []
         new_cursor = cursor
+        left_out = 0
         for line in (result.stdout or "").splitlines():
             if line.startswith(_CURSOR_PREFIX):
                 new_cursor = line[len(_CURSOR_PREFIX):].strip()
             elif line.startswith("-- ") and line.endswith(" --"):
                 continue  # "-- No entries --", "-- Boot ... --"
+            elif any(noise in line for noise in NOISE):
+                left_out += 1
             else:
                 lines.append(line)
+        if left_out:
+            lines.append(f"[flight_data] {left_out} session heartbeat access line(s) left out")
         if lines:
             log_path = journal_directory / f"{name}.log"
             write_bounded_log(

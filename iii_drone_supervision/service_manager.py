@@ -574,7 +574,8 @@ class ServiceProcess:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
-                    env={**os.environ, **self._environment},
+                    # Python writes each line at once (a pipe is block buffered).
+                    env={**os.environ, "PYTHONUNBUFFERED": "1", **self._environment},
                 )
             except Exception as exc:
                 self._last_returncode = None
@@ -784,6 +785,13 @@ class ServiceProcess:
                 "quick_exits": self._quick_exits,
                 "next_restart_in_s": self._next_restart_in,
             }
+
+    @property
+    def running_pid(self) -> int | None:
+        """The live process's pid (cheap: no readiness check), else None."""
+        with self._lock:
+            process = self._process
+            return process.pid if process is not None and process.poll() is None else None
 
     def snapshot(self) -> ServiceRuntimeSnapshot:
         with self._lock:

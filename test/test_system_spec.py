@@ -7,6 +7,7 @@ import pytest
 
 import iii_drone_supervision.system_spec as system_spec_module
 from iii_drone_supervision.supervisor import Supervisor
+from iii_drone_supervision.system_spec import line_buffered_prefix
 from iii_drone_supervision.system_spec import (
     ManagedNodeSpec,
     SystemEntitySpec,
@@ -210,7 +211,7 @@ def test_sim_profile_contains_expected_entities_and_dependencies():
         == "/managed_nodes"
     )
     micro_ros_agent = profile.service_map()["micro_ros_agent"]
-    assert micro_ros_agent.command("real") == "MicroXRCEAgent udp4 -p 8888"
+    assert micro_ros_agent.command("real") == _agent("MicroXRCEAgent udp4 -p 8888")
     readiness_topics = {topic.topic: topic for topic in micro_ros_agent.readiness_topics}
     assert readiness_topics["/fmu/out/vehicle_status_v1"].stable_for_sec > 0.0
     # No high-rate readiness heartbeat: the daemon deserializes it in Python.
@@ -275,7 +276,7 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
     ]
     assert profile.entity_map()["tf"].managed_node.node_name == "tf_real_launch_manager"
     # The physical flight controller's transport, not HIL's SITL port.
-    assert profile.service_map()["micro_ros_agent"].command("opti_track").endswith("udp4 -p 8888")
+    assert profile.service_map()["micro_ros_agent"].command("opti_track").endswith("udp4 -p 8888 -v 4")
 
     assert _lifecycle_edges(profile) == {
         "maneuver_controller": {
@@ -395,7 +396,7 @@ def test_hil_profile_runs_pi_px4_tf_without_pi_sensors_or_gazebo(monkeypatch):
     assert profile.entity_map()["tf"].managed_node.node_name == "tf_real_launch_manager"
     assert {"cable_camera", "mmwave", "sim_assets", "charger_gripper"}.isdisjoint(entity_ids)
     assert all("hil" in entity.profiles for entity in profile.entities)
-    assert profile.service_map()["micro_ros_agent"].command("hil") == "MicroXRCEAgent udp4 -p 8890"
+    assert profile.service_map()["micro_ros_agent"].command("hil") == _agent("MicroXRCEAgent udp4 -p 8890")
     # HIL runs only the SITL agent. The physical PX4 transport is intentionally
     # excluded so it cannot consume Pi capacity or perturb the virtual mission.
     assert "micro_ros_agent_physical" not in profile.service_map()
@@ -463,7 +464,7 @@ def test_custom_operation_uses_sim_time_only_in_sim():
 def test_hil_micro_ros_port_can_be_overridden(monkeypatch):
     monkeypatch.setenv("III_MICRO_ROS_AGENT_UDP_PORT", "9999")
 
-    assert get_system_profile("hil").service_map()["micro_ros_agent"].command("hil") == "MicroXRCEAgent udp4 -p 9999"
+    assert get_system_profile("hil").service_map()["micro_ros_agent"].command("hil") == _agent("MicroXRCEAgent udp4 -p 9999")
 
 
 def test_micro_ros_agent_binary_can_be_bound_to_host_tool(monkeypatch):
@@ -473,7 +474,7 @@ def test_micro_ros_agent_binary_can_be_bound_to_host_tool(monkeypatch):
     )
 
     assert get_system_profile("hil").service_map()["micro_ros_agent"].command("hil") == (
-        "/opt/iii/tools/micro-xrce-agent/bin/MicroXRCEAgent udp4 -p 8890"
+        _agent("/opt/iii/tools/micro-xrce-agent/bin/MicroXRCEAgent udp4 -p 8890")
     )
 
 
@@ -766,12 +767,15 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
         "arming_authority",
     }
     authority = profile.service_map()["arming_authority"]
-    assert authority.command(profile_name).startswith("/opt/iii_drone_mission/lib/iii_drone_mission/arming_authority")
+    # Line buffered (stdbuf), so its output reaches the flight's log at once.
+    assert authority.command(profile_name).startswith(
+        f"{line_buffered_prefix()} /opt/iii_drone_mission/lib/iii_drone_mission/arming_authority".lstrip()
+    )
     assert authority.readiness_topics[0].topic == "/arming_authority/status"
     assert authority.health_restart_after_sec and authority.restart_on_exit
     assert profile.service_map()["micro_ros_agent"].health_restart_after_sec is None
     port = "8890" if profile_name == "hil" else "8888"
-    assert profile.service_map()["micro_ros_agent"].command(profile_name).endswith(f"udp4 -p {port}")
+    assert profile.service_map()["micro_ros_agent"].command(profile_name).endswith(f"udp4 -p {port} -v 4")
     for service in profile.services:
         if service.service_id == "opti_track_pose_relay":
             assert service.scope == "start"
@@ -811,3 +815,9 @@ def test_the_configuration_server_is_an_always_on_boot_level_entity(profile_name
 def test_the_tmux_session_keeps_the_configuration_server_log_window():
     windows = {window.name: window for window in get_tmux_session_spec("sim").windows}
     assert [pane.target for pane in windows["configuration"].panes] == ["configuration_server"]
+
+
+def _agent(command: str) -> str:
+    """The DDS agent's command line: line buffered (stdbuf) at verbosity 4."""
+    prefix = line_buffered_prefix()
+    return f"{prefix + ' ' if prefix else ''}{command} -v 4"

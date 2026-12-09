@@ -39,3 +39,13 @@ topics:
   - /tf
   - /tf_static
   - /rosout
+  # The configuration server's active parameter set and every parameter
+  # update (also written into the flight's parameters/, docs/flight-data.md).
+  - /configuration/configuration_server/active_set
+  - /configuration/configuration_server/parameter_updates
+
+# Must flow and be recorded before the aircraft may arm on real and
+# opti_track (the pre-arm recording gate; elsewhere only reported).
+required_topics:
+  /fmu/out/vehicle_local_position: px4_msgs/msg/VehicleLocalPosition
+  /mission/status: iii_drone_interfaces/msg/MissionModeStatus

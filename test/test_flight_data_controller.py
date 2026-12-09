@@ -191,7 +191,8 @@ class FakeJournal:
 
 
 class Harness:
-    def __init__(self, tmp_path, *, profile="real", recorder_factory=None, clock_settled=True, boot_id="boot-1"):
+    def __init__(self, tmp_path, *, profile="real", recorder_factory=None, clock_settled=True, boot_id="boot-1",
+                 **extra):
         self.clock = Clock()
         self.clock_settled = clock_settled
         self.boot_id = boot_id
@@ -231,6 +232,8 @@ class Harness:
             now=lambda: self.clock.now,
             monotonic=lambda: self.clock.mono,
             source=lambda: "v1-test",
+            software=lambda: {"source": "deploy_stamp", "summary": "v1-test"},
+            runtime_events=SimpleNamespace(copy_into=lambda record: 0),
             host="iii",
             reindex=lambda bag: self.reindexed.append(Path(bag)) or True,
             disk_usage=lambda _path: SimpleNamespace(free=self.free),
@@ -241,6 +244,7 @@ class Harness:
                 detail="synchronized to ntp" if self.clock_settled else "chrony is not synchronized (Not synchronised)",
             ),
             boot_id=lambda: self.boot_id,
+            **extra,
         )
 
     @property
@@ -264,8 +268,14 @@ class Harness:
         return layout.list_flights(layout.profile_root(profile, self.root))
 
 
-def events(path: Path) -> list[str]:
-    return [event["event"] for event in read_timeline(Path(path) / layout.TIMELINE_FILE)]
+# What every flight notes at its open (tested on their own below); the cut
+# tests compare the rest.
+RECORD_EVENTS = frozenset({"processes_running"})
+
+
+def events(path: Path, *, all_events: bool = False) -> list[str]:
+    return [event["event"] for event in read_timeline(Path(path) / layout.TIMELINE_FILE)
+            if all_events or event["event"] not in RECORD_EVENTS]
 
 
 def flight_yaml(path: Path) -> dict:
@@ -323,7 +333,8 @@ def test_status_is_the_flight_data_object_of_the_runtime(tmp_path):
     status = harness.controller.status()
 
     assert set(status) == {"root", "profile", "flight", "last_flight", "recording", "px4_link", "px4_log",
-                           "storage", "px4_reboot", "error"}
+                           "storage", "px4_reboot", "parameters", "resources", "software", "recording_health",
+                           "error"}
     assert status["px4_reboot"] == {"active": False, "state": "idle", "id": None}
     assert status["root"] == str(harness.root) and status["profile"] == "real"
     assert set(status["flight"]) == {
@@ -937,8 +948,10 @@ def test_retention_runs_at_each_open_and_never_takes_the_open_flight(tmp_path, m
     harness.step(armed=True)
     harness.step(armed=False)
     first, second = harness.flights()
+    harness.controller.housekeeping()  # the flights' software notes
     (first.path / "big.bin").write_bytes(b"x" * 1000)
     _mark_pulled(first.path)
+    harness.controller._next_retention = 0.0
 
     harness.controller.housekeeping()
 
@@ -1235,3 +1248,162 @@ def test_flights_of_an_earlier_boot_cannot_be_re_dated(tmp_path):
     assert ids[0] == "2026-10-12_07-37-38Z"  # its monotonic reference is gone
     assert flight_yaml(second.flights()[0].path)["clock_synchronized"] is False
     assert second.record().id == "2026-12-03_14-12-30Z"
+
+
+# -- what every flight records (docs/flight-data.md "What a flight records") -------
+
+
+class FakeHolds:
+    def __init__(self):
+        self.held = {}
+
+    def hold(self, name, reason, ttl_s=10.0):
+        self.held[name] = reason
+
+    def release(self, name):
+        return self.held.pop(name, None) is not None
+
+
+def test_every_running_process_has_its_log_and_is_named_in_each_flight(tmp_path):
+    processes = {"mmwave": 11, "configuration_server": 12}
+    harness = booted(tmp_path, processes=lambda: dict(processes))
+    harness.step(armed=True)
+    harness.step(armed=False)  # the cut: the new flight opens with both running
+    record = harness.record()
+    running = [e for e in record.timeline() if e["event"] == "processes_running"]
+    assert running[0]["reason"] == "cut"
+    assert running[0]["processes"] == [{"name": "configuration_server", "pid": 12}, {"name": "mmwave", "pid": 11}]
+    harness.controller.router.sync()
+    for name in processes:
+        text = (record.logs_dir / name / "output.log").read_text()
+        assert f"flight {record.id} opened (cut)" in text and "earlier output is in flight" in text
+
+
+def test_software_is_noted_in_each_flight(tmp_path):
+    harness = booted(tmp_path)
+    harness.controller.housekeeping()
+    data = flight_yaml(harness.record().path)
+    assert data["software"] == {"source": "deploy_stamp", "summary": "v1-test"}
+    assert data["source"] == "v1-test"
+    assert harness.controller.status()["software"]["summary"] == "v1-test"
+
+
+def test_mission_started_names_its_content_and_the_content_is_copied(tmp_path):
+    import hashlib
+
+    catalog = tmp_path / "catalog"
+    (catalog / "assets" / "sha256").mkdir(parents=True)
+    assets = []
+    for kind, name, data in (("mission_specification", "mission_specification/m.yaml", b"spec\n"),
+                             ("behavior_tree", "behavior_trees/m.xml", b"<root/>\n")):
+        digest = hashlib.sha256(data).hexdigest()
+        (catalog / "assets" / "sha256" / digest).write_bytes(data)
+        assets.append({"asset_id": f"sha256:{digest}", "kind": kind, "logical_name": name})
+    entry_hash = "sha256:" + "e" * 64
+    (catalog / "catalog.json").write_text(json.dumps({
+        "catalog_hash": "sha256:" + "c" * 64, "assets": assets,
+        "entries": [{"id": "opti-track-hover", "entry_hash": entry_hash, "assets": assets}]}))
+    harness = booted(tmp_path, mission_catalogs=lambda: [catalog])
+    harness.step(armed=True)
+    harness.inputs.set(mission_active=True, mission_id="opti-track-hover",
+                       mission_content=(("catalog_hash", "sha256:" + "c" * 64), ("entry_hash", entry_hash)))
+    harness.step()
+    harness.controller.housekeeping()
+    record = harness.record()
+    started = [e for e in record.timeline() if e["event"] == "mission_started"][0]
+    assert started["entry_hash"] == entry_hash and started["catalog_hash"] == "sha256:" + "c" * 64
+    mission = yaml.safe_load((record.path / "missions" / "opti-track-hover" / "mission.yaml").read_text())
+    assert mission["entry_hash"] == entry_hash
+    assert (record.path / "missions" / "opti-track-hover" / "behavior_trees" / "m.xml").read_bytes() == b"<root/>\n"
+    assert [e for e in record.timeline() if e["event"] == "mission_content_recorded"]
+
+
+def test_the_feed_s_parameters_land_in_the_open_flight_and_follow_the_cut(tmp_path):
+    harness = booted(tmp_path)
+    document = {"values": {"/a": 1}, "parameter_set": "tracked/default.yaml", "revision": 1,
+                "source_file_sha256": "f" * 64, "pending_boot_values": {}}
+    harness.controller.parameters.on_active_set(document)
+    first = harness.record()
+    assert (first.path / "parameters" / "active.yaml").is_file()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    second = harness.record()
+    assert second is not first and (second.path / "parameters" / "active.yaml").is_file()
+
+
+def test_an_unhealthy_recording_holds_arming_until_it_is_healthy(tmp_path):
+    holds = FakeHolds()
+    harness = booted(tmp_path, arming_holds=holds)
+    harness.controller.housekeeping()
+    assert holds.held == {}  # recording, enough disk, nothing required
+    harness.free = 3_000_000_000  # below the 5 GB the gate wants
+    harness.clock.advance(1.1)
+    harness.controller.housekeeping()
+    assert "below 5.0 GB" in holds.held["recording"]
+    status = harness.controller.status()["recording_health"]
+    assert status["healthy"] is False and status["arming_held"] is True
+    assert [e for e in harness.record().timeline() if e["event"] == "recording_unhealthy"]
+    # A mission running (perched on the cable): never held, so it can arm to leave.
+    harness.inputs.set(mission_active=True, mission_id="m")
+    harness.clock.advance(1.1)
+    harness.controller.housekeeping()
+    assert holds.held == {}
+    harness.inputs.set(mission_active=False, mission_id="")
+    harness.free = 100_000_000_000
+    harness.clock.advance(1.1)
+    harness.controller.housekeeping()
+    assert holds.held == {}
+    assert harness.controller.status()["recording_health"]["healthy"] is True
+
+
+def test_the_gate_only_reports_on_sim_and_hil(tmp_path):
+    holds = FakeHolds()
+    harness = booted(tmp_path, profile="sim", arming_holds=holds)
+    harness.free = 1_000
+    harness.controller.housekeeping()
+    assert holds.held == {}
+    assert harness.controller.status()["recording_health"]["healthy"] is False
+
+
+def test_a_stopped_bag_gets_its_message_definitions(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    harness.step(1.1)  # polls the background stop
+    harness.controller.housekeeping()
+    assert (first.path / "rosbag_definitions.json").is_file()
+
+
+def test_an_idle_flight_is_split_and_quiet_idle_flights_go_when_storage_is_short(tmp_path, monkeypatch):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(60.0)
+    assert harness.record() is first  # far from the split time
+    harness.step(1800.0)
+    second = harness.record()
+    assert second is not first
+    assert flight_yaml(first.path)["end_reason"] == "idle_split"
+    assert flight_yaml(second.path)["start_reason"] == "idle_split"
+    # Armed, held by a mission or in the air: never split, however long.
+    harness.step(armed=True)
+    harness.step(4000.0)
+    assert harness.record() is second
+    harness.step(armed=False)  # a normal cut
+    third = harness.record()
+    harness.inputs.set(mission_active=True, mission_id="m")
+    harness.step(4000.0)
+    assert harness.record() is third
+    harness.inputs.set(mission_active=False, mission_id="")
+    harness.step(60.0)
+    assert harness.record() is third  # quiet for the quiet time first
+    harness.step(200.0)
+    assert harness.record() is not third
+    # Storage short on an aircraft profile: the quiet idle flight goes unpulled,
+    # the flight that was armed stays until it is pulled.
+    monkeypatch.setenv("III_FLIGHT_DATA_MAX_BYTES", "1")
+    harness.controller._next_retention = 0.0
+    harness.controller.housekeeping()
+    remaining = [span.id for span in harness.flights()]
+    assert first.id not in remaining
+    assert second.id in remaining and third.id in remaining

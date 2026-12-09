@@ -107,8 +107,8 @@ def test_process_callbacks_update_entity_runtime_state(tmp_path):
     assert manager._entity_states["trajectory_generator"].start_count == 1
     assert manager._entity_states["trajectory_generator"].pid == 42
     assert "RUN START" in manager._flight_data.logs["trajectory_generator"]
-    # The first start of a process is the boot, not a timeline event.
-    assert manager._flight_data.events == []
+    # The first start of a process: the flight expects its log from now on.
+    assert manager._flight_data.events == [("process_started", {"node": "trajectory_generator", "pid": 42})]
 
     exit_callback(_ProcessEvent(), None)
     assert manager._entity_states["trajectory_generator"].alive is False
@@ -116,7 +116,8 @@ def test_process_callbacks_update_entity_runtime_state(tmp_path):
     assert manager._entity_states["trajectory_generator"].exit_count == 1
     assert "RUN END" in manager._flight_data.logs["trajectory_generator"]
     assert manager._flight_data.events == [
-        ("node_stopped", {"node": "trajectory_generator", "reason": "process exited (return code 0)"})
+        ("process_started", {"node": "trajectory_generator", "pid": 42}),
+        ("node_stopped", {"node": "trajectory_generator", "reason": "process exited (return code 0)"}),
     ]
 
 

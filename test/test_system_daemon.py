@@ -120,6 +120,9 @@ class _FlightData:
     def status(self):
         return {"root": "/x", "profile": "sim", "flight": None}
 
+    def status_software(self):
+        return {"source": "git", "summary": "abc1234"}
+
     def command_gate(self, command):
         self.gated.append(command)
         if self.blocking and command in ("restart", "shutdown", "kill_session", "service_stop", "service_restart"):
@@ -139,6 +142,8 @@ def test_daemon_reports_flight_data_in_status_and_on_its_own():
         "visualization": {"forwarding": False, "available": False},
         # III's arming authority (registration and holds); no client here.
         "arming": {"client_running": False, "detail": "the daemon has no arming hold client"},
+        # The software the flights record (iii system status shows it).
+        "software": {"source": "git", "summary": "abc1234"},
     }
     response = asyncio.run(_handle_request(manager, {"command": "flight_data_status"}, flight_data))
     assert response == {"ok": True, "result": {"flight_data": flight_data.status()}}

@@ -50,7 +50,7 @@ def test_failure_and_no_entries_write_nothing(tmp_path):
     journal = FakeJournal()
     copier = JournalCopier(run=journal, journalctl="journalctl")
     copier.copy_into(tmp_path, SINCE)
-    assert len(journal.calls) == 2  # both default units
+    assert len(journal.calls) == 4  # every default unit, the kernel's ring buffer included
     assert not (tmp_path / "journal" / "runtime_api.log").exists()
     journal.returncode = 1
     journal.outputs = ["x\n-- cursor: s=9\n"]

@@ -16,6 +16,7 @@
 
   <exec_depend>iii_drone_core</exec_depend>
   <exec_depend>iii_drone_mission</exec_depend>
+  <exec_depend>iii_drone_contracts</exec_depend>
   <exec_depend condition="$III_SYSTEM_PROFILE == 'sim'">iii_drone_simulation</exec_depend>
   <!-- Live visualization (iii viz start): the forwarding bridge. -->
   <exec_depend>domain_bridge</exec_depend>

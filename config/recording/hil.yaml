@@ -8,3 +8,9 @@
 all_topics: true
 include_hidden_topics: true
 exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$"
+
+# Must flow and be recorded before the aircraft may arm on real and
+# opti_track (the pre-arm recording gate; elsewhere only reported).
+required_topics:
+  /fmu/out/vehicle_local_position: px4_msgs/msg/VehicleLocalPosition
+  /mission/status: iii_drone_interfaces/msg/MissionModeStatus

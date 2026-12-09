@@ -87,6 +87,12 @@ from .cut_policy import CutInputs, CutPolicy
 from .arming_lock import DownloadArmingLock
 from .journal import COPY_PERIOD_S, JournalCopier
 from .node_logs import FlightLogRouter
+from . import definitions as bag_definitions
+from . import missions as mission_content
+from .parameters import ParameterRecorder
+from .resources import ResourceMonitor
+from .runtime_events import COPY_PERIOD_S as EVENTS_COPY_PERIOD_S, RuntimeEventCopier
+from .software import software_version
 from . import px4_reboot
 from .record import CUT_OFF_REASON, FlightRecord, close_stale_open_flights
 from .recorder import (
@@ -112,6 +118,20 @@ PX4_REBOOT_HOLD = "px4_reboot"
 PX4_REBOOT_HOLD_REASON = "flight controller reboot running"
 
 PROFILE_ENVIRONMENT = "III_SYSTEM_PROFILE"
+# The pre-arm recording gate (docs/flight-data.md "Recording health"): on
+# these profiles an unhealthy recording holds arming at III's arming authority.
+RECORDING_GATE_PROFILES = ("real", "opti_track")
+RECORDING_HOLD = "recording"
+RECORDING_GATE_PERIOD_S = 1.0
+# A flight open this long is split while idle (disarmed, not in the air, no
+# mission or custom operation, for IDLE_QUIET_S): III left booted for days
+# must not grow one record without bound (an 86 GB idle SIM flight filled a
+# workstation's disk). The bags overlap at the split as at every cut, so
+# nothing is lost; never while armed or held. III_FLIGHT_DATA_IDLE_SPLIT_S
+# overrides it (0: never).
+IDLE_SPLIT_S = 1800.0
+IDLE_QUIET_S = 120.0
+IDLE_SPLIT_ENVIRONMENT = "III_FLIGHT_DATA_IDLE_SPLIT_S"
 
 TICK_S = 0.2
 # A change of the wall clock against the monotonic clock this large is a step.
@@ -124,6 +144,7 @@ QUIET_EVENTS = frozenset({
     "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
     "clock_unsynchronized", "clock_synchronized", "px4_clock_set", "px4_log_listing", "px4_sd_card",
     "storage_warning", "storage_recovered",
+    "processes_running", "parameters_recorded", "parameters_pending_at_boot",
 })
 # The PX4 log downloader's events about PX4 rather than one log: noted in the
 # open flight.
@@ -251,6 +272,11 @@ class FlightDataController:
         boot_id: Callable[[], str] = read_boot_id,
         rebooter_factory: Callable[..., Any] | None = None,
         arming_holds: Any = None,
+        processes: Callable[[], Mapping[str, int]] | None = None,
+        software: Callable[[], dict] | None = None,
+        resource_monitor: Any = None,
+        runtime_events: Any = None,
+        mission_catalogs: Callable[[], Sequence[Path]] | None = None,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -278,6 +304,27 @@ class FlightDataController:
             clock_state = ChronyClockMonitor(missing_chrony_settled=True)
         self._clock_state = clock_state
         self._boot_id = boot_id
+        # The processes III runs ({name: pid}, the system manager's), for the
+        # flight's process logs and resource telemetry.
+        self._processes = processes or (lambda: {})
+        self._software_fn = software or software_version
+        self._software: dict | None = None
+        self.parameters = ParameterRecorder(now)
+        self._resources = resource_monitor if resource_monitor is not None else ResourceMonitor(
+            self._resource_roots, disk_path=lambda: self.root
+        )
+        self._runtime_events = runtime_events if runtime_events is not None else RuntimeEventCopier()
+        self._next_events = 0.0
+        self._mission_catalogs = mission_catalogs
+        self._opened_mono: float | None = None
+        self._active_mono: float | None = None
+        try:
+            self._idle_split_s = float(self._environ.get(IDLE_SPLIT_ENVIRONMENT) or IDLE_SPLIT_S)
+        except ValueError:
+            self._idle_split_s = IDLE_SPLIT_S
+        self._recording_reasons: list[str] = []
+        self._recording_held: str | None = None
+        self._next_recording_gate = 0.0
 
         if fallback_logs_dir is None:
             from ..system_spec import resolve_runtime_dir
@@ -342,6 +389,31 @@ class FlightDataController:
         self._closed = False
 
     # -- configuration --------------------------------------------------------------
+
+    def set_processes(self, processes: Callable[[], Mapping[str, int]]) -> None:
+        """The live processes III runs (``{name: pid}``), from the system manager."""
+        self._processes = processes
+
+    def _process_roots(self) -> dict[str, int]:
+        try:
+            return {str(name): int(pid) for name, pid in (self._processes() or {}).items() if pid}
+        except Exception:
+            return {}
+
+    def _resource_roots(self) -> dict[str, int]:
+        roots = self._process_roots()
+        recorder = self._recorder
+        pid = (recorder.status() or {}).get("pid") if recorder is not None else None
+        if pid:
+            roots[layout.ROS2_BAG_LOG_ENTITY] = int(pid)
+        return roots
+
+    def software(self) -> dict:
+        """The software this daemon's flights record (read at each flight open)."""
+        if self._software is None:
+            self._software = self._guard("reading the software version", self._software_fn) or {
+                "source": "none", "summary": "unknown"}
+        return self._software
 
     @property
     def profile(self) -> str | None:
@@ -431,8 +503,9 @@ class FlightDataController:
                 continue
             self._guard(f"writing {event.name} into {record.id}", record.event, event.name, at=self._now(), **event.fields)
             if event.name == "recording_stopped":
-                # The bag is finalized: its final size.
+                # The bag is finalized: its final size, its types' definitions.
                 self._guard("noting the rosbag", self._note_rosbag, record)
+                self._jobs.put(lambda record=record: self._write_definitions(record))
                 if event.fields.get("error"):
                     self._last_error = str(event.fields["error"])
 
@@ -472,6 +545,66 @@ class FlightDataController:
     def logs_dir(self) -> str:
         return str(self.router.logs_dir)
 
+    # -- what every flight records -----------------------------------------------------
+
+    def _flight_opened(self, record: FlightRecord, reason: str) -> None:
+        """A flight opened: name its processes, start its parameters and resources,
+        and note the software (docs/flight-data.md "What a flight records")."""
+        self._opened_mono = self._active_mono = self._monotonic()
+        roots = self._process_roots()
+        stamp = layout.iso8601(self._now())
+        for name, pid in sorted(roots.items()):
+            # Every process gets its log in every flight, also one that prints
+            # nothing during it (its earlier output is in the previous flight).
+            self.write_log(
+                name,
+                f"[flight_data] flight {record.id} opened ({reason}) at {stamp}: {name} running, pid {pid}"
+                + (f"; its earlier output is in flight {record.data.get('previous')}\n"
+                   if reason != "iii_boot" and record.data.get("previous") else "\n"),
+            )
+        self._guard("writing processes_running", record.event, "processes_running", at=self._now(),
+                    reason=reason, processes=[{"name": name, "pid": pid} for name, pid in sorted(roots.items())])
+        self._guard("recording the parameters", self.parameters.attach, record)
+        self._guard("switching the resource telemetry", self._resources.switch, record.path)
+        self._jobs.put(lambda record=record: self._note_software(record))
+
+    def _flight_closed(self) -> None:
+        self._guard("closing the parameters", self.parameters.attach, None)
+        self._guard("switching the resource telemetry", self._resources.switch, None)
+
+    def _note_software(self, record: FlightRecord) -> None:
+        """flight.yaml ``software`` (and ``source``, its summary), read anew for each flight."""
+        self._software = None
+        software = self.software()
+        self._guard("noting the software", record.update, source=software.get("summary") or "", software=software)
+
+    def _write_definitions(self, record: FlightRecord) -> None:
+        result = self._guard(f"writing the message definitions of {record.id}", bag_definitions.write_definitions,
+                             record.path)
+        if result and result.get("missing"):
+            self._error(f"flight {record.id}: no message definition for " + "; ".join(result["missing"][:3]))
+
+    def _note_mission(self, record: FlightRecord, mission_id: str, content: Mapping[str, Any]) -> None:
+        """Copy the mission's specification and behaviour trees into the flight (once)."""
+        run = mission_content.MissionRun(
+            catalog_id=mission_id,
+            entry_hash=str(content.get("entry_hash") or ""),
+            catalog_hash=str(content.get("catalog_hash") or ""),
+            specification_asset_id=str(content.get("specification_asset_id") or ""),
+            behavior_tree_asset_ids=tuple(content.get("behavior_tree_asset_ids") or ()),
+        )
+        catalogs = self._mission_catalogs() if self._mission_catalogs is not None else None
+        try:
+            folder, files = mission_content.copy_mission(record.path, run, catalogs,
+                                                         copied_at=layout.iso8601(self._now()))
+        except Exception as exc:
+            self._error(f"copying mission {mission_id} into flight {record.id} failed: {exc}")
+            return
+        if files:
+            self._guard("writing mission_content_recorded", record.event, "mission_content_recorded",
+                        at=self._now(), mission_id=mission_id, entry_hash=run.entry_hash,
+                        folder=str(folder.relative_to(record.path)), files=files)
+
     def open_flight(self) -> tuple[str, str] | None:
         """(id, logs dir) of the open flight, or None."""
         record = self._record
@@ -495,6 +628,7 @@ class FlightDataController:
         if self._profile:
             self._guard("starting the PX4 log download and clock", self._ensure_px4)
         if self._threads_enabled:
+            self._guard("starting the resource monitor", self._resources.start)
             for name, target in (("flight-data-tick", self._tick_loop), ("flight-data-housekeeping", self._housekeeping_loop)):
                 thread = threading.Thread(target=target, name=name, daemon=True)
                 thread.start()
@@ -510,7 +644,10 @@ class FlightDataController:
     def _make_ros_inputs(self) -> Any:
         from .ros_inputs import RosInputs
 
-        return RosInputs()
+        return RosInputs(
+            on_active_set=self.parameters.on_active_set,
+            on_parameter_update=self.parameters.on_update,
+        )
 
     def stop_inputs(self) -> None:
         """Stop the ROS inputs (before the daemon shuts rclpy down)."""
@@ -535,6 +672,7 @@ class FlightDataController:
                 self._guard(f"stopping the {what}", component.stop)
         if self._link is not None:
             self._guard("stopping the PX4 link", self._link.stop)
+        self._guard("stopping the resource monitor", self._resources.stop)
         self._guard("closing the node logs", self.router.close)
 
     def _recover(self) -> None:
@@ -557,11 +695,15 @@ class FlightDataController:
         except OSError:
             profiles = []
         for profile_root in profiles:
-            close_stale_open_flights(profile_root, now)
+            closed_now = set(close_stale_open_flights(profile_root, now))
             for span in layout.list_flights(profile_root):
                 self._guard(f"summarizing the bags of {span.id}", self._resummarize, span.path)
-                for bag in bags_needing_reindex(span.path):
+                reindex = bags_needing_reindex(span.path)
+                for bag in reindex:
                     self._spawn(self._reindex_job, bag)
+                if span.id in closed_now and not reindex:
+                    # Cut off (power loss): its bag is finalized now.
+                    self._jobs.put(lambda path=span.path: self._definitions_job(path))
         if self._profile:
             self._adopt_unsynchronized()
         if booted_before is not None:
@@ -573,6 +715,12 @@ class FlightDataController:
             self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
             return
         self._guard(f"summarizing the bags of {bag.parent.name}", self._resummarize, bag.parent)
+        self._jobs.put(lambda path=bag.parent: self._definitions_job(path))
+
+    def _definitions_job(self, path: Path) -> None:
+        record = self._record_by_path(path)
+        if record is not None:
+            self._write_definitions(record)
 
     def _resummarize(self, path: Path) -> None:
         """A closed flight's rosbag summary from its bag folders on disk.
@@ -647,6 +795,7 @@ class FlightDataController:
         self._guard("switching the node logs", self.router.switch, record.logs_dir)
         self._guard("pointing current at the flight", self._point_current, record)
         self._start_recording(record)
+        self._flight_opened(record, reason)
         self._next_journal = 0.0
         self._jobs.put(self._retention_job)
         print(f"[flight_data] flight {record.id} opened ({reason}): {record.path}", flush=True)
@@ -661,6 +810,10 @@ class FlightDataController:
             self._error(error)
         self._recorder = self._recorder_factory(manifest)
         self._recorder_profile = profile
+        required = dict(getattr(manifest, "required_topics", ()) or ())
+        inputs = self._ros_inputs
+        if required and inputs is not None and hasattr(inputs, "watch_topics"):
+            self._guard("watching the required topics", inputs.watch_topics, required)
         return self._recorder
 
     def _output_log(self, record: FlightRecord) -> Path:
@@ -702,25 +855,28 @@ class FlightDataController:
         now = self._now()
         self._guard("closing the flight", record.close, reason, now)
         self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or now)
+        self._guard("copying the Runtime API's events", self._runtime_events.copy_into, record)
         self._record = None
+        self._flight_closed()
         self._last_closed = record
         self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
         self._guard("removing the current link", self._point_current, None)
         print(f"[flight_data] flight {record.id} closed ({reason})", flush=True)
 
-    def _cut(self, now: datetime, fields: dict) -> None:
+    def _cut(self, now: datetime, fields: dict, *, reason: str = "cut") -> None:
         old = self._record
         if old is None:
             return
         self._guard("noting the rosbag", self._note_rosbag, old)
-        self._guard("closing the flight", old.close, "cut", now)
+        self._guard("closing the flight", old.close, reason, now)
         self._last_closed = old
         self._jobs.put(lambda: self._journal.copy_into(old.logs_dir, old.started_at or now))
+        self._guard("copying the Runtime API's events", self._runtime_events.copy_into, old)
         try:
             new = FlightRecord.open(
                 self.profile_root(),
                 profile=self._profile or "",
-                reason="cut",
+                reason=reason,
                 previous_id=old.id,
                 source=self._source_text(),
                 host=self._host,
@@ -746,10 +902,12 @@ class FlightDataController:
                 self._error(f"cannot hand the recording over to flight {new.id}: {exc}")
             self._guard("switching the node logs", self.router.switch, new.logs_dir)
             self._guard("pointing current at the flight", self._point_current, new)
+            self._flight_opened(new, reason)
             self._next_journal = self._monotonic() + COPY_PERIOD_S
             self._jobs.put(self._retention_job)
         else:
             self._record = None
+            self._flight_closed()
             if self._recorder is not None:
                 self._write_recorder_events(self._guard("stopping the recording", self._recorder.stop) or ())
             self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
@@ -1120,6 +1278,7 @@ class FlightDataController:
         record = self._record
         if record is not None and record in moving:
             self._guard("pointing current at the flight", self._point_current, record)
+            self._guard("switching the resource telemetry", self._resources.switch, record.path)
             self._guard("dropping the bag from before the clock step", self._drop_presync_bags, record)
         if recorder is not None and record is not None:
             self._write_recorder_events(
@@ -1134,7 +1293,9 @@ class FlightDataController:
         instead of leaving a near-empty ``rosbag`` beside ``rosbag_2``.
         Once anything ran (a node started, armed, ...) the bag is kept.
         """
-        if any(entry.get("event") not in QUIET_EVENTS for entry in record.timeline()):
+        if any(entry.get("event") not in QUIET_EVENTS
+               or (entry.get("event") == "processes_running" and entry.get("processes"))
+               for entry in record.timeline()):
             return
         for bag in bag_directories(record.path):
             shutil.rmtree(bag)
@@ -1374,7 +1535,14 @@ class FlightDataController:
                 decisions = self._guard("deciding the cut", self._policy.update, cut_inputs, now) or []
                 for decision in decisions:
                     if decision.kind in ("event", "hold"):
-                        self._guard(f"writing {decision.name}", record.observe, decision.name, at=now, **decision.fields)
+                        fields = dict(decision.fields)
+                        if decision.name == "mission_started":
+                            content = dict(getattr(snapshot, "mission_content", ()) or ())
+                            fields.update({key: content[key] for key in ("entry_hash", "catalog_hash") if content.get(key)})
+                            mission_id = str(fields.get("mission_id") or "")
+                            self._jobs.put(lambda record=record, mission_id=mission_id, content=content:
+                                           self._note_mission(record, mission_id, content))
+                        self._guard(f"writing {decision.name}", record.observe, decision.name, at=now, **fields)
                     elif decision.kind == "cut":
                         self._guard("cutting the flight", self._cut, now, dict(decision.fields))
                         record = self._record
@@ -1382,6 +1550,18 @@ class FlightDataController:
                             break
 
             monotonic = self._monotonic()
+            record = self._record
+            if record is not None:
+                busy = (armed is True or in_air is True or self._policy.hold_reason
+                        or getattr(snapshot, "mission_active", False) or getattr(snapshot, "custom_operation_active", False))
+                if busy or self._active_mono is None:
+                    self._active_mono = monotonic
+                elif (self._idle_split_s > 0 and self._opened_mono is not None
+                      and monotonic - self._opened_mono >= self._idle_split_s
+                      and monotonic - self._active_mono >= IDLE_QUIET_S):
+                    print(f"[flight_data] flight {record.id} open {int(monotonic - self._opened_mono)} s while idle: "
+                          "split", flush=True)
+                    self._guard("splitting the idle flight", self._cut, now, {"reason": "idle"}, reason="idle_split")
             if self._recorder is not None and monotonic >= self._next_recorder_poll:
                 self._next_recorder_poll = monotonic + RECORDER_POLL_S
                 self._write_recorder_events(self._guard("polling the recording", self._recorder.poll) or ())
@@ -1422,6 +1602,76 @@ class FlightDataController:
         self._retention = result
         self._storage_used = retention.profile_usage(self.profile_root())
         self._note_storage_warning()
+
+    # -- recording health ---------------------------------------------------------------
+
+    def recording_health_state(self) -> dict:
+        """The input of ``iii_drone_contracts.flight_record.recording_health``."""
+        recorder = self._recorder
+        status = recorder.status() if recorder is not None else {}
+        subscribed = None
+        if recorder is not None and hasattr(recorder, "subscribed_topics"):
+            subscribed = sorted(recorder.subscribed_topics())
+        inputs = self._ros_inputs
+        ages = inputs.topic_ages() if inputs is not None and hasattr(inputs, "topic_ages") else {}
+        manifest = getattr(recorder, "manifest", None)
+        required = {topic for topic, _ in (getattr(manifest, "required_topics", ()) or ())}
+        return {
+            "booted": self._booted_profile is not None or self._record is not None,
+            "flight": self._record.id if self._record is not None else None,
+            "recording": {
+                "active": bool(status.get("active")),
+                "blocked": self._recording_blocked is not None,
+                "error": self._recording_blocked or status.get("error"),
+                "subscribed": subscribed,
+            },
+            "free_bytes": self._free_bytes(),
+            "required_topics": {topic: ages.get(topic) for topic in sorted(required)},
+        }
+
+    def _recording_gate(self) -> None:
+        """Hold arming while the recording is not healthy (``real``, ``opti_track``).
+
+        Never while a mission or custom operation is active: a disarm on the
+        cable (charging, perched) must be followed by an arm to leave it.
+        """
+        try:
+            from iii_drone_contracts.flight_record import recording_health
+        except Exception as exc:  # pragma: no cover - contracts are installed beside us
+            self._recording_reasons = [f"recording health unavailable: {exc}"]
+            return
+        state = self.recording_health_state()
+        reasons = recording_health(state)
+        self._recording_reasons = reasons
+        holds = self._arming_holds
+        if holds is None:
+            return
+        inputs = self._ros_inputs
+        snapshot = inputs.snapshot() if inputs is not None else None
+        busy = bool(getattr(snapshot, "mission_active", False) or getattr(snapshot, "custom_operation_active", False)
+                    or self._policy.hold_reason)
+        wanted = (reasons and not busy and self._profile in RECORDING_GATE_PROFILES and state["booted"])
+        if wanted:
+            reason = "flight recording not healthy: " + "; ".join(reasons)
+            if reason != self._recording_held:
+                if self._recording_held is None:
+                    self.event("recording_unhealthy", reasons=reasons, arming_held=True)
+                    print(f"[flight_data] holding arming: {reason}", flush=True)
+                holds.hold(RECORDING_HOLD, reason[:200])
+                self._recording_held = reason
+        elif self._recording_held is not None:
+            holds.release(RECORDING_HOLD)
+            self._recording_held = None
+            self.event("recording_healthy", arming_held=False)
+            print("[flight_data] recording healthy again: arming hold released", flush=True)
+
+    def _recording_health_status(self) -> dict:
+        return {
+            "healthy": not self._recording_reasons,
+            "reasons": list(self._recording_reasons),
+            "arming_held": self._recording_held is not None,
+            "gate": self._profile in RECORDING_GATE_PROFILES,
+        }
 
     # -- storage ----------------------------------------------------------------------------
 
@@ -1542,6 +1792,12 @@ class FlightDataController:
         if record is not None and now >= self._next_journal:
             self._next_journal = now + COPY_PERIOD_S
             self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or self._now())
+        if record is not None and now >= self._next_events:
+            self._next_events = now + EVENTS_COPY_PERIOD_S
+            self._guard("copying the Runtime API's events", self._runtime_events.copy_into, record)
+        if now >= self._next_recording_gate:
+            self._next_recording_gate = now + RECORDING_GATE_PERIOD_S
+            self._guard("judging the recording's health", self._recording_gate)
         if now >= self._next_floor_check:
             self._next_floor_check = now + FLOOR_CHECK_PERIOD_S
             if self._profile:
@@ -1687,6 +1943,14 @@ class FlightDataController:
             "warning": warning,
         }
 
+    def status_software(self) -> dict:
+        return self._software_status()
+
+    def _software_status(self) -> dict:
+        software = self.software()
+        return {key: software.get(key) for key in ("source", "summary", "deployed_at", "deployed_from")} | (
+            {"build": (software.get("build") or {}).get("summary")} if software.get("build") else {})
+
     def status(self) -> dict:
         def part(what: str, function: Callable[[], Any], fallback: Any) -> Any:
             try:
@@ -1705,5 +1969,9 @@ class FlightDataController:
             "px4_log": part("PX4 log status", self._px4_log_status, {"state": "unknown", "blocking": False}),
             "storage": part("storage status", self._storage_status, {}),
             "px4_reboot": part("PX4 reboot status", self.px4_reboot_status, {"active": False, "state": "unknown"}),
+            "parameters": part("parameter recording status", self.parameters.status, {}),
+            "resources": part("resource telemetry status", self._resources.status, {}),
+            "software": part("software status", self._software_status, {}),
+            "recording_health": part("recording health", self._recording_health_status, {}),
             "error": self._last_error,
         }

@@ -12,5 +12,12 @@ daemon wires them to ROS and MAVSDK:
 - ``node_logs``: the managed nodes' captured output into the open flight.
 - ``journal``: the runtime units' journal into the open flight.
 - ``retention``: whole flights, oldest first, beyond the storage limits.
+- ``parameters``: the configuration server's active set and updates into
+  ``parameters/``.
+- ``software``: the deployment stamp (or the workspace's git) for flight.yaml.
+- ``missions``: each mission's catalog content into ``missions/<id>/``.
+- ``resources``: the runtime host's resources at 1 Hz into ``resources.jsonl``.
+- ``runtime_events``: the Runtime API's events and operator commands.
+- ``definitions``: every recorded type's message definition beside the bags.
 - ``px4_*``: PX4 log staging (separate modules).
 """

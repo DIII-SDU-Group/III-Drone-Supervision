@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 import os
 import shlex
+import shutil
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
@@ -59,6 +60,15 @@ CAPABILITIES = (CAPABILITY_PAYLOAD, CAPABILITY_PERCEPTION, CAPABILITY_OVERVIEW)
 # ROS's own log files are disabled: the daemon captures each node's output
 # into the open flight's logs/<node>/output.log (docs/flight-data.md).
 DISABLE_ROS_FILE_LOGGING = "--disable-external-lib-logs"
+
+
+def line_buffered_prefix() -> str:
+    """``stdbuf -oL -eL``: a C/C++ program's stdout into a pipe is block
+    buffered, so its output reached the flight's log late or never (lost at
+    SIGTERM). stdbuf line-buffers it and its children (the variables it sets
+    are inherited); Python processes get ``PYTHONUNBUFFERED`` instead. Empty
+    without stdbuf."""
+    return "stdbuf -oL -eL" if shutil.which("stdbuf") else ""
 
 
 def captured_output() -> dict[str, list[str]]:
@@ -311,7 +321,10 @@ def _micro_ros_agent_command(profile_name: str) -> str:
     # ROS domain selector. DDS domain selection belongs to ROS_DOMAIN_ID on the
     # Pi and UXRCE_DDS_DOM_ID on PX4, so leave the agent in its normal direct
     # UDP mode.
-    return f"{_micro_ros_agent_binary()} udp4 -p {port}"
+    # -v 4 (info): the agent's session creation and loss, the PX4 link's
+    # diagnostic; 5 and up log every message (logging audit E3).
+    prefix = line_buffered_prefix()
+    return f"{prefix + ' ' if prefix else ''}{_micro_ros_agent_binary()} udp4 -p {port} -v 4"
 
 
 def _arming_authority_command(profile_name: str) -> str:
@@ -319,7 +332,8 @@ def _arming_authority_command(profile_name: str) -> str:
     Python wrapper stays resident beside it on the Pi."""
     del profile_name
     executable = Path(get_package_prefix("iii_drone_mission")) / "lib" / "iii_drone_mission" / "arming_authority"
-    return f"{shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
+    prefix = line_buffered_prefix()
+    return f"{prefix + ' ' if prefix else ''}{shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
 
 
 def _opti_track_pose_relay_command(profile_name: str) -> str:
@@ -371,6 +385,7 @@ def _node_entity(
             output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
+            prefix=line_buffered_prefix() or None,
         )
 
     parameter_nodes = (_fq_name(namespace, name or executable),) if uses_managed_parameters else ()
@@ -423,6 +438,7 @@ def _managed_wrapper_entity(
             output=output or captured_output(),
             respawn=respawn,
             respawn_delay=2.0,
+            prefix=line_buffered_prefix() or None,
         )
 
     return SystemEntitySpec(

@@ -121,3 +121,27 @@ def test_the_publishers_reach_the_inputs_over_ros():
         node.destroy_node()
         inputs.stop()
     assert inputs.status()["running"] is False
+
+
+def test_required_topics_are_watched_and_their_age_is_known():
+    rclpy = pytest.importorskip("rclpy")
+    from std_msgs.msg import Header
+
+    topic = f"/flight_data_watch_test_{os.getpid()}"
+    inputs = RosInputs(poll_s=0.05, node_name=f"flight_data_watch_test_{os.getpid()}")
+    inputs.start()
+    if inputs.status()["error"]:
+        pytest.skip(inputs.status()["error"])
+    node = rclpy.create_node(f"flight_data_watch_test_publisher_{os.getpid()}")
+    try:
+        inputs.watch_topics({topic: "std_msgs/msg/Header", "/nope": "no_such_pkg/msg/Nope"})
+        assert inputs.topic_ages() == {topic: None, "/nope": None}
+        publisher = node.create_publisher(Header, topic, 10)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and inputs.topic_ages()[topic] is None:
+            publisher.publish(Header())
+            time.sleep(0.05)
+        assert inputs.topic_ages()[topic] is not None and inputs.topic_ages()[topic] < 1.0
+    finally:
+        node.destroy_node()
+        inputs.stop()
