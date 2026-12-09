@@ -77,6 +77,106 @@ def test_unsent_requests_and_holds_the_authority_lost_go_out_again():
     assert book.due() == releases
 
 
+def test_overlapping_operation_holds_have_their_own_owners():
+    """Two overlapping operations never release each other's hold."""
+    clock = Clock()
+    book = HoldBook(clock=clock)
+    first = book.acquire("lifecycle", "III system start running", timeout_s=60.0)
+    second = book.acquire("lifecycle", "III system service restart running", timeout_s=60.0)
+    assert first == "system_daemon/lifecycle/1" and second == "system_daemon/lifecycle/2"
+    assert {request[1] for request in book.due()} == {first, second}
+    assert book.release_owner(first) is True
+    assert book.wanted() == {second: "III system service restart running"}
+    assert book.due() == [(OP_RELEASE, first, "", 0.0)]
+    assert book.release_owner(first) is False
+    # A condition hold of the same name is independent of both.
+    book.hold("lifecycle", "condition")
+    assert set(book.wanted()) == {second, "system_daemon/lifecycle"}
+
+
+def test_an_operation_hold_ends_at_its_timeout():
+    """D7: a hung operation does not hold arming forever."""
+    clock = Clock()
+    book = HoldBook(refresh_s=3.0, clock=clock)
+    owner = book.acquire("lifecycle", "III system stop running", timeout_s=7.0)
+    assert book.due()[0][:2] == (OP_HOLD, owner)
+    clock.now += 6.9
+    assert [request[0] for request in book.due()] == [OP_HOLD]  # refreshed meanwhile
+    clock.now += 0.1
+    assert book.due() == [(OP_RELEASE, owner, "", 0.0)]
+    assert book.take_expired() == [(owner, "III system stop running")]
+    assert book.take_expired() == []
+    assert book.wanted() == {}
+    # Releasing it later is harmless.
+    assert book.release_owner(owner) is False
+    # A condition hold has no timeout.
+    book.hold("px4_log_download", "PX4 log download running")
+    clock.now += 3600.0
+    assert [request[0] for request in book.due()] == [OP_HOLD]
+
+
+def test_holds_that_cannot_reach_the_authority_are_reported_and_logged(capsys):
+    """An unreachable authority is visible: status, a WARN, and again when it is back."""
+
+    class Client:
+        ready = False
+
+        def service_is_ready(self):
+            return self.ready
+
+        def call_async(self, request):
+            class Done:
+                def done(self):
+                    return False
+            return Done()
+
+    clock = Clock()
+    holds = ArmingHolds(clock=clock)
+    holds._client = Client()
+    holds._request_type = lambda: type("Request", (), {})()
+    holds._thread = type("Alive", (), {"is_alive": lambda self: True})()
+    assert holds.unreachable() == "III's arming authority has not reported since the system daemon started"
+    holds.book.note_status(AuthorityStatus(received_at=clock.now, px4_registered=True))
+    assert holds.unreachable() == "III's arming authority's hold service is not available"
+    owner = holds.acquire("lifecycle", "III system stop running", 30.0)
+    holds._send()
+    holds._send()
+    out = capsys.readouterr().out
+    assert out.count("WARN: III's arming authority is unreachable") == 1
+    assert owner in out
+    status = holds.status()
+    assert status["reachable"] is False and "not available" in status["unreachable"]
+    Client.ready = True
+    holds._send()
+    assert "reachable again" in capsys.readouterr().out
+    assert holds.unreachable() is None
+    clock.now += 10.0
+    assert "has not reported for 10 s" in holds.unreachable()
+
+
+def test_an_expired_operation_hold_is_logged(capsys):
+    class Client:
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            class Done:
+                def done(self):
+                    return False
+            return Done()
+
+    clock = Clock()
+    holds = ArmingHolds(clock=clock)
+    holds._client = Client()
+    holds._request_type = lambda: type("Request", (), {})()
+    owner = holds.acquire("lifecycle", "III system restart running", 5.0)
+    holds._send()
+    clock.now += 5.0
+    holds._send()
+    out = capsys.readouterr().out
+    assert f"the hold {owner} (III system restart running) ended at its operation's timeout" in out
+
+
 class FakeAuthority:
     """The arming authority's ROS side: the hold service and its status; PX4
     asks every ``ask_s`` and is told about every hold."""

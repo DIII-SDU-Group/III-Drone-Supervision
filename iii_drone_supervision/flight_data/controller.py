@@ -1417,18 +1417,24 @@ class FlightDataController:
             return {"active": False, "state": "idle", "id": None}
         return rebooter.status()
 
+    def vehicle_telemetry(self) -> tuple[Any, str | None]:
+        """PX4's armed and landed state from the PX4 link, and the link's last error.
+
+        Read by the flight controller reboot's and the lifecycle commands'
+        refusals (``lifecycle_gate``) right before they decide.
+        """
+        link = self._link
+        telemetry = self._guard("reading the PX4 link", self._telemetry)
+        if link is None:
+            return telemetry, "the system daemon has no PX4 link"
+        status = self._guard("reading the PX4 link", link.status) or {}
+        return telemetry, status.get("last_error")
+
     def px4_reboot_refusals(
         self, *, lifecycle: Sequence[str] = (), running: Sequence[str] = ()
     ) -> list[px4_reboot.Refusal]:
         """Why the flight controller must not reboot now (read right before sending)."""
-        link = self._link
-        telemetry = self._guard("reading the PX4 link", self._telemetry)
-        link_error = None
-        if link is not None:
-            status = self._guard("reading the PX4 link", link.status) or {}
-            link_error = status.get("last_error")
-        else:
-            link_error = "the system daemon has no PX4 link"
+        telemetry, link_error = self.vehicle_telemetry()
         inputs = self._ros_inputs
         snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
         downloader = self._downloader

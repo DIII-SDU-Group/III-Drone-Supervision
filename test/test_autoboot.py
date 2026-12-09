@@ -172,7 +172,10 @@ def test_an_explicit_shutdown_persists_across_a_daemon_restart_until_an_explicit
             await asyncio.sleep(0.01)
         response = await asyncio.to_thread(
             runtime.dispatch,
-            {"command": "shutdown", "select_nodes": [], "include_dependencies": False, "reason": "bench work"},
+            # No PX4 link in this test: the unknown vehicle state is overridden
+            # (an opti_track shutdown is refused in flight, lifecycle_gate).
+            {"command": "shutdown", "select_nodes": [], "include_dependencies": False, "reason": "bench work",
+             "force": True},
         )
         runtime.stop()
         await task

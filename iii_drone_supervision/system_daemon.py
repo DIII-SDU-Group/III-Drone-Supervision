@@ -49,9 +49,29 @@ while it runs (``PX4_REBOOT_IN_PROGRESS``).
 
 The daemon holds arming at III's arming authority (``arming_holds``,
 docs/runtime-launch-and-node-graph.md "Arming authority") while a lifecycle
-command runs (``system_daemon/lifecycle``), a PX4 log downloads and the flight
-controller reboots; ``arming`` in the ``status`` reply is the authority's
-PX4 registration and active holds.
+command runs (``system_daemon/lifecycle/<n>``, an operation hold that ends at
+the command's timeout), a PX4 log downloads and the flight controller
+reboots; ``arming`` in the ``status`` reply is the authority's PX4
+registration and active holds. A lifecycle command whose hold cannot reach
+the authority still runs (boot starts the authority; the others are recovery
+actions or are refused in flight anyway): its reply's ``arming_hold`` says so
+and the daemon logs a WARN.
+
+Lifecycle commands are refused in flight (``lifecycle_gate``, arming audit D1
+and D9): on ``real`` and ``opti_track`` the whole-stack ``stop`` and
+``restart``, every ``shutdown`` and stopping or restarting ``micro_ros_agent``
+or ``arming_authority`` while PX4 reports the aircraft armed or in the air
+(``"force": true`` overrides only a state PX4 has not reported), and stopping
+``arming_authority`` while another owner holds arming (never overridden)::
+
+    {"ok": false, "code": "LIFECYCLE_REFUSED_IN_FLIGHT", "error": "...", "refusals": [...], "overridable": false}
+
+``{"command": "lifecycle_check", "operation": <command or daemon_stop |
+daemon_restart>, ...}`` answers that rule at once without running anything
+(``iii system daemon stop|restart`` and the Runtime API's daemon route ask it
+before systemd stops the daemon)::
+
+    {"ok": true, "result": {"allowed": true, "refusals": [], "forced": []}}
 
 It also owns live visualization (``visualization.controller``,
 docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
@@ -107,9 +127,11 @@ import signal
 import socketserver
 import sys
 from threading import Event, Lock, Thread
+import time
 import traceback
 
 from . import autoboot as autoboot_policy
+from . import lifecycle_gate
 from .arming_holds import ArmingHolds
 from .lifecycle_progress import LifecycleProgress, response_outcome
 from .system_manager import SystemManager
@@ -245,8 +267,85 @@ PROGRESS_COMMANDS = ("lifecycle_progress", "lifecycle_progress_update")
 LIFECYCLE_COMMANDS = (
     "boot", "start", "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
 )
-# The daemon's arming hold while a lifecycle command runs.
+# The daemon's arming hold while a lifecycle command runs (an operation hold:
+# system_daemon/lifecycle/<n>, ending at the command's timeout).
 LIFECYCLE_HOLD = "lifecycle"
+DEFAULT_REQUEST_TIMEOUT_S = 300.0
+
+
+def _request_timeout(request: dict) -> float:
+    try:
+        return float(
+            request.get("daemon_timeout_sec")
+            or os.environ.get("III_SYSTEM_DAEMON_REQUEST_TIMEOUT_SEC", str(DEFAULT_REQUEST_TIMEOUT_S))
+        )
+    except (TypeError, ValueError):
+        return DEFAULT_REQUEST_TIMEOUT_S
+
+
+def _gate_profile(manager, autoboot=None) -> str | None:
+    """The profile the in-flight refusal reads: III's booted profile, else the provisioned one."""
+    if getattr(manager, "booted", False):
+        name = getattr(manager, "_profile_name", None)
+        if name:
+            return str(name)
+    provisioned = getattr(autoboot, "profile", None) if autoboot is not None else None
+    return provisioned or os.environ.get("III_SYSTEM_PROFILE") or None
+
+
+def _vehicle(flight_data) -> tuple:
+    """PX4's state from the daemon's PX4 link: (telemetry, link error)."""
+    reader = getattr(flight_data, "vehicle_telemetry", None)
+    if flight_data is None or not callable(reader):
+        return None, "flight data (which owns the PX4 link) is not running in this daemon"
+    try:
+        return reader()
+    except Exception as exc:  # never fail the daemon
+        return None, f"reading the PX4 link failed: {exc}"
+
+
+def _lifecycle_refusal(manager, request: dict, flight_data=None, arming_holds=None, autoboot=None,
+                       *, operation: str | None = None) -> tuple[dict | None, list]:
+    """``(reply, forced)``: the in-flight and authority refusal (``lifecycle_gate``) of a command."""
+    command = operation or str(request.get("command"))
+    if (lifecycle_gate.flight_gated(command, request) is None
+            and not lifecycle_gate.stops_authority(command, request)):
+        return None, []
+    telemetry, link_error = _vehicle(flight_data)
+    authority = None
+    if arming_holds is not None and hasattr(arming_holds, "authority"):
+        try:
+            authority = arming_holds.authority()
+        except Exception:  # pragma: no cover - defensive runtime path
+            authority = None
+    what, found = lifecycle_gate.refusals(
+        command, request,
+        profile=_gate_profile(manager, autoboot),
+        telemetry=telemetry, link_error=link_error,
+        authority=authority, now=time.monotonic(),
+        own_prefixes=(f"system_daemon/{LIFECYCLE_HOLD}",),
+    )
+    remaining = lifecycle_gate.blocking(found, force=bool(request.get("force")))
+    if remaining:
+        reply = lifecycle_gate.refusal_reply(command, what, found, remaining)
+        print(f"[system_daemon] {reply['error']}", flush=True)
+        return reply, []
+    forced = [refusal.as_dict() for refusal in found]
+    if forced:
+        print(f"[system_daemon] {command.replace('_', ' ')}: --force overrode: "
+              + "; ".join(refusal["reason"] for refusal in forced), flush=True)
+    return None, forced
+
+
+def _lifecycle_check(manager, request: dict, flight_data=None, arming_holds=None, autoboot=None) -> dict:
+    """``lifecycle_check``: the refusal of ``operation`` now, without running it."""
+    operation = str(request.get("operation") or "")
+    if not operation:
+        return {"ok": False, "error": "operation is required"}
+    reply, forced = _lifecycle_refusal(manager, request, flight_data, arming_holds, autoboot, operation=operation)
+    if reply is not None:
+        return reply
+    return {"ok": True, "result": {"allowed": True, "refusals": forced, "forced": [r["code"] for r in forced]}}
 
 
 def _running_entities(manager) -> list[str]:
@@ -424,6 +523,12 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
         elif command in PROGRESS_COMMANDS:
             # Answered at once (a bounded long poll), beside a running lifecycle command.
             response = _progress_command(getattr(runtime, "progress", None), request)
+        elif command == "lifecycle_check":
+            # Answered at once, not behind a running lifecycle command.
+            response = _lifecycle_check(
+                self.server.manager, request, self.server.flight_data,  # type: ignore[attr-defined]
+                getattr(runtime, "arming_holds", None), autoboot,
+            )
         elif command in VIZ_COMMANDS:
             # Answered at once, not behind a running lifecycle command.
             response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
@@ -504,20 +609,27 @@ class _DaemonRuntime:
                     break
 
                 command = queued.request.get("command")
-                holding = self._hold_for(command)
+                refusal = _command_refusal(
+                    self.manager, queued.request, self.flight_data, self.arming_holds, self.autoboot,
+                )
+                owner, hold = (None, None) if refusal is not None else self._hold_for(command, queued.request)
                 reporter = self._begin_operation(queued.request) if command in LIFECYCLE_COMMANDS else None
                 try:
-                    queued.response = await _handle_request(
-                        self.manager, queued.request, self.flight_data, visualization=self.visualization,
-                        arming_holds=self.arming_holds, autoboot=self.autoboot,
-                    )
-                    self._record_boot_intent(command, queued.request, queued.response)
+                    if refusal is not None:
+                        queued.response = refusal
+                    else:
+                        queued.response = await _handle_request(
+                            self.manager, queued.request, self.flight_data, visualization=self.visualization,
+                            arming_holds=self.arming_holds, autoboot=self.autoboot, gated=True,
+                        )
+                        _note_hold(queued.response, hold)
+                        self._record_boot_intent(command, queued.request, queued.response)
                 finally:
                     if reporter is not None:
                         self._end_operation(reporter, queued.response)
                         queued.response = _with_operation(queued.response, reporter.operation_id)
-                    if holding:
-                        self._release_hold()
+                    if owner is not None:
+                        self._release_hold(owner)
                     if command in LIFECYCLE_COMMANDS:
                         with self.lifecycle_lock:
                             if command in self._lifecycle:
@@ -591,7 +703,7 @@ class _DaemonRuntime:
         }
         with self.lifecycle_lock:
             self._lifecycle.append("boot")
-        holding = self._hold_for("boot")
+        owner, _hold = self._hold_for("boot", {})
         reporter = self._begin_operation(request)
         response = None
         try:
@@ -606,8 +718,8 @@ class _DaemonRuntime:
             response = {"ok": False, "error": str(exc)}
         finally:
             self._end_operation(reporter, response)
-            if holding:
-                self._release_hold()
+            if owner is not None:
+                self._release_hold(owner)
             with self.lifecycle_lock:
                 if "boot" in self._lifecycle:
                     self._lifecycle.remove("boot")
@@ -637,21 +749,40 @@ class _DaemonRuntime:
     def stop(self) -> None:
         self._stopped.set()
 
-    def _hold_for(self, command) -> bool:
-        """Hold arming while a lifecycle command runs (best effort, never waits)."""
-        holds = self.arming_holds
-        if holds is None or command not in LIFECYCLE_COMMANDS:
-            return False
-        try:
-            holds.hold(LIFECYCLE_HOLD, f"III system {str(command).replace('_', ' ')} running")
-        except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_daemon] holding arming for {command} failed: {exc}", flush=True)
-            return False
-        return True
+    def _hold_for(self, command, request: dict) -> tuple[str | None, dict | None]:
+        """Hold arming while a lifecycle command runs: ``(owner, arming_hold note)``.
 
-    def _release_hold(self) -> None:
+        An operation hold of its own (``system_daemon/lifecycle/<n>``) that
+        ends at the command's timeout (D7). It never waits; when it cannot
+        reach the authority the command still runs (boot starts the
+        authority; the rest are recovery actions or refused in flight), with a
+        WARN and the note in its reply.
+        """
+        holds = self.arming_holds
+        if command not in LIFECYCLE_COMMANDS:
+            return None, None
+        if holds is None:
+            return None, {"held": False, "detail": "the daemon has no arming hold client"}
+        reason = f"III system {str(command).replace('_', ' ')} running"
         try:
-            self.arming_holds.release(LIFECYCLE_HOLD)
+            owner = holds.acquire(LIFECYCLE_HOLD, reason, _request_timeout(request))
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_daemon] WARN: holding arming for {command} failed: {exc}", flush=True)
+            return None, {"held": False, "detail": f"holding arming failed: {exc}"}
+        unreachable = None
+        check = getattr(holds, "unreachable", None)
+        if callable(check):
+            try:
+                unreachable = check()
+            except Exception as exc:  # pragma: no cover - defensive runtime path
+                unreachable = str(exc)
+        if unreachable is not None and getattr(self.manager, "booted", False):
+            print(f"[system_daemon] WARN: {command} runs without an arming hold: {unreachable}", flush=True)
+        return owner, {"owner": owner, "held": unreachable is None, "detail": unreachable or "held"}
+
+    def _release_hold(self, owner: str) -> None:
+        try:
+            self.arming_holds.release_owner(owner)
         except Exception as exc:  # pragma: no cover - defensive runtime path
             print(f"[system_daemon] releasing the lifecycle arming hold failed: {exc}", flush=True)
 
@@ -679,14 +810,33 @@ def _arming_status(arming_holds) -> dict:
         return {"client_running": False, "detail": f"arming status failed: {exc}"}
 
 
-async def _handle_request(
-    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None,
-    autoboot=None,
-) -> dict:
-    command = request["command"]
-    refusal = _gate(flight_data, command)
+def _note_hold(response: dict | None, hold: dict | None) -> None:
+    """The lifecycle hold's note (``arming_hold``) in a command's result."""
+    if hold is None or not isinstance(response, dict):
+        return
+    result = response.get("result")
+    if isinstance(result, dict):
+        result.setdefault("arming_hold", hold)
+
+
+def _command_refusal(manager, request: dict, flight_data=None, arming_holds=None, autoboot=None) -> dict | None:
+    """Why a queued command must not run now: a PX4 log download, a reboot, or in flight."""
+    refusal = _gate(flight_data, request.get("command"))
     if refusal is not None:
         return refusal
+    reply, _forced = _lifecycle_refusal(manager, request, flight_data, arming_holds, autoboot)
+    return reply
+
+
+async def _handle_request(
+    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None,
+    autoboot=None, gated: bool = False,
+) -> dict:
+    command = request["command"]
+    if not gated:
+        refusal = _command_refusal(manager, request, flight_data, arming_holds, autoboot)
+        if refusal is not None:
+            return refusal
     try:
         if command == "ping":
             return {"ok": True, "result": {"booted": manager.booted}}
@@ -757,6 +907,8 @@ async def _handle_request(
             return {"ok": True, "result": manager.runtime_snapshot()}
         if command == "autoboot":
             return _autoboot_command(autoboot, request)
+        if command == "lifecycle_check":
+            return _lifecycle_check(manager, request, flight_data, arming_holds, autoboot)
         if command == "list_nodes":
             return {"ok": True, "result": {"managed_nodes": manager.managed_node_ids()}}
         if command == "list_services":

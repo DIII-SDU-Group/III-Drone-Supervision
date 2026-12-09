@@ -198,12 +198,28 @@ def test_daemon_answers_a_px4_log_download_request_at_once():
 class _FakeHolds:
     def __init__(self):
         self.calls = []
+        self.count = 0
 
     def hold(self, name, reason):
         self.calls.append(("hold", name, reason))
 
     def release(self, name):
         self.calls.append(("release", name))
+
+    def acquire(self, name, reason, timeout_s):
+        self.count += 1
+        owner = f"system_daemon/{name}/{self.count}"
+        self.calls.append(("acquire", owner, reason, timeout_s))
+        return owner
+
+    def release_owner(self, owner):
+        self.calls.append(("release", owner))
+
+    def unreachable(self):
+        return None
+
+    def authority(self):
+        return None
 
     def status(self):
         return {"client_running": True, "detail": "registered with PX4", "authority": {"holds": []}}
@@ -226,7 +242,8 @@ def test_a_lifecycle_command_holds_arming_while_it_runs():
         task = asyncio.create_task(runtime.run())
         response = await asyncio.to_thread(
             runtime.dispatch,
-            {"command": "start", "activate": True, "select_nodes": [], "include_dependencies": True},
+            {"command": "start", "activate": True, "select_nodes": [], "include_dependencies": True,
+             "daemon_timeout_sec": 45},
         )
         ping = await asyncio.to_thread(runtime.dispatch, {"command": "ping"})
         runtime.stop()
@@ -235,9 +252,12 @@ def test_a_lifecycle_command_holds_arming_while_it_runs():
 
     response, ping = asyncio.run(run())
     assert response["ok"] and ping["ok"]
-    # Held while start ran, released after; a query holds nothing.
-    assert seen == [[("hold", "lifecycle", "III system start running")]]
-    assert holds.calls == [("hold", "lifecycle", "III system start running"), ("release", "lifecycle")]
+    # Held while start ran (its own owner, ending at the command's timeout),
+    # released after; a query holds nothing.
+    acquired = ("acquire", "system_daemon/lifecycle/1", "III system start running", 45.0)
+    assert seen == [[acquired]]
+    assert holds.calls == [acquired, ("release", "system_daemon/lifecycle/1")]
+    assert response["result"]["arming_hold"] == {"owner": "system_daemon/lifecycle/1", "held": True, "detail": "held"}
 
 
 def test_the_status_carries_the_arming_authority():

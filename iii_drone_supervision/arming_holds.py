@@ -9,14 +9,28 @@ keep it by holding again before its ttl ends; the authority lists the active
 holds and its PX4 registration on ``/arming_authority/status``
 (``ArmingAuthorityStatus``, reliable, transient local, about once a second).
 
-``ArmingHolds`` is the daemon's client: ``hold(name, reason)`` and
-``release(name)`` change the daemon's wanted holds (owner
-``system_daemon/<name>``) and never wait; its own thread sends them at once
-and refreshes every ``REFRESH_S`` (ttl ``DEFAULT_TTL_S``), and sends a hold
-again at once when the authority's status lacks it (an authority restart).
-``authority()`` is the authority's last status as received
-(``AuthorityStatus``, with its monotonic receipt time); ``status()`` is the
-``arming`` object of the daemon's status reply (``iii system status``).
+``ArmingHolds`` is the daemon's client. Two kinds of hold, neither waits:
+
+- a *condition* hold, ``hold(name, reason)`` and ``release(name)`` (owner
+  ``system_daemon/<name>``): held while a condition lasts (the PX4 log
+  download, the flight controller reboot, an unhealthy recording); one per
+  name;
+- an *operation* hold, ``acquire(name, reason, timeout_s)`` and
+  ``release_owner(owner)``, or ``holding(...)`` around a block: every call
+  gets its own owner (``system_daemon/<name>/<n>``), so two overlapping
+  operations never release each other's hold, and the hold ends at the
+  operation's timeout even when the operation hangs (it is released and
+  logged then; arming audit D7).
+
+Its own thread sends them at once and refreshes every ``REFRESH_S`` (ttl
+``DEFAULT_TTL_S``), and sends a hold again at once when the authority's status
+lacks it (an authority restart). ``authority()`` is the authority's last status
+as received (``AuthorityStatus``, with its monotonic receipt time);
+``status()`` is the ``arming`` object of the daemon's status reply (``iii
+system status``). ``unreachable()`` says why holds cannot reach the authority
+now (no client, no or a stale status, its service not ready), and the thread
+logs a WARN when wanted holds cannot be sent and again when they can: a hold
+that cannot be placed is never silent.
 
 The node is never added to the daemon's executor: the thread spins a private
 executor, as ``flight_data.ros_inputs`` does. Without ``rclpy`` or the
@@ -29,10 +43,12 @@ without ROS.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import itertools
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 HOLD_SERVICE = "/arming_authority/hold"
 STATUS_TOPIC = "/arming_authority/status"
@@ -130,6 +146,8 @@ class _Wanted:
     ttl_s: float
     # Monotonic time it was last sent (None: send now).
     sent_at: float | None = None
+    # Monotonic time an operation hold ends even if never released (D7).
+    deadline: float | None = None
 
 
 class HoldBook:
@@ -149,9 +167,33 @@ class HoldBook:
         self._wanted: dict[str, _Wanted] = {}
         self._releases: list[str] = []
         self._authority: AuthorityStatus | None = None
+        self._sequence = itertools.count(1)
+        # Operation holds released at their timeout, for the log: (owner, reason).
+        self._expired: list[tuple[str, str]] = []
 
     def owner(self, name: str) -> str:
         return f"{self._prefix}/{name}"
+
+    def acquire(self, name: str, reason: str, *, timeout_s: float, ttl_s: float = DEFAULT_TTL_S) -> str:
+        """An operation hold with its own owner; it ends at ``timeout_s`` unless released first."""
+        with self._lock:
+            owner = f"{self.owner(name)}/{next(self._sequence)}"
+            self._wanted[owner] = _Wanted(reason=reason, ttl_s=ttl_s, deadline=self._clock() + max(0.0, timeout_s))
+        return owner
+
+    def release_owner(self, owner: str) -> bool:
+        """End an operation hold (its owner from ``acquire``)."""
+        with self._lock:
+            held = self._wanted.pop(owner, None) is not None
+            if held and owner not in self._releases:
+                self._releases.append(owner)
+            return held
+
+    def take_expired(self) -> list[tuple[str, str]]:
+        """Operation holds released at their timeout since the last call."""
+        with self._lock:
+            expired, self._expired = self._expired, []
+        return expired
 
     def hold(self, name: str, reason: str, ttl_s: float = DEFAULT_TTL_S) -> None:
         owner = self.owner(name)
@@ -194,6 +236,13 @@ class HoldBook:
         now = self._clock() if now is None else now
         requests: list[tuple[int, str, str, float]] = []
         with self._lock:
+            for owner, wanted in list(self._wanted.items()):
+                if wanted.deadline is not None and now >= wanted.deadline:
+                    # The operation outlived its timeout: its hold ends (D7).
+                    del self._wanted[owner]
+                    self._expired.append((owner, wanted.reason))
+                    if owner not in self._releases:
+                        self._releases.append(owner)
             for owner in self._releases:
                 requests.append((OP_RELEASE, owner, "", 0.0))
             self._releases = []
@@ -244,6 +293,8 @@ class ArmingHolds:
         self._pending: list[tuple[Any, float, tuple[int, str, str, float]]] = []
         self._error: str | None = None
         self._last_refusal: str | None = None
+        # Since when wanted holds could not be sent (None: they could), for the WARN.
+        self._unsent_since: float | None = None
 
     # -- the wanted holds ----------------------------------------------------------
 
@@ -259,6 +310,40 @@ class ArmingHolds:
         if self.book.release(name):
             self._wake.set()
 
+    def acquire(self, name: str, reason: str, timeout_s: float) -> str:
+        """An operation hold (own owner, ends at ``timeout_s``); returns its owner."""
+        owner = self.book.acquire(name, reason, timeout_s=timeout_s)
+        self._wake.set()
+        return owner
+
+    def release_owner(self, owner: str) -> None:
+        if self.book.release_owner(owner):
+            self._wake.set()
+
+    @contextmanager
+    def holding(self, name: str, reason: str, timeout_s: float) -> Iterator[str]:
+        """Hold arming while the block runs (an operation hold; never waits)."""
+        owner = self.acquire(name, reason, timeout_s)
+        try:
+            yield owner
+        finally:
+            self.release_owner(owner)
+
+    def unreachable(self) -> str | None:
+        """None while holds reach the authority, else why not (for the operation's reply)."""
+        if not self.running():
+            return f"the daemon's arming hold client is not running ({self._error or 'not started'})"
+        authority = self.authority()
+        if authority is None:
+            return "III's arming authority has not reported since the system daemon started"
+        age = self._clock() - authority.received_at
+        if age > STATUS_STALE_S:
+            return f"III's arming authority has not reported for {age:.0f} s"
+        client = self._client
+        if client is not None and not client.service_is_ready():
+            return "III's arming authority's hold service is not available"
+        return None
+
     def authority(self) -> AuthorityStatus | None:
         """The authority's last status (None: none received while this daemon runs)."""
         return self.book.authority()
@@ -270,11 +355,14 @@ class ArmingHolds:
         """The daemon status reply's ``arming`` object."""
         now = self._clock()
         authority = self.authority()
+        unreachable = self.unreachable()
         result: dict[str, Any] = {
             "client_running": self.running(),
             "client_error": self._error,
             "daemon_holds": self.book.wanted(),
             "last_refusal": self._last_refusal,
+            "reachable": unreachable is None,
+            "unreachable": unreachable,
         }
         if authority is None:
             result["authority"] = None
@@ -366,11 +454,23 @@ class ArmingHolds:
         if client is None:
             return
         requests = self.book.due()
+        for owner, reason in self.book.take_expired():
+            print(f"[arming_holds] WARN: the hold {owner} ({reason}) ended at its operation's timeout while "
+                  "the operation still ran; arming is no longer held for it", flush=True)
         if not requests:
             return
         if not client.service_is_ready():
             self.book.unsent(requests)
+            held = sorted({request[1] for request in requests if request[0] == OP_HOLD})
+            if held and self._unsent_since is None:
+                self._unsent_since = self._clock()
+                print("[arming_holds] WARN: III's arming authority is unreachable (its hold service is not "
+                      f"available): arming is NOT held for {', '.join(held)}; sent once it is back", flush=True)
             return
+        if self._unsent_since is not None:
+            print(f"[arming_holds] the arming authority is reachable again after "
+                  f"{self._clock() - self._unsent_since:.0f} s: holds sent", flush=True)
+            self._unsent_since = None
         for request_tuple in requests:
             op, owner, reason, ttl_s = request_tuple
             request = self._request_type()
