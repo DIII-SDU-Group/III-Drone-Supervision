@@ -128,6 +128,8 @@ def test_only_managed_entities_name_parameter_nodes(profile_name):
     managed = profile.managed_parameter_nodes()
     # The executor and the control chain are on every profile.
     assert "/mission/mission_executor/mission_executor" in managed
+    # The executor's behavior tree node has its own Configurator (Mission TreeProvider).
+    assert "/mission/behavior_tree/behavior_tree" in managed
     assert "/control/maneuver_controller/maneuver_controller" in managed
     assert "/custom_operation" in managed
     assert "/drone_frame_broadcaster/drone_frame_broadcaster" in managed

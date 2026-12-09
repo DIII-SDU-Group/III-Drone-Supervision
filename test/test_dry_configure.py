@@ -62,8 +62,9 @@ LIVE_STACK_DOMAINS = {42, 74}
 # declaration (the Configurator's announcement) and to be served, not for values.
 NO_PX4_DECLARATION_ONLY = {
     "/custom_operation": (
-        "custom_operation declares in its constructor, then sleeps 10 s and registers its PX4 "
-        "mode before it spins its executor"
+        "custom_operation declares and validates in its constructor, then sleeps 10 s and "
+        "registers its PX4 mode before it spins its executor: without PX4 nothing answers its "
+        "parameter services, so neither the server nor this test can read its values"
     ),
 }
 
@@ -80,67 +81,10 @@ CONFIGURE_PEERS = {
 # recorded but not required; the parameter checks still apply.
 HARDWARE_AT_CONFIGURE: dict[str, str] = {}
 
-# TODO(parameter-schema-consistency): dry-configure failures of the first run
-# (December 2026), in the report of the change that added this test; the user
-# decides each. "<profile>::<node>::<check>"; the list may only shrink.
-KNOWN_FAILURES: dict[str, str] = {
-    "hil::/mission/behavior_tree/behavior_tree::refused":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "hil::/mission/behavior_tree/behavior_tree::value::/behavior/select_target_line_method":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "hil::/mission/behavior_tree/behavior_tree::value::/control/maneuver_controller/minimum_target_altitude":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "hil::/mission/behavior_tree/behavior_tree::value::/control/maneuver_controller/reached_position_euclidean_distance_threshold":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "hil::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_voltage_threshold_v":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "hil::/mission/behavior_tree/behavior_tree::value::/inspection_demo/max_pylon_powerline_direction_mismatch_rad":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::refused":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/behavior/horizontal_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/behavior/top_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_topic_timeout_s":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_voltage_threshold_v":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/inspection_demo/inspection_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/inspection_demo/pylon_end_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "opti_track::/mission/behavior_tree/behavior_tree::value::/inspection_demo/pylon_structure_extent_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::refused":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/behavior/horizontal_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/behavior/top_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_topic_timeout_s":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_voltage_threshold_v":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/inspection_demo/inspection_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/inspection_demo/pylon_end_clearance_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "real::/mission/behavior_tree/behavior_tree::value::/inspection_demo/pylon_structure_extent_m":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::refused":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::value::/behavior/select_target_line_method":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::value::/control/maneuver_controller/minimum_target_altitude":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::value::/control/maneuver_controller/reached_position_euclidean_distance_threshold":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::value::/inspection_demo/battery_voltage_threshold_v":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-    "sim::/mission/behavior_tree/behavior_tree::value::/inspection_demo/max_pylon_powerline_direction_mismatch_rad":
-        "TODO(F1): the behavior tree node (TreeProvider, inside the mission executor) is not in parameter_nodes, so the server refuses it, and it ignores the parameter file (use_global_arguments(false)): it runs on schema defaults",
-}
+# Dry-configure failures still open: "<profile>::<node>::<check>" -> TODO.
+# A fixed one fails test_known_dry_configure_failures_still_occur, so the list
+# only shrinks.
+KNOWN_FAILURES: dict[str, str] = {}
 
 NODE_TIMEOUT_S = 45.0
 SETTLE_S = 2.0
