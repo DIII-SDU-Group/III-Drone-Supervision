@@ -126,7 +126,7 @@ def parse_iso8601(text: object) -> datetime | None:
         return None
     try:
         return utc(datetime.fromisoformat(text.replace("Z", "+00:00")))
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -150,11 +150,11 @@ def fsync_directory(path: Path) -> None:
     """Persist a directory's entries (a created or renamed file in it)."""
     try:
         descriptor = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return
     try:
         os.fsync(descriptor)
-    except OSError:
+    except OSError:  # silent: teardown or cleanup, best effort
         pass
     finally:
         os.close(descriptor)
@@ -219,7 +219,7 @@ def flight_folders(profile_root: Path) -> list[Path]:
     folders = []
     try:
         dates = list(Path(profile_root).iterdir())
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
     for date in dates:
         if not DATE_FOLDER.match(date.name) or not date.is_dir() or date.is_symlink():
@@ -238,7 +238,7 @@ def read_flight_yaml(path: Path) -> dict:
     """A flight folder's ``flight.yaml`` as a dict ({} when missing/broken)."""
     try:
         data = yaml.safe_load((Path(path) / FLIGHT_FILE).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError):  # silent: absent or unreadable; the fallback stands in
         return {}
     return data if isinstance(data, dict) else {}
 

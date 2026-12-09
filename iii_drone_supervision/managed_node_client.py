@@ -20,6 +20,17 @@ from rclpy.lifecycle import Node
 from lifecycle_msgs.msg import State, Transition, TransitionEvent
 from lifecycle_msgs.srv import GetState, ChangeState
 
+# lifecycle_msgs/Transition ids -> the names used in log lines.
+TRANSITION_LABELS = {
+    Transition.TRANSITION_CONFIGURE: "configure",
+    Transition.TRANSITION_CLEANUP: "cleanup",
+    Transition.TRANSITION_ACTIVATE: "activate",
+    Transition.TRANSITION_DEACTIVATE: "deactivate",
+    Transition.TRANSITION_UNCONFIGURED_SHUTDOWN: "shutdown",
+    Transition.TRANSITION_INACTIVE_SHUTDOWN: "shutdown",
+    Transition.TRANSITION_ACTIVE_SHUTDOWN: "shutdown",
+}
+
 
 #########################################################################
 # Class:
@@ -55,7 +66,7 @@ class ManagedNodeClient:
                 self.node_namespace = self.node_namespace[1:]
             if self.node_namespace[-1] == '/':
                 self.node_namespace = self.node_namespace[:-1]
-        except IndexError:
+        except IndexError:  # silent: not a valid value; the fallback stands in
             pass
                 
         self.long_node_name = f'/{self.node_namespace}/{self.node_name}' if self.node_namespace != "" else f'/{self.node_name}'
@@ -249,7 +260,7 @@ class ManagedNodeClient:
                 self.parent_node.get_logger().warn(
                     f'State listener for "{self.long_node_name}" failed: {type(exc).__name__}: {exc}'
                 )
-            except Exception:
+            except Exception:  # silent: reporting never fails its caller
                 pass
 
     def state_observation(self) -> tuple[State, str, float | None]:
@@ -282,14 +293,14 @@ class ManagedNodeClient:
             if not future.done():
                 try:
                     client.remove_pending_request(future)
-                except Exception:
+                except Exception:  # silent: teardown or cleanup, best effort
                     pass
             self._async_request = None
         try:
             if not client.service_is_ready():
                 return False
             future = client.call_async(GetState.Request())
-        except (InvalidHandle, RuntimeError):
+        except (InvalidHandle, RuntimeError):  # silent: a status read never fails; the fallback stands in
             return False
         self._async_request = (future, now)
         future.add_done_callback(lambda done, sent_at=now: self._on_async_state(done, sent_at))
@@ -303,7 +314,7 @@ class ManagedNodeClient:
             return
         try:
             result = future.result()
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             return
         if result is None:
             return
@@ -350,6 +361,9 @@ class ManagedNodeClient:
             return False
 
         request.transition.id = transition_id
+        label = TRANSITION_LABELS.get(transition_id, f"transition {transition_id}")
+        # The supervisor logs the outcome with ``last_transition_failure`` (one
+        # decision, one line); the details here are DEBUG.
         
         # Cleanup may destroy a large set of application services at once. DDS
         # graph discovery can briefly withdraw the lifecycle endpoints during
@@ -360,14 +374,16 @@ class ManagedNodeClient:
         try:
             service_ready = self.change_state_client.wait_for_service(service_timeout_sec)
         except (InvalidHandle, RuntimeError) as exc:
-            self.parent_node.get_logger().error(
-                f'ManagedNodeClient._request_transition(): Failed to check transition service of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
+            self.parent_node.get_logger().debug(
+                f'{label} {self.long_node_name}: checking the change_state service failed: {type(exc).__name__}: {exc}'
             )
             self.last_transition_failure = f"the change_state service failed: {type(exc).__name__}: {exc}"
             return False
 
         if not service_ready:
-            self.parent_node.get_logger().error(f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}", change_state server not responding.')
+            self.parent_node.get_logger().debug(
+                f'{label} {self.long_node_name}: the change_state service is not responding'
+            )
             self.last_transition_failure = "the node's change_state service is not responding (is the process running?)"
             return False
         
@@ -382,8 +398,8 @@ class ManagedNodeClient:
         try:
             future = self.change_state_client.call_async(request)
         except (InvalidHandle, RuntimeError) as exc:
-            self.parent_node.get_logger().error(
-                f'ManagedNodeClient._request_transition(): Failed to request transition of node "{self.long_node_name}": {type(exc).__name__}: {exc}'
+            self.parent_node.get_logger().debug(
+                f'{label} {self.long_node_name}: the change_state request failed: {type(exc).__name__}: {exc}'
             )
             self.last_transition_failure = f"the transition request failed: {type(exc).__name__}: {exc}"
             self._is_transitioning = False
@@ -434,8 +450,8 @@ class ManagedNodeClient:
         self._is_transitioning = False
 
         if not result.success:
-            self.parent_node.get_logger().error(
-                f'ManagedNodeClient._request_transition(): Transition {transition_id} was rejected by node "{self.long_node_name}".'
+            self.parent_node.get_logger().debug(
+                f'{label} {self.long_node_name}: the node returned FAILURE or ERROR'
             )
             self.last_transition_failure = "the node returned FAILURE or ERROR (its log has the cause)"
         

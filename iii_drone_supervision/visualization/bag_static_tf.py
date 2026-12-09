@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
         print(f"recorded /tf_static {t.header.frame_id} -> {t.child_frame_id}", flush=True)
     try:
         rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+    except (KeyboardInterrupt, ExternalShutdownException):  # silent: a shutdown ends the spin
         pass
     finally:
         node.destroy_node()

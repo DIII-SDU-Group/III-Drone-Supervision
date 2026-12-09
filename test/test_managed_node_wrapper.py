@@ -210,7 +210,14 @@ def test_simulation_without_debug_port_does_not_import_debugpy(monkeypatch):
     _start_debug_listener("tf")
 
 
-def test_missing_debugpy_does_not_crash_simulation_runtime(monkeypatch, capsys):
+def test_missing_debugpy_does_not_crash_simulation_runtime(monkeypatch):
+    warnings = []
+
+    class _Logger:
+        def warning(self, message):
+            warnings.append(message)
+
+    monkeypatch.setattr("iii_drone_supervision.managed_node_wrapper._LOGGER", _Logger())
     monkeypatch.setattr("iii_drone_supervision.managed_node_wrapper.SIMULATION", True)
     monkeypatch.setenv("TF_DEBUG_PORT", "49162")
     monkeypatch.setattr(
@@ -220,7 +227,7 @@ def test_missing_debugpy_does_not_crash_simulation_runtime(monkeypatch, capsys):
 
     _start_debug_listener("tf")
 
-    assert "debugpy is not installed" in capsys.readouterr().out
+    assert any("debugpy is not installed" in message for message in warnings)
 
 
 def test_managed_process_start_ignores_previous_generation_liveness(monkeypatch):

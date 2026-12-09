@@ -91,7 +91,7 @@ class RuntimeEventCopier:
         with self._lock:
             try:
                 return self._copy(record)
-            except Exception:
+            except Exception:  # silent: reporting never fails its caller
                 # Best effort: logging must never disturb the runtime.
                 return 0
 
@@ -117,7 +117,7 @@ class RuntimeEventCopier:
             offset = self._offset_at(source, record.started_at)
         try:
             size = source.stat().st_size
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return 0
         if size < offset:
             offset = 0
@@ -160,7 +160,7 @@ class RuntimeEventCopier:
                     if moment is not None and moment >= started:
                         return offset
                     offset += len(raw)
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return 0
         return offset
 
@@ -168,7 +168,7 @@ class RuntimeEventCopier:
     def _timeline(record: Any, line: str) -> None:
         try:
             event = (json.loads(line) or {}).get("event") or {}
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError):  # silent: not a valid value; the fallback stands in
             return
         category = event.get("category")
         details = event.get("details") or {}

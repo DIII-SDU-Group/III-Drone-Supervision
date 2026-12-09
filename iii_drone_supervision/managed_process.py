@@ -63,7 +63,7 @@ class ManagedProcess:
         try:
             return get_clock().now()
         except Exception:  # a node without a clock yet (tests build bare ones)
-            return None
+            return None  # silent: a status read never fails; the fallback stands in
 
     def _log_info(self, message: str) -> None:
         self._parent_node.get_logger().info(message)

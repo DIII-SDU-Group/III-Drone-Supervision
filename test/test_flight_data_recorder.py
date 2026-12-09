@@ -503,6 +503,7 @@ def test_start_runs_flight_recorder_where_installed(tmp_path):
     parameters_path = log.parent / "recorder_parameters.yaml"
     assert harness.processes[0].command == [
         "/opt/core/lib/iii_drone_core/flight_recorder", "--ros-args", "--params-file", str(parameters_path),
+        "--disable-rosout-logs",
     ]
     record = _parameters(parameters_path.read_text())
     assert record["storage"]["uri"] == str(flight / "rosbag")

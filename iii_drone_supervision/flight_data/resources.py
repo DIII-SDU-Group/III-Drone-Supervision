@@ -58,7 +58,7 @@ NAMED_PROCESSES = {
 def _read(path: Path) -> str | None:
     try:
         return path.read_text(encoding="ascii", errors="replace")
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
 
 
@@ -139,7 +139,7 @@ class ResourceMonitor:
                 self._stream.flush()
                 os.fsync(self._stream.fileno())
                 self._stream.close()
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
         self._stream = None
 
@@ -235,7 +235,7 @@ class ResourceMonitor:
             return None
         try:
             return hex(int(text.strip() or "0", 16))
-        except ValueError:
+        except ValueError:  # silent: not a valid value; the fallback stands in
             return None
 
     def _throttled_since_boot(self) -> str | None:
@@ -244,7 +244,7 @@ class ResourceMonitor:
         try:
             result = subprocess.run([self._vcgencmd, "get_throttled"], capture_output=True, text=True,
                                     timeout=2.0, check=False)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError):  # silent: absent or unreadable; the fallback stands in
             return None
         text = result.stdout.strip()
         return text.split("=", 1)[1] if "=" in text else None

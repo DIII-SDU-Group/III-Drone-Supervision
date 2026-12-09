@@ -115,8 +115,9 @@ def test_an_operation_hold_ends_at_its_timeout():
     assert [request[0] for request in book.due()] == [OP_HOLD]
 
 
-def test_holds_that_cannot_reach_the_authority_are_reported_and_logged(capsys):
-    """An unreachable authority is visible: status, a WARN, and again when it is back."""
+def test_holds_that_cannot_reach_the_authority_are_reported_and_logged(caplog):
+    """An unreachable authority is visible: status, a WARN, and an INFO when it is back."""
+    caplog.set_level("INFO", logger="iii.arming_holds")
 
     class Client:
         ready = False
@@ -138,23 +139,43 @@ def test_holds_that_cannot_reach_the_authority_are_reported_and_logged(capsys):
     assert holds.unreachable() == "III's arming authority has not reported since the system daemon started"
     holds.book.note_status(AuthorityStatus(received_at=clock.now, px4_registered=True))
     assert holds.unreachable() == "III's arming authority's hold service is not available"
-    owner = holds.acquire("lifecycle", "III system stop running", 30.0)
+    owner = holds.acquire("px4_parameter_baseline", "PX4 parameter baseline being written", 30.0)
     holds._send()
     holds._send()
-    out = capsys.readouterr().out
-    assert out.count("WARN: III's arming authority is unreachable") == 1
-    assert owner in out
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "III's arming authority is unreachable" in warnings[0] and owner in warnings[0]
+    assert "PX4 does not deny arming for them" in warnings[0]
     status = holds.status()
     assert status["reachable"] is False and "not available" in status["unreachable"]
     Client.ready = True
+    caplog.clear()
     holds._send()
-    assert "reachable again" in capsys.readouterr().out
+    assert [r.levelname for r in caplog.records if "reachable again" in r.getMessage()] == ["INFO"]
     assert holds.unreachable() is None
     clock.now += 10.0
     assert "has not reported for 10 s" in holds.unreachable()
 
 
-def test_an_expired_operation_hold_is_logged(capsys):
+def test_a_lifecycle_hold_waiting_for_the_authority_is_info(caplog):
+    """A boot's own hold waits for the authority (a boot entity): expected, not a warning."""
+    caplog.set_level("INFO", logger="iii.arming_holds")
+
+    class Client:
+        def service_is_ready(self):
+            return False
+
+    holds = ArmingHolds(clock=Clock())
+    holds._client = Client()
+    holds._request_type = lambda: type("Request", (), {})()
+    owner = holds.acquire("lifecycle", "III system boot running", 30.0)
+    holds._send()
+    records = [r for r in caplog.records if owner in r.getMessage()]
+    assert [r.levelname for r in records] == ["INFO"]
+
+
+def test_an_expired_operation_hold_is_logged(caplog):
+    caplog.set_level("INFO", logger="iii.arming_holds")
     class Client:
         def service_is_ready(self):
             return True
@@ -173,8 +194,7 @@ def test_an_expired_operation_hold_is_logged(capsys):
     holds._send()
     clock.now += 5.0
     holds._send()
-    out = capsys.readouterr().out
-    assert f"the hold {owner} (III system restart running) ended at its operation's timeout" in out
+    assert f"the hold {owner} (III system restart running) ended at its operation's timeout" in caplog.text
 
 
 class FakeAuthority:

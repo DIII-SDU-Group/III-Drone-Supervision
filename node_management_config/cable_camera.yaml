@@ -1,6 +1,6 @@
 node_name: "cable_camera_manager"
 node_namespace: "managed_nodes"
-log_level: "debug"
+log_level: "info"
 
 # usb_cam resolves a symlinked video_device relative to /dev, so the hardware
 # role link /dev/iii/cable-camera -> ../video0 became /dev/../video0 and the

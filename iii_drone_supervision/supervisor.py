@@ -458,21 +458,23 @@ class Supervisor:
                 continue
             
             message = f"Shutting down:\t{key}..."
-            self._log_info(message, message_callback)
+            self._log_debug(message, message_callback)
+            started = monotonic()
             self._notify_transition(key, 'shutdown', 'shutdown', 'begin')
 
             if not managed_node_client.request_shutdown():
                 error_nodes.append(key)
-                
-                message = f"Shutdown:\t{key} failed."
-                self._log_error(message, message_callback)
-                self._notify_transition(
-                    key, 'shutdown', 'shutdown', 'failed',
-                    f"shutdown failed in state {getattr(managed_node_client.state, 'label', '') or 'unknown'}",
+
+                reason = (
+                    f"shutdown failed in state {getattr(managed_node_client.state, 'label', '') or 'unknown'}"
                 )
-                
+                detail = getattr(managed_node_client, "last_transition_failure", "")
+                message = f"Shut down {key} failed: {reason}" + (f" ({detail})" if detail else "")
+                self._log_error(message, message_callback)
+                self._notify_transition(key, 'shutdown', 'shutdown', 'failed', reason)
+
             else:
-                message = f"Shutted down:\t{key}."
+                message = f"Shut down {key}: ok in {monotonic() - started:.1f} s"
                 self._log_info(message, message_callback)
                 self._notify_transition(key, 'shutdown', 'shutdown', 'done', "finalized")
                     
@@ -1099,11 +1101,12 @@ class Supervisor:
                 'bringdown': {'config': 'Cleaned up', 'active': 'Deactivated'}
             }
             
-            # Log the operation for the current node
-            self._log_info(
+            # Log the operation for the current node (the result is the INFO line)
+            self._log_debug(
                 f"{verbs[operation][transition]}:\t{node_key}...",
                 message_callback
             )
+            started = monotonic()
             self._notify_transition(node_key, operation, transition, 'begin')
             
             # Get the node client
@@ -1172,7 +1175,7 @@ class Supervisor:
                     managed_tree_nodes.append(f"{node_key}_{transition}")
 
                 if already_managed:
-                    self._log_info(
+                    self._log_debug(
                         f"{verb_past[operation][transition]}:\t{node_key} already {verb_past[operation][transition].lower()}.",
                         message_callback
                     )
@@ -1180,19 +1183,25 @@ class Supervisor:
 
                 else:
                     self._log_info(
-                        f"{verb_past[operation][transition]}:\t{node_key}.",
+                        f"{verb_past[operation][transition]} {node_key}: ok in {monotonic() - started:.1f} s",
                         message_callback
                     )
                     self._notify_transition(node_key, operation, transition, 'done')
             else:
-                self._log_error(
-                    f"{verbs[operation][transition]}:\t{node_key} failed.",
-                    message_callback
-                )
-                self._notify_transition(
-                    node_key, operation, transition, 'failed',
-                    self._transition_failure_reason(managed_node_client, operation, transition),
-                )
+                reason = self._transition_failure_reason(managed_node_client, operation, transition)
+                if node_key in optional_keys:
+                    capability = (self._managed_nodes_dict.get(node_key) or {}).get("capability") or "?"
+                    self._log_warn(
+                        f"{verbs[operation][transition]} {node_key} failed "
+                        f"(optional, capability {capability} unavailable): {reason}",
+                        message_callback
+                    )
+                else:
+                    self._log_error(
+                        f"{verbs[operation][transition]} {node_key} failed: {reason}",
+                        message_callback
+                    )
+                self._notify_transition(node_key, operation, transition, 'failed', reason)
                 
         failed = False
 

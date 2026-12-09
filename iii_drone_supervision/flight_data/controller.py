@@ -105,6 +105,9 @@ from .recorder import (
     reindex_bag,
 )
 from ..log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes
+from ..log_setup import get_logger
+
+LOGGER = get_logger("iii.flight_data")
 
 
 PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
@@ -172,7 +175,7 @@ def read_boot_id() -> str:
     """This boot's id: the monotonic clock is only comparable within one boot."""
     try:
         return BOOT_ID_PATH.read_text(encoding="ascii").strip()
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return ""
 
 
@@ -189,7 +192,7 @@ def workspace_source() -> str:
             timeout=2.0,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):  # silent: absent or unreadable; the fallback stands in
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 
@@ -203,7 +206,7 @@ def last_timeline_time(flight_dir: Path) -> datetime | None:
             size = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, size - 8192))
             tail = stream.read()
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
     for line in reversed(tail.splitlines()):
         try:
@@ -397,7 +400,7 @@ class FlightDataController:
     def _process_roots(self) -> dict[str, int]:
         try:
             return {str(name): int(pid) for name, pid in (self._processes() or {}).items() if pid}
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return {}
 
     def _resource_roots(self) -> dict[str, int]:
@@ -434,17 +437,17 @@ class FlightDataController:
 
     def _error(self, detail: str) -> None:
         self._last_error = detail
-        print(f"[flight_data] {detail}", flush=True)
         now = self._monotonic()
         last = self._error_times.get(detail)
         if last is not None and now - last < ERROR_REPEAT_S:
             return
         self._error_times[detail] = now
+        LOGGER.warning(detail)
         record = self._record
         if record is not None:
             try:
                 record.event("error", at=self._now(), detail=detail)
-            except Exception:
+            except Exception:  # silent: reporting never fails its caller
                 pass
 
     def _guard(self, what: str, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -521,7 +524,7 @@ class FlightDataController:
     def write_log(self, entity_id: str, text: str | bytes) -> None:
         try:
             self.router.write(entity_id, text)
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             pass
 
     def log_dir(self, entity_id: str) -> str:
@@ -804,7 +807,7 @@ class FlightDataController:
         self._flight_opened(record, reason)
         self._next_journal = 0.0
         self._jobs.put(self._retention_job)
-        print(f"[flight_data] flight {record.id} opened ({reason}): {record.path}", flush=True)
+        LOGGER.info(f"flight {record.id} opened ({reason}): {record.path}")
         return record
 
     def _ensure_recorder(self) -> Any:
@@ -867,7 +870,7 @@ class FlightDataController:
         self._last_closed = record
         self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
         self._guard("removing the current link", self._point_current, None)
-        print(f"[flight_data] flight {record.id} closed ({reason})", flush=True)
+        LOGGER.info(f"flight {record.id} closed ({reason})")
 
     def _cut(self, now: datetime, fields: dict, *, reason: str = "cut") -> None:
         old = self._record
@@ -918,11 +921,8 @@ class FlightDataController:
                 self._write_recorder_events(self._guard("stopping the recording", self._recorder.stop) or ())
             self._guard("switching the node logs", self.router.switch, self._fallback_logs_dir)
             self._guard("removing the current link", self._point_current, None)
-        print(
-            f"[flight_data] cut ({fields.get('reason', 'disarmed')}): flight {old.id} closed"
-            + (f", flight {new.id} opened" if new is not None else ""),
-            flush=True,
-        )
+        LOGGER.info(f"cut ({fields.get('reason', 'disarmed')}): flight {old.id} closed"
+                    + (f", flight {new.id} opened" if new is not None else ""))
         downloader = self._downloader
         if downloader is not None:
             # Only a listing: the flight notes its PX4 log(s) as on PX4.
@@ -1067,8 +1067,8 @@ class FlightDataController:
         if skipped and isinstance(reply, dict):
             reply = {**reply, "skipped": skipped}
             if reply.get("ok"):
-                print("[flight_data] PX4 log download: skipped "
-                      + "; ".join(f"{item['flight_id']} ({item['detail']})" for item in skipped), flush=True)
+                LOGGER.info("PX4 log download: skipped "
+                            + "; ".join(f"{item['flight_id']} ({item['detail']})" for item in skipped))
         return reply
 
     def _unservable_flight(self, flight_id: str) -> dict:
@@ -1094,7 +1094,7 @@ class FlightDataController:
             if not value:
                 return None
             parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
@@ -1186,8 +1186,8 @@ class FlightDataController:
         self._guard("writing clock_unsynchronized", record.event, "clock_unsynchronized",
                     at=self._now(), detail=self._clock_detail)
         self._untrusted.append(record)
-        print(f"[flight_data] flight {record.id} opened before the clock is synchronized "
-              f"({self._clock_detail}); it is re-dated once it is", flush=True)
+        LOGGER.info(f"flight {record.id} opened before the clock is synchronized "
+                    f"({self._clock_detail}); it is re-dated once it is")
 
     def _adopt_unsynchronized(self) -> None:
         """Daemon start: take over the flights an earlier daemon of this boot left to re-date.
@@ -1206,7 +1206,7 @@ class FlightDataController:
             record = self._record_by_path(span.path)
             if record is not None and record not in self._untrusted:
                 self._untrusted.append(record)
-                print(f"[flight_data] flight {record.id} is re-dated once the clock is synchronized", flush=True)
+                LOGGER.info(f"flight {record.id} is re-dated once the clock is synchronized")
 
     def _follow_clock(self) -> None:
         """Re-date flights at a clock step; release them once chrony trusts the clock."""
@@ -1254,7 +1254,7 @@ class FlightDataController:
                 clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3),
                 **{CLOCK_REFERENCE: reference},
             )
-            print(f"[flight_data] the clock stepped by {step:+.1f} s; corrected {record.id}", flush=True)
+            LOGGER.info(f"the clock stepped by {step:+.1f} s; corrected {record.id}")
         moving = [
             record for record, _ in steps
             if record.started_at is not None and layout.flight_id_at(record.started_at) != record.id.split("Z")[0] + "Z"
@@ -1318,14 +1318,14 @@ class FlightDataController:
         layout.fsync_directory(old_path.parent)
         try:
             old_path.parent.rmdir()  # the stale date folder, when now empty
-        except OSError:
+        except OSError:  # silent: teardown or cleanup, best effort
             pass
         record.relocate(new_path)
         record.event("flight_renamed", at=self._now(), previous_id=old_id)
         with self._records_lock:
             self._records.pop(old_id, None)
             self._records[record.id] = record
-        print(f"[flight_data] flight {old_id} renamed to {record.id}", flush=True)
+        LOGGER.info(f"flight {old_id} renamed to {record.id}")
         return record.id
 
     def _relink(self, renamed: Mapping[str, str]) -> None:
@@ -1346,7 +1346,7 @@ class FlightDataController:
             self._guard("writing clock_synchronized", record.event, "clock_synchronized", at=self._now(),
                         detail=self._clock_detail,
                         corrected_seconds=record.data.get("clock_corrected_seconds", 0.0))
-        print(f"[flight_data] the clock is synchronized ({self._clock_detail})", flush=True)
+        LOGGER.info(f"the clock is synchronized ({self._clock_detail})")
         self._untrusted = []
 
     # -- refusals -----------------------------------------------------------------------
@@ -1487,8 +1487,7 @@ class FlightDataController:
             status = rebooter.start(forced=bool(overridden), overridden=overridden)
         except RuntimeError as exc:
             return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED, "error": str(exc), **reply}
-        print("[flight_data] flight controller reboot requested" + (f" (--force: {', '.join(overridden)})" if overridden else ""),
-              flush=True)
+        LOGGER.info("flight controller reboot requested" + (f" (--force: {', '.join(overridden)})" if overridden else ""))
         self._hold_for_reboot(True)
         return {"ok": True, "allowed": True, **reply, "px4_reboot": status}
 
@@ -1571,8 +1570,8 @@ class FlightDataController:
                 elif (self._idle_split_s > 0 and self._opened_mono is not None
                       and monotonic - self._opened_mono >= self._idle_split_s
                       and monotonic - self._active_mono >= IDLE_QUIET_S):
-                    print(f"[flight_data] flight {record.id} open {int(monotonic - self._opened_mono)} s while idle: "
-                          "split", flush=True)
+                    LOGGER.info(f"flight {record.id} open {int(monotonic - self._opened_mono)} s while idle: "
+                                "split")
                     self._guard("splitting the idle flight", self._cut, now, {"reason": "idle"}, reason="idle_split")
             if self._recorder is not None and monotonic >= self._next_recorder_poll:
                 self._next_recorder_poll = monotonic + RECORDER_POLL_S
@@ -1607,10 +1606,10 @@ class FlightDataController:
             with self._records_lock:
                 for flight_id in result.deleted:
                     self._records.pop(flight_id, None)
-            print(f"[flight_data] retention deleted: {', '.join(result.deleted)}", flush=True)
+            LOGGER.info(f"retention deleted: {', '.join(result.deleted)}")
         if result.kept_unpulled:
-            print(f"[flight_data] retention kept {len(result.kept_unpulled)} unpulled flight(s) "
-                  f"({result.kept_unpulled_bytes / 1e9:.1f} GB): {', '.join(result.kept_unpulled)}", flush=True)
+            LOGGER.info(f"retention kept {len(result.kept_unpulled)} unpulled flight(s) "
+                        f"({result.kept_unpulled_bytes / 1e9:.1f} GB): {', '.join(result.kept_unpulled)}")
         self._retention = result
         self._storage_used = retention.profile_usage(self.profile_root())
         self._note_storage_warning()
@@ -1668,14 +1667,14 @@ class FlightDataController:
             if reason != self._recording_held:
                 if self._recording_held is None:
                     self.event("recording_unhealthy", reasons=reasons, arming_held=True)
-                    print(f"[flight_data] holding arming: {reason}", flush=True)
+                    LOGGER.warning(f"holding arming: {reason}")
                 holds.hold(RECORDING_HOLD, reason[:200])
                 self._recording_held = reason
         elif self._recording_held is not None:
             holds.release(RECORDING_HOLD)
             self._recording_held = None
             self.event("recording_healthy", arming_held=False)
-            print("[flight_data] recording healthy again: arming hold released", flush=True)
+            LOGGER.info("recording healthy again: arming hold released")
 
     def _recording_health_status(self) -> dict:
         return {
@@ -1693,7 +1692,7 @@ class FlightDataController:
             probe = probe.parent
         try:
             return int(self._disk_usage(str(probe)).free)
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def _below_floor(self) -> bool:
@@ -1736,7 +1735,7 @@ class FlightDataController:
             self._error(self._recording_blocked or "recording stopped: free space below the hard floor")
             self._note_storage_warning()
         elif was_blocked and not blocked:
-            print("[flight_data] free space is above the hard floor again: recording resumes", flush=True)
+            LOGGER.info("free space is above the hard floor again: recording resumes")
             record = self._record
             if record is not None:
                 try:
@@ -1785,10 +1784,10 @@ class FlightDataController:
             return
         previous, self._storage_warning_kind = self._storage_warning_kind, kind
         if kind is not None:
-            print(f"[flight_data] storage warning: {text}", flush=True)
+            LOGGER.warning(f"storage warning: {text}")
             self.event("storage_warning", kind=kind, detail=text)
         elif previous is not None:
-            print("[flight_data] storage warning cleared", flush=True)
+            LOGGER.info("storage warning cleared")
             self.event("storage_recovered", previous=previous)
 
     def housekeeping(self) -> None:

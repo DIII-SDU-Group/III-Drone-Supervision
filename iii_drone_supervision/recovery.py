@@ -22,10 +22,12 @@ docs/supervision-and-process-management.md section 10 has the whole picture.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
+import logging
 from threading import Lock
 import time
 from typing import Callable
+
+from .log_setup import get_logger
 
 
 # The managed-node wrappers' process health reports (diagnostic_msgs/DiagnosticStatus,
@@ -337,17 +339,15 @@ class RecoveryTracker:
 
 # -- the daemon's journal --------------------------------------------------------
 
-_JOURNAL_PRIORITY = {"error": "<3>", "warn": "<4>", "info": "<6>"}
+_LEVELS = {"error": logging.ERROR, "warn": logging.WARNING, "info": logging.INFO}
+LOGGER = get_logger("iii.recovery")
 
 
 def daemon_log(level: str, message: str) -> None:
-    """One line in the daemon's log; under systemd's journal with its priority.
+    """One line in the daemon's log at ``level`` (``error``, ``warn``, ``info``).
 
-    systemd reads a ``<N>`` prefix on a line written to the journal as its
-    priority (``SyslogLevelPrefix``), so ``journalctl -p warning`` shows the
-    recovery warnings and errors. A daemon writing its own log file gets the
-    plain line.
+    The daemon's logging (``log_setup``) gives it its syslog priority under
+    systemd, so ``journalctl -p warning`` shows the recovery warnings and
+    errors.
     """
-    under_journal = os.environ.get("III_SYSTEM_DAEMON_LOG") == "-" and bool(os.environ.get("JOURNAL_STREAM"))
-    prefix = _JOURNAL_PRIORITY.get(level, "") if under_journal else ""
-    print(f"{prefix}[system_manager] {level.upper()}: {message}", flush=True)
+    LOGGER.log(_LEVELS.get(level, logging.INFO), message)

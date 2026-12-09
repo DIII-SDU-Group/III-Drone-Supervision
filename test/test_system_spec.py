@@ -4,6 +4,7 @@ from launch import LaunchContext
 from launch.actions import GroupAction, SetEnvironmentVariable
 from launch.utilities import perform_substitutions
 import pytest
+import yaml
 
 import iii_drone_supervision.system_spec as system_spec_module
 from iii_drone_supervision.supervisor import Supervisor
@@ -821,3 +822,14 @@ def _agent(command: str) -> str:
     """The DDS agent's command line: line buffered (stdbuf) at verbosity 4."""
     prefix = line_buffered_prefix()
     return f"{prefix + ' ' if prefix else ''}{command} -v 4"
+
+
+def test_every_wrapper_configuration_logs_at_info_or_warn():
+    """Logging audit L3 (S12): a wrapper at ``debug`` logs its every lifecycle detail in flight."""
+    directory = Path(__file__).resolve().parents[1] / "node_management_config"
+    levels = {}
+    for path in sorted(directory.glob("*.yaml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        levels[path.name] = document.get("log_level", "info")
+    assert levels, directory
+    assert {name: level for name, level in levels.items() if level not in ("info", "warn")} == {}

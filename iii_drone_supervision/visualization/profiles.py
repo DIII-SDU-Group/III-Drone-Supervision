@@ -136,7 +136,7 @@ def profile_directory(environment: Mapping[str, str] | None = None) -> Path:
 
         return Path(get_package_share_directory("iii_drone_supervision")) / "config" / "visualization"
     except Exception:  # pragma: no cover - only without the sources and ROS
-        return candidates[-1]
+        return candidates[-1]  # silent: not installed in this environment; the fallback stands in
 
 
 def available_profiles(directory: Path | None = None) -> list[str]:

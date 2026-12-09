@@ -89,7 +89,7 @@ class TopicReadinessMonitor:
             return None
         try:
             return int(timestamp)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
             return None
 
     def _mark_seen(self, topic: str, message) -> None:
@@ -490,7 +490,7 @@ class ServiceProcess:
             return
         try:
             self._on_event(name, {"node": self.spec.service_id, **fields})
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             pass
 
     def _count_restart(self, failure: str) -> str:
@@ -562,7 +562,7 @@ class ServiceProcess:
     def _write(self, text: str | bytes) -> None:
         try:
             self._log(text)
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             # Logging must never stop a service.
             pass
 
@@ -832,7 +832,7 @@ class ServiceProcess:
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except ProcessLookupError:  # silent: the process is already gone
                 pass
 
             try:
@@ -840,7 +840,7 @@ class ServiceProcess:
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except ProcessLookupError:  # silent: the process is already gone
                     pass
                 process.wait()
 

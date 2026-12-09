@@ -27,6 +27,7 @@ SIGTERM stops everything.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from pathlib import Path
 import signal
@@ -38,6 +39,8 @@ import time
 from typing import Callable, Mapping, Sequence
 
 import yaml
+
+from ..log_setup import configure_daemon_logging, get_logger
 
 from .profiles import (
     ProfileError,
@@ -53,6 +56,9 @@ from .profiles import (
 
 class BridgeUnavailable(RuntimeError):
     """domain_bridge is not installed."""
+
+
+LOGGER = get_logger("viz_bridge")
 
 
 def _executable(package: str, name: str) -> str:
@@ -246,7 +252,7 @@ class RateLimiter:
         try:
             executor.spin()
         except Exception:  # shutdown races end the spin
-            pass
+            pass  # silent: a status read never fails; the fallback stands in
 
     def alive(self) -> bool:
         return all(thread.is_alive() for thread in self._threads)
@@ -270,7 +276,7 @@ def _terminate(process: subprocess.Popen | None, timeout: float = 5.0) -> None:
     try:
         process.send_signal(signal.SIGINT)
         process.wait(timeout=timeout)
-    except ProcessLookupError:
+    except ProcessLookupError:  # silent: the process is already gone
         pass
     except subprocess.TimeoutExpired:
         process.kill()
@@ -287,9 +293,9 @@ def run(profile_name: str, environment: Mapping[str, str] | None = None) -> int:
         config_path = write_config(profile, from_domain, to_domain, _config_directory(env))
         programs = executables(profile)
     except (ProfileError, BridgeUnavailable, OSError) as exc:
-        print(f"[viz_bridge] cannot start: {exc}", flush=True)
+        LOGGER.error("cannot start: %s", exc)
         return 2
-    print(describe(profile, from_domain, to_domain), flush=True)
+    LOGGER.info("%s", describe(profile, from_domain, to_domain))
 
     stopping = threading.Event()
 
@@ -312,37 +318,31 @@ def run(profile_name: str, environment: Mapping[str, str] | None = None) -> int:
         if limited:
             limiter = RateLimiter(limited, from_domain, to_domain)
             limiter.start()
-        print(
-            f"[viz_bridge] forwarding: domain_bridge {len(config['topics'])} topics, "
-            f"rate limiter {len(limited)} topics",
-            flush=True,
-        )
+        LOGGER.info("forwarding: domain_bridge %d topics, rate limiter %d topics",
+                    len(config['topics']), len(limited))
         last_subscribed: list[str] | None = None
         while not stopping.wait(0.5):
             if bridge is not None and bridge.poll() is not None:
-                print(f"[viz_bridge] domain_bridge exited with status {bridge.returncode}; stopping", flush=True)
+                LOGGER.error("domain_bridge exited with status %s; stopping", bridge.returncode)
                 exit_code = 1
                 break
             if limiter is not None:
                 if not limiter.alive():
-                    print("[viz_bridge] the rate limiter stopped; stopping", flush=True)
+                    LOGGER.error("the rate limiter stopped; stopping")
                     exit_code = 1
                     break
                 subscribed = limiter.subscribed()
                 if subscribed != last_subscribed:
-                    print(
-                        "[viz_bridge] rate-limited topics watched: " + (", ".join(subscribed) or "none"),
-                        flush=True,
-                    )
+                    LOGGER.info("rate-limited topics watched: %s", ", ".join(subscribed) or "none")
                     last_subscribed = subscribed
     except Exception as exc:
-        print(f"[viz_bridge] rate limiter failed: {exc}", flush=True)
+        LOGGER.exception("rate limiter failed: %s", exc)
         exit_code = 1
     finally:
         if limiter is not None:
             limiter.stop()
         _terminate(bridge)
-    print("[viz_bridge] stopped", flush=True)
+    LOGGER.info("stopped")
     return exit_code
 
 
@@ -359,6 +359,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(yaml.safe_dump(bridge_config(profile, from_domain, to_domain), sort_keys=False))
         print(describe(profile, from_domain, to_domain))
         return 0
+    # The daemon writes this process's output into the open flight.
+    configure_daemon_logging(journal=False)
     return run(args.profile)
 
 
