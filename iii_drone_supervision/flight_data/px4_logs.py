@@ -46,8 +46,8 @@ free. Logs still on PX4 in folders that the next boots may delete are
 Download (``request_download(flight_ids)``): refused unless the PX4 link is
 up, the onboard clock is trusted and ``vehicle_refusal()`` is None (disarmed
 and landed). The worker lists PX4's logs (as above), then engages the arming
-lock (``arming_lock.engage()``: III's PX4 arming check in the mission
-executor refuses arming while a download runs and confirms it; without that
+lock (``arming_lock.engage()``: the daemon's hold at III's arming authority,
+which has PX4 deny arming while a download runs and confirms it; without that
 confirmation nothing is downloaded, because MAVSDK cannot stop a download
 once started) and downloads every ``on_px4`` log of the requested flights
 into ``<flight>/px4/<UTC creation>Z.ulg``. While it runs ``status()
@@ -73,9 +73,9 @@ one that ends in no flight goes into ``<profile>/px4-only/<listed time>Z.ulg``
 same ``.part``, fsync, ledger (``px4_only``) and rename rules. A log already
 on the host at PX4's size is not downloaded again. A selector that names no
 log, or is ambiguous, refuses the whole request before anything downloads.
-Downloads also need ``arming_lock.ready()`` (III's PX4 arming check answers
-PX4): without III booted and started the request is refused at once, since
-no download may start without the arming lock.
+Downloads also need ``arming_lock.ready()`` (III's arming authority reports
+and is registered with PX4): without III booted the request is refused at
+once, since no download may start without the arming lock.
 
 ``request_download([], list_logs=True)`` (``iii flight-data px4-logs``) only
 lists: ``status()['request']['listed']`` holds every log PX4 lists, newest
@@ -997,7 +997,7 @@ def _describe(exc: BaseException) -> str:
 
 
 class NoArmingLock:
-    """No arming check to hold PX4 from arming: every download is refused."""
+    """No arming authority to hold PX4 from arming: every download is refused."""
 
     def ready(self) -> str | None:
         return "no arming lock is wired into the system daemon"
@@ -1206,7 +1206,8 @@ class Px4LogDownloader:
             refusal, code = self._refusal(), PX4_LOG_DOWNLOAD_REFUSED
             if refusal is None:
                 # No download may start without the arming lock: refused at once
-                # when III's PX4 arming check does not run (III not booted and started).
+                # when III's arming authority does not run (III not booted) or is
+                # not registered with PX4.
                 try:
                     refusal = getattr(self._arming_lock, "ready", lambda: None)()
                 except Exception as exc:
@@ -1997,7 +1998,7 @@ class Px4LogDownloader:
         if not refusal:
             refusal = self._arming_lock.held()
             if refusal:
-                refusal = f"III's PX4 arming check stopped confirming ({refusal})"
+                refusal = f"III's arming authority stopped confirming that PX4 denies arming ({refusal})"
         if refusal:
             self._mark_file(index, "on_px4", refusal)
             self._finish_request("failed", refusal, f"stopped: {refusal}; the rest stays on PX4", refused=True)
@@ -2150,8 +2151,8 @@ class Px4LogDownloader:
             engaged = self._lock_engaged
         if engaged:
             return True
-        self._set("waiting_for_arming_check", "waiting for III's PX4 arming check to refuse arming")
-        self._update_request(detail="waiting for III's PX4 arming check to refuse arming")
+        self._set("waiting_for_arming_check", "waiting for III's arming authority to have PX4 deny arming")
+        self._update_request(detail="waiting for III's arming authority to have PX4 deny arming")
         try:
             refusal = self._arming_lock.engage()
         except Exception as exc:

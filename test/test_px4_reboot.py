@@ -386,3 +386,21 @@ def test_the_daemon_knows_which_lifecycle_command_is_queued_or_running():
     finally:
         runtime.stop()
         loop_thread.join(2.0)
+
+
+def test_the_flight_controller_reboot_holds_arming_while_it_runs(tmp_path):
+    harness = _controller(tmp_path)
+    calls = []
+    harness.controller._arming_holds = SimpleNamespace(
+        hold=lambda name, reason: calls.append(("hold", name, reason)),
+        release=lambda name: calls.append(("release", name)),
+    )
+    accepted = harness.controller.request_px4_reboot()
+    assert accepted["ok"] is True
+    assert calls == [("hold", "px4_reboot", "flight controller reboot running")]
+    assert harness.rebooters[0].active
+    harness.controller.tick()
+    assert len(calls) == 1  # still held, not placed again
+    harness.rebooters[0].finish()
+    harness.controller.tick()
+    assert calls[-1] == ("release", "px4_reboot")

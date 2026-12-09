@@ -1211,3 +1211,127 @@ def test_a_node_stopped_by_the_operator_is_not_reported_as_back():
     manager._report_lifecycle_drift()
 
     assert [name for name, _fields in manager._flight_data.events] == ["node_not_active"]
+
+
+class _BootService(_FakeService):
+    """A boot-level entity (the DDS agent, the arming authority)."""
+
+    def __init__(self, service_id, **kwargs):
+        super().__init__(**kwargs)
+        self.spec = SimpleNamespace(ready_timeout_sec=0.0, boot_scoped=True, scope="boot")
+        self.service_id = service_id
+        self.calls = []
+
+    def start(self):
+        self.calls.append("start")
+        already = self.alive
+        self.alive = True
+        return {"success": True, "already_running": already, "pid": 100}
+
+    def stop(self):
+        self.calls.append("stop")
+        self.alive = False
+        return {"success": True, "already_stopped": False}
+
+    def restart(self):
+        self.calls.append("restart")
+        return {"success": True, "already_running": False, "pid": 101}
+
+    def restart_state(self):
+        return {"restarts": 0, "quick_exits": 0, "next_restart_in_s": None}
+
+
+class _StackService(_BootService):
+    def __init__(self, service_id, **kwargs):
+        super().__init__(service_id, **kwargs)
+        self.spec = SimpleNamespace(ready_timeout_sec=0.0, boot_scoped=False, scope="start")
+
+
+class _StoppingSupervisor(_RecordingSupervisor):
+    def __init__(self):
+        super().__init__()
+        self.stop_calls = []
+
+    def _get_node_states(self):
+        return {}
+
+    def stop(self, **kwargs):
+        self.stop_calls.append(kwargs)
+        return True, [{"key": key, "transition": "inactive"} for key in kwargs["select_nodes"] or ["mission_executor"]]
+
+
+def _boot_level_manager(monkeypatch):
+    manager = SystemManager.__new__(SystemManager)
+    manager._booted = True
+    manager._profile_name = "opti_track"
+    manager._flight_data = _FlightData()
+    manager._entity_states = {}
+    manager._lock = Lock()
+    manager._service_runtimes = {
+        "micro_ros_agent": _BootService("micro_ros_agent", alive=False, ready=False),
+        "arming_authority": _BootService("arming_authority", alive=False, ready=False),
+        "opti_track_pose_relay": _StackService("opti_track_pose_relay", alive=False, ready=True),
+    }
+    manager._supervisor = _StoppingSupervisor()
+    monkeypatch.setattr(manager, "_ensure_ros_runtime", lambda: None)
+    monkeypatch.setattr(manager, "_return_with_health", lambda result: result)
+    monkeypatch.setattr(manager, "_set_desired_active", lambda *args, **kwargs: None)
+    return manager
+
+
+def test_boot_level_entities_start_at_boot_and_stop_and_start_leave_them_alone(monkeypatch):
+    manager = _boot_level_manager(monkeypatch)
+    agent = manager._service_runtimes["micro_ros_agent"]
+    authority = manager._service_runtimes["arming_authority"]
+    relay = manager._service_runtimes["opti_track_pose_relay"]
+
+    results = manager._start_boot_services(reason="system boot")
+    assert set(results) == {"micro_ros_agent", "arming_authority"}
+    assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == []
+    assert ("node_started", {"node": "arming_authority", "reason": "system boot"}) in manager._flight_data.events
+    # Not part of the flight stack (the PX4 reboot's "III running" check).
+    assert manager.running_entities() == set()
+
+    # A full stop stops the stack services only.
+    result = manager.stop(cleanup=False, select_nodes=[], include_dependencies=False)
+    assert result["success"] is True
+    assert set(result["services"]) == {"opti_track_pose_relay"}
+    assert agent.calls == ["start"] and authority.calls == ["start"]
+
+    # A start never starts, stops or restarts them; it waits for the agent's readiness.
+    agent.ready = True
+    started = manager._start_profile_services([], wait_ready=False)
+    assert set(started) == {"opti_track_pose_relay"}
+    assert agent.calls == ["start"] and authority.calls == ["start"]
+
+    # Named in --select-nodes, they are acted on.
+    stops = len(manager._supervisor.stop_calls)
+    result = manager.stop(cleanup=False, select_nodes=["arming_authority"], include_dependencies=False)
+    assert result["services"]["arming_authority"]["success"] is True
+    # Only the named entity: no lifecycle stop of the stack.
+    assert authority.calls == ["start", "stop"] and len(manager._supervisor.stop_calls) == stops
+    assert ("node_stopped", {"node": "arming_authority", "reason": "system stop (named)"}) in manager._flight_data.events
+    result = manager.start(activate=True, select_nodes=["arming_authority"], include_dependencies=False)
+    assert result["success"] is True and authority.calls == ["start", "stop", "start"]
+    assert manager._supervisor.start_calls == []
+
+
+def test_a_start_does_not_wait_for_a_boot_level_entity_stopped_by_hand(monkeypatch):
+    manager = _boot_level_manager(monkeypatch)
+    results = {}
+    manager._wait_for_service_blocks({"mission_executor": {"micro_ros_agent": "not running"}}, results)
+    agent = manager._service_runtimes["micro_ros_agent"]
+    assert agent.calls == []  # neither started nor restarted
+    assert "iii system service start micro_ros_agent" in results["micro_ros_agent"]["reason"]
+    # Alive but not ready (PX4 absent): waited for, never restarted.
+    agent.alive = True
+    manager._wait_for_service_blocks({"mission_executor": {"micro_ros_agent": "waiting"}}, results)
+    assert agent.calls == []
+
+
+def test_the_status_shows_the_scope_of_each_service(monkeypatch):
+    manager = _boot_level_manager(monkeypatch)
+    statuses = manager._service_statuses()
+    assert statuses["arming_authority"]["scope"] == "boot"
+    assert statuses["opti_track_pose_relay"]["scope"] == "start"
+    assert statuses["micro_ros_agent"]["restarts"] == 0

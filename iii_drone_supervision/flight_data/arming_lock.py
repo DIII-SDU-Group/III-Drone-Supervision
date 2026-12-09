@@ -1,81 +1,74 @@
 """Keep PX4 from arming while a PX4 log downloads (docs/flight-data.md).
 
 MAVSDK cannot stop a PX4 log download once started (``px4_logs``), so a
-download must never overlap a flight. The mission executor registers a
-generic PX4 arming check (``Px4LogDownloadArmingCheck`` in III-Drone-Mission)
-that refuses arming in every mode while the system daemon holds the lock:
+download must never overlap a flight. The daemon holds arming at III's
+arming authority (``arming_holds``; the authority runs from ``iii system
+boot`` on, so a download needs a booted III, not a started stack) with the
+hold ``system_daemon/px4_log_download`` ("PX4 log download running"):
 
-- the daemon publishes the lock token on
-  ``/supervision/flight_data/px4_log_download`` (``std_msgs/UInt32``,
-  reliable, volatile, about every 0.5 s; 0: no download). The arming check
-  treats a lock not refreshed for 3 s as released, so a dead daemon never
-  keeps the aircraft on the ground;
-- each time PX4 asks for its arming checks (every 3 s) the arming check
-  replies and publishes on ``/mission/px4_log_download_arming_check`` the
-  token it refused arming for (0: it did not refuse).
-
-``engage()`` publishes a new token and waits until the arming check confirms
-it: only then has PX4 been told to refuse arming. ``release()`` likewise waits
-until the arming check has answered PX4 without refusing (PX4 keeps the last
-answer until it asks again), so arming works as soon as a download ends. Without that confirmation
-(III's nodes not running, the arming check not registered with PX4) no
-download starts and the refusal says why. ``held()`` says whether the
-confirmations keep coming; the downloader checks it before every log.
-
-``ready()`` says whether the arming check answers PX4 at all: it answers
-every time PX4 asks (every 3 s, 0 while it does not refuse), so no answer for
-``held_timeout_s`` means III's mission executor is not running (III not
-booted and started: the system daemon runs without III, but nothing would
-keep PX4 from arming). A download request is then refused at once with that
-reason instead of waiting ``ack_timeout_s`` for a confirmation that cannot
-come.
+- ``ready()``: the authority reports (its status arrived within
+  ``held_timeout_s``) and is registered with PX4. Otherwise a download
+  request is refused at once with the reason;
+- ``engage()`` places the hold and waits until the authority's status shows
+  it reported to PX4 (PX4 asked the authority's arming check after the hold
+  was placed and was told to deny arming) while registered: only then has
+  PX4 been told to deny arming. Without that confirmation within
+  ``ack_timeout_s`` the hold is released and nothing is downloaded;
+- ``held()`` says whether that still holds; the downloader checks it before
+  every log, and the daemon keeps refreshing the hold meanwhile (a dead
+  daemon's hold expires after its ttl, so it never keeps the aircraft on the
+  ground);
+- ``release()`` withdraws the hold and, unless ``wait=False``, waits until
+  PX4 asked the authority again after the release (PX4 keeps the last answer
+  until it asks again, every 3 s), so arming is not refused right after a
+  download because of it. Other owners' holds may still deny arming.
 """
 
 from __future__ import annotations
 
-import random
 import threading
 import time
 from typing import Any, Callable
 
-LOCK_TOPIC = "/supervision/flight_data/px4_log_download"
-ACK_TOPIC = "/mission/px4_log_download_arming_check"
+HOLD_NAME = "px4_log_download"
+HOLD_REASON = "PX4 log download running"
 # PX4 asks its external arming checks every 3 s.
 ACK_TIMEOUT_SECONDS = 10.0
-HELD_TIMEOUT_SECONDS = 10.0
-# The lock token is republished about every 0.5 s and PX4 asks every 3 s.
+# The authority publishes its status about once a second.
+HELD_TIMEOUT_SECONDS = 5.0
 RELEASE_TIMEOUT_SECONDS = 5.0
-REFUSAL_TEXT = "PX4 log download in progress"
 
 NOT_CONFIRMED = (
-    "III's PX4 arming check did not confirm within {timeout:.0f} s that it refuses arming "
-    "(it runs in the mission executor: is III started? 'iii system start'); without it nothing "
-    "keeps the aircraft from arming during a download, which MAVSDK cannot stop, so no PX4 log "
-    "was downloaded"
+    "III's arming authority did not confirm within {timeout:.0f} s that PX4 denies arming for the download "
+    "({detail}); without that nothing keeps the aircraft from arming during a download, which MAVSDK cannot "
+    "stop, so no PX4 log was downloaded"
 )
-
-ARMING_CHECK_SILENT = (
-    "III's PX4 arming check has not answered PX4 {since}: it runs in III's mission executor, which runs "
-    "only while III is booted and started. PX4 logs are downloaded only while that check refuses arming "
-    "(MAVSDK cannot stop a download once started), so nothing was downloaded; boot and start III "
-    "('iii system boot', then 'iii system start') and pull again"
+AUTHORITY_SILENT = (
+    "III's arming authority has not reported {since}: it runs while III is booted ('iii system boot'). PX4 "
+    "logs are downloaded only while it has PX4 deny arming (MAVSDK cannot stop a download once started), so "
+    "nothing was downloaded; boot III ('iii system boot') and pull again"
 )
-ROS_NODE_NOT_RUNNING = (
-    "the system daemon's ROS node is not running, so III's PX4 arming check cannot be told to refuse "
-    "arming; no PX4 log was downloaded"
+NOT_REGISTERED = (
+    "III's arming authority is not registered with PX4 ({detail}), so PX4 would not deny arming during a "
+    "download, which MAVSDK cannot stop; nothing was downloaded. Check that PX4 is up and micro_ros_agent is "
+    "ready ('iii system status') and pull again"
+)
+CLIENT_NOT_RUNNING = (
+    "the system daemon's arming hold client is not running ({detail}), so III's arming authority cannot be "
+    "asked to deny arming; no PX4 log was downloaded"
 )
 
 
 class DownloadArmingLock:
-    """The daemon's end of the arming lock, over ``RosInputs``.
+    """The PX4 log download's hold at the arming authority.
 
-    ``inputs()`` returns the running ``RosInputs`` (``set_download_lock(token)``,
-    ``arming_check_ack() -> (token, monotonic time) | None``) or None.
+    ``holds()`` returns the daemon's ``ArmingHolds`` (``hold``, ``release``,
+    ``owner``, ``authority``, ``running``) or None.
     """
 
     def __init__(
         self,
-        inputs: Callable[[], Any],
+        holds: Callable[[], Any],
         *,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -84,7 +77,7 @@ class DownloadArmingLock:
         release_timeout_s: float = RELEASE_TIMEOUT_SECONDS,
         poll_s: float = 0.1,
     ):
-        self._inputs = inputs
+        self._holds = holds
         self._monotonic = monotonic
         self._sleep = sleep
         self._ack_timeout = ack_timeout_s
@@ -92,112 +85,136 @@ class DownloadArmingLock:
         self._release_timeout = release_timeout_s
         self._poll = poll_s
         self._lock = threading.Lock()
-        # A random start: a restarted daemon's tokens differ from its predecessor's.
-        self._next = random.randint(1, 1 << 30)
-        self._token = 0
+        self._engaged = False
         self._detail = "released"
 
-    def _ros(self) -> Any:
-        inputs = self._inputs()
-        if inputs is None or not hasattr(inputs, "set_download_lock"):
-            return None
-        return inputs
+    def _client(self) -> tuple[Any, str | None]:
+        holds = self._holds()
+        if holds is None:
+            return None, CLIENT_NOT_RUNNING.format(detail="flight data has no arming hold client")
+        running = getattr(holds, "running", lambda: True)()
+        if not running:
+            return None, CLIENT_NOT_RUNNING.format(detail=getattr(holds, "_error", None) or "not started")
+        return holds, None
+
+    def _fresh_authority(self, holds: Any) -> tuple[Any, str | None]:
+        authority = holds.authority()
+        if authority is None:
+            return None, AUTHORITY_SILENT.format(since="since the system daemon started")
+        age = self._monotonic() - authority.received_at
+        if age > self._held_timeout:
+            return None, AUTHORITY_SILENT.format(since=f"for {age:.0f} s")
+        return authority, None
+
+    def ready(self) -> str | None:
+        """None while the authority reports and is registered with PX4, else why no download may start."""
+        holds, refusal = self._client()
+        if refusal:
+            return refusal
+        authority, refusal = self._fresh_authority(holds)
+        if refusal:
+            return refusal
+        if not authority.px4_registered:
+            return NOT_REGISTERED.format(detail=authority.px4_detail or "no detail")
+        return None
+
+    def _confirmed(self, holds: Any, since: float | None = None) -> str | None:
+        """None while the authority's status shows the hold reported to PX4 while registered."""
+        authority, refusal = self._fresh_authority(holds)
+        if refusal:
+            return refusal
+        if since is not None and authority.received_at < since:
+            return "no status of the arming authority since the hold was placed"
+        if not authority.px4_registered:
+            return f"the arming authority is not registered with PX4 ({authority.px4_detail})"
+        entry = authority.hold(holds.owner(HOLD_NAME))
+        if entry is None:
+            return "the arming authority does not list the hold"
+        if not entry.reported_to_px4:
+            return "PX4 has not asked the arming authority since the hold was placed"
+        return None
 
     def engage(self) -> str | None:
-        """Hold PX4 from arming; None once confirmed, else why not (the lock is released)."""
-        inputs = self._ros()
-        if inputs is None:
-            self._detail = "the daemon's ROS node is not running"
-            return ROS_NODE_NOT_RUNNING
-        with self._lock:
-            self._next = self._next % 0xFFFFFFFE + 1
-            token = self._next
-            self._token = token
+        """Hold PX4 from arming; None once confirmed, else why not (the hold is released)."""
+        holds, refusal = self._client()
+        if refusal:
+            self._detail = "the arming hold client is not running"
+            return refusal
+        refusal = self.ready()
+        if refusal:
+            self._detail = "the arming authority is not ready"
+            return refusal
         since = self._monotonic()
-        inputs.set_download_lock(token)
+        with self._lock:
+            self._engaged = True
+        holds.hold(HOLD_NAME, HOLD_REASON)
         deadline = since + self._ack_timeout
+        why = "no confirmation"
         while self._monotonic() < deadline:
-            ack = inputs.arming_check_ack()
-            if ack and ack[0] == token and ack[1] >= since:
-                self._detail = "III's PX4 arming check refuses arming"
+            why = self._confirmed(holds, since)
+            if why is None:
+                self._detail = "III's arming authority has PX4 deny arming"
                 return None
             self._sleep(self._poll)
         self.release(wait=False)
-        self._detail = "not confirmed by III's PX4 arming check"
-        return NOT_CONFIRMED.format(timeout=self._ack_timeout)
-
-    def ready(self) -> str | None:
-        """None while III's PX4 arming check answers PX4, else why no download can be locked."""
-        inputs = self._ros()
-        if inputs is None:
-            return ROS_NODE_NOT_RUNNING
-        ack = inputs.arming_check_ack()
-        if not ack:
-            return ARMING_CHECK_SILENT.format(since="since the system daemon started")
-        age = self._monotonic() - ack[1]
-        if age > self._held_timeout:
-            return ARMING_CHECK_SILENT.format(since=f"for {age:.0f} s")
-        return None
+        self._detail = "not confirmed by III's arming authority"
+        return NOT_CONFIRMED.format(timeout=self._ack_timeout, detail=why)
 
     def held(self) -> str | None:
-        """None while the arming check keeps confirming the lock, else why not."""
-        inputs = self._ros()
+        """None while the authority keeps confirming the hold, else why not."""
         with self._lock:
-            token = self._token
-        if not token:
-            return "the lock is not engaged"
-        if inputs is None:
-            return "the daemon's ROS node stopped"
-        ack = inputs.arming_check_ack()
-        if not ack or ack[0] != token:
-            return "III's PX4 arming check no longer refuses arming"
-        age = self._monotonic() - ack[1]
-        if age > self._held_timeout:
-            return f"no confirmation from III's PX4 arming check for {age:.0f} s"
-        return None
+            engaged = self._engaged
+        if not engaged:
+            return "the hold is not placed"
+        holds, refusal = self._client()
+        if refusal:
+            return "the daemon's arming hold client stopped"
+        return self._confirmed(holds)
 
     def release(self, *, wait: bool = True) -> None:
-        """Let PX4 arm again; with ``wait``, until the arming check has told PX4 so.
+        """Withdraw the hold; with ``wait``, until PX4 asked the authority again.
 
-        PX4 keeps the arming check's last answer until it asks again (every
-        3 s): without waiting, an arming right after the release would still
-        be refused. Waits only while the arming check refused for this lock,
-        and at most ``release_timeout_s``.
+        Waits only while PX4 was told to deny arming for this hold, and at
+        most ``release_timeout_s``.
         """
         with self._lock:
-            token = self._token
-            self._token = 0
+            engaged = self._engaged
+            self._engaged = False
         self._detail = "released"
-        inputs = self._ros()
-        if inputs is None:
+        holds = self._holds()
+        if holds is None:
+            return
+        reported = engaged and self._confirmed(holds) is None
+        authority = holds.authority()
+        holds.release(HOLD_NAME)
+        if not wait or not reported or authority is None:
             return
         since = self._monotonic()
-        inputs.set_download_lock(0)
-        if not wait or not token:
-            return
-        ack = inputs.arming_check_ack()
-        if not ack or ack[0] != token:
-            return  # the arming check was not refusing for this lock
+        requests = authority.px4_requests
         deadline = since + self._release_timeout
+        owner = holds.owner(HOLD_NAME)
         while self._monotonic() < deadline:
-            ack = inputs.arming_check_ack()
-            if ack and ack[0] == 0 and ack[1] >= since:
+            current = holds.authority()
+            if (current is not None and current.received_at >= since and current.hold(owner) is None
+                    and current.px4_requests > requests):
                 return
             self._sleep(self._poll)
         self._detail = (
-            f"released; III's PX4 arming check did not confirm it within {self._release_timeout:.0f} s "
-            "(PX4 may refuse arming until it asks again)"
+            f"released; III's arming authority did not confirm within {self._release_timeout:.0f} s that PX4 "
+            "asked again (PX4 may deny arming until it does)"
         )
 
     def status(self) -> dict:
-        inputs = self._ros()
+        holds = self._holds()
         with self._lock:
-            token = self._token
-        ack = inputs.arming_check_ack() if inputs is not None else None
-        acknowledged = bool(token and ack and ack[0] == token)
+            engaged = self._engaged
+        authority = holds.authority() if holds is not None else None
+        acknowledged = bool(engaged and holds is not None and self._confirmed(holds) is None)
         return {
-            "engaged": bool(token),
+            "engaged": engaged,
             "acknowledged": acknowledged,
-            "ack_age_seconds": round(self._monotonic() - ack[1], 1) if ack else None,
+            "ack_age_seconds": (
+                round(self._monotonic() - authority.received_at, 1) if authority is not None else None
+            ),
             "detail": self._detail,
         }

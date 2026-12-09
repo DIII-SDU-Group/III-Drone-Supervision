@@ -22,12 +22,6 @@ poll instead of one per message.
 An input not received for ``stale_after_s`` is unknown (``None``); the cut
 policy then keeps its last known value.
 
-The same node carries the daemon's end of the PX4 log download arming lock
-(``arming_lock``): it publishes the lock token on
-``/supervision/flight_data/px4_log_download`` (``std_msgs/UInt32``, reliable,
-volatile) every ``LOCK_PUBLISH_S`` and at once on a change, and takes the
-mission executor's confirmations from ``/mission/px4_log_download_arming_check``.
-
 API:
 
 - ``RosInputSnapshot(mission_active, mission_id, custom_operation_active,
@@ -35,8 +29,7 @@ API:
 - ``InputState(stale_after_s, clock)``: pure; ``.mission(active, id)``,
   ``.custom_operation(active, id)``, ``.gripper(closed)``, ``.snapshot()``.
 - ``RosInputs(stale_after_s=3.0, poll_s=0.2, <topic overrides>)``: ``start()``, ``stop()``,
-  ``snapshot()``, ``status()``, ``set_download_lock(token)``,
-  ``arming_check_ack() -> (token, monotonic time) | None``. Never raises into the daemon: without
+  ``snapshot()``, ``status()``. Never raises into the daemon: without
   ``rclpy`` or the interfaces every input stays unknown and ``status()`` says
   why.
 """
@@ -56,7 +49,6 @@ GRIPPER_STATUS_CLOSED = 1
 
 DEFAULT_STALE_AFTER_S = 3.0
 DEFAULT_POLL_S = 0.2
-LOCK_PUBLISH_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -153,12 +145,6 @@ class RosInputs:
         self._stop = threading.Event()
         self._error: str | None = None
         self._clock = clock
-        # The PX4 log download arming lock (arming_lock).
-        self._lock_token = 0
-        self._lock_published: tuple[int, float] | None = None
-        self._lock_publisher: Any = None
-        self._lock_message: Any = None
-        self._ack: tuple[int, float] | None = None
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -212,34 +198,9 @@ class RosInputs:
             lambda msg: state.gripper(int(msg.gripper_status) == GRIPPER_STATUS_CLOSED),
             _qos(reliable=False, transient_local=False),
         )
-        self._create_arming_lock(node)
         executor = SingleThreadedExecutor(context=node.context)
         executor.add_node(node)
         self._executor = executor
-
-    def _create_arming_lock(self, node: Any) -> None:
-        from std_msgs.msg import UInt32
-        from .arming_lock import ACK_TOPIC, LOCK_TOPIC
-
-        qos = _qos(reliable=True, transient_local=False)
-        self._lock_message = UInt32
-        self._lock_publisher = node.create_publisher(UInt32, LOCK_TOPIC, qos)
-
-        def acknowledged(msg: Any) -> None:
-            self._ack = (int(msg.data), self._clock())
-
-        node.create_subscription(UInt32, ACK_TOPIC, acknowledged, qos)
-
-    def _publish_lock(self) -> None:
-        publisher, message = self._lock_publisher, self._lock_message
-        if publisher is None or message is None:
-            return
-        token, now = self._lock_token, self._clock()
-        last = self._lock_published
-        if last is not None and last[0] == token and now - last[1] < LOCK_PUBLISH_S:
-            return
-        publisher.publish(message(data=int(token)))
-        self._lock_published = (token, now)
 
     def _destroy_node(self) -> None:
         executor, node = self._executor, self._node
@@ -262,7 +223,6 @@ class RosInputs:
             if executor is None:
                 return
             try:
-                self._publish_lock()
                 # Depth 1 per topic: at most one waiting message each.
                 for _ in range(5):
                     executor.spin_once(timeout_sec=0.0)
@@ -275,19 +235,6 @@ class RosInputs:
 
     def snapshot(self) -> RosInputSnapshot:
         return self.state.snapshot()
-
-    # -- the PX4 log download arming lock --------------------------------------------
-
-    def set_download_lock(self, token: int) -> None:
-        """Publish ``token`` (0: released) from the next poll on."""
-        self._lock_token = int(token)
-        self._lock_published = None
-
-    def arming_check_ack(self) -> tuple[int, float] | None:
-        """The arming check's last confirmation: (token, monotonic time received)."""
-        if self._thread is None or not self._thread.is_alive():
-            return None
-        return self._ack
 
     def status(self) -> dict[str, Any]:
         return {

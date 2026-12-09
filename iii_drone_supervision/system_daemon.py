@@ -11,17 +11,19 @@ PX4 logs (``{"kind": "latest" | "latest_flown"}``, ``{"kind": "id", "id": n}``,
 flight, downloaded into ``<profile>/px4-only``; ``"list": true`` only lists
 PX4's logs into the request (``iii flight-data px4-logs``). It answers at
 once, refused unless the aircraft is disarmed and landed (downloads also
-unless III's PX4 arming check answers PX4, i.e. III is booted and started).
+unless III's arming authority, a boot entity, reports and is registered with
+PX4, i.e. III is booted and PX4 is on the DDS agent).
 A flight it cannot serve (another profile's, no such flight, the open one) is
 skipped with its reason (``skipped``) and the rest is downloaded::
 
     {"ok": true, "result": {"request": {"id": ..., "state": "queued", ...}}}
     {"ok": true, "result": {"request": {...}, "skipped": [{"flight_id": ..., "reason": "other_profile", "detail": ...}]}}
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
-    {"ok": false, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "III's PX4 arming check has not ..."}
+    {"ok": false, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "III's arming authority has not reported ..."}
 
-While a PX4 log downloads, ``boot``, ``start``, ``restart``, ``shutdown`` and
-``kill_session`` are refused::
+While a PX4 log downloads, ``restart``, ``shutdown``, ``kill_session``,
+``service_stop`` and ``service_restart`` are refused (they could stop the
+arming authority or the DDS agent)::
 
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS",
      "error": "PX4 log still downloading: <file>, 40 % of 16.0 MB, about 42 s left; ...",
@@ -44,6 +46,12 @@ or running and III's flight stack is stopped::
 "px4_reboot_status"}`` follows the reboot (``px4_reboot`` in the
 ``flight_data`` status too); ``boot``, ``start`` and ``restart`` are refused
 while it runs (``PX4_REBOOT_IN_PROGRESS``).
+
+The daemon holds arming at III's arming authority (``arming_holds``,
+docs/runtime-launch-and-node-graph.md "Arming authority") while a lifecycle
+command runs (``system_daemon/lifecycle``), a PX4 log downloads and the flight
+controller reboots; ``arming`` in the ``status`` reply is the authority's
+PX4 registration and active holds.
 
 It also owns live visualization (``visualization.controller``,
 docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
@@ -69,6 +77,7 @@ import sys
 from threading import Event, Lock, Thread
 import traceback
 
+from .arming_holds import ArmingHolds
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
 from .flight_data.controller import FlightDataController
@@ -191,6 +200,8 @@ VIZ_COMMANDS = ("viz_start", "viz_stop", "viz_status")
 LIFECYCLE_COMMANDS = (
     "boot", "start", "stop", "restart", "shutdown", "service_start", "service_stop", "service_restart",
 )
+# The daemon's arming hold while a lifecycle command runs.
+LIFECYCLE_HOLD = "lifecycle"
 
 
 def _running_entities(manager) -> list[str]:
@@ -287,9 +298,15 @@ class _QueuedRequest:
 
 
 class _DaemonRuntime:
-    def __init__(self, manager: SystemManager, flight_data: FlightDataController | None = None):
+    def __init__(
+        self,
+        manager: SystemManager,
+        flight_data: FlightDataController | None = None,
+        arming_holds: ArmingHolds | None = None,
+    ):
         self.manager = manager
         self.flight_data = flight_data
+        self.arming_holds = arming_holds
         self.visualization = None
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
@@ -327,12 +344,16 @@ class _DaemonRuntime:
                 except Empty:
                     break
 
+                command = queued.request.get("command")
+                holding = self._hold_for(command)
                 try:
                     queued.response = await _handle_request(
-                        self.manager, queued.request, self.flight_data, visualization=self.visualization
+                        self.manager, queued.request, self.flight_data, visualization=self.visualization,
+                        arming_holds=self.arming_holds,
                     )
                 finally:
-                    command = queued.request.get("command")
+                    if holding:
+                        self._release_hold()
                     if command in LIFECYCLE_COMMANDS:
                         with self.lifecycle_lock:
                             if command in self._lifecycle:
@@ -345,6 +366,24 @@ class _DaemonRuntime:
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def _hold_for(self, command) -> bool:
+        """Hold arming while a lifecycle command runs (best effort, never waits)."""
+        holds = self.arming_holds
+        if holds is None or command not in LIFECYCLE_COMMANDS:
+            return False
+        try:
+            holds.hold(LIFECYCLE_HOLD, f"III system {str(command).replace('_', ' ')} running")
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_daemon] holding arming for {command} failed: {exc}", flush=True)
+            return False
+        return True
+
+    def _release_hold(self) -> None:
+        try:
+            self.arming_holds.release(LIFECYCLE_HOLD)
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_daemon] releasing the lifecycle arming hold failed: {exc}", flush=True)
 
 
 async def _maybe_await(result):
@@ -361,7 +400,18 @@ def _reason(request: dict) -> str | None:
     return None
 
 
-async def _handle_request(manager: SystemManager, request: dict, flight_data=None, *, visualization=None) -> dict:
+def _arming_status(arming_holds) -> dict:
+    if arming_holds is None:
+        return {"client_running": False, "detail": "the daemon has no arming hold client"}
+    try:
+        return arming_holds.status()
+    except Exception as exc:  # never fail the status
+        return {"client_running": False, "detail": f"arming status failed: {exc}"}
+
+
+async def _handle_request(
+    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None
+) -> dict:
     command = request["command"]
     refusal = _gate(flight_data, command)
     if refusal is not None:
@@ -421,6 +471,7 @@ async def _handle_request(manager: SystemManager, request: dict, flight_data=Non
             status = await asyncio.to_thread(manager.status)
             status["flight_data"] = _flight_data_status(flight_data)
             status["visualization"] = _visualization_status(visualization)
+            status["arming"] = _arming_status(arming_holds)
             return {"ok": True, "result": status}
         if command == "flight_data_status":
             return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
@@ -479,10 +530,17 @@ def serve(socket_path: Path) -> None:
             socket_path.unlink()
 
         manager = SystemManager()
-        runtime = _DaemonRuntime(manager)
+        arming_holds = None
+        try:
+            # After the manager: its ROS context is up.
+            arming_holds = ArmingHolds()
+            arming_holds.start()
+        except Exception:  # arming holds never keep the daemon from serving
+            traceback.print_exc()
+        runtime = _DaemonRuntime(manager, arming_holds=arming_holds)
         flight_data = None
         try:
-            flight_data = FlightDataController()
+            flight_data = FlightDataController(arming_holds=arming_holds)
             manager.set_flight_data(flight_data)
             runtime.flight_data = flight_data
             flight_data.start()
@@ -529,6 +587,8 @@ def serve(socket_path: Path) -> None:
             if flight_data is not None:
                 # Its ROS node goes before rclpy shuts down with the manager.
                 flight_data.stop_inputs()
+            if arming_holds is not None:
+                arming_holds.stop()
             manager.close()
             if flight_data is not None:
                 # The open flight ends with the daemon (a crash leaves it to

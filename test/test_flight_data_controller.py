@@ -640,11 +640,14 @@ def test_commands_are_refused_while_a_px4_log_downloads(tmp_path):
         progress=0.4, size_bytes=16_000_000, eta_seconds=42.0,
     )
 
-    refusal = harness.controller.command_gate("boot")
+    refusal = harness.controller.command_gate("shutdown")
     assert refusal["ok"] is False and refusal["code"] == PX4_LOG_DOWNLOAD_IN_PROGRESS
     assert "2026-12-02_14-03-01Z.ulg, 40 % of 16.0 MB, about 42 s left" in refusal["error"]
     assert refusal["px4_log"]["blocking"] is True
-    assert harness.controller.command_gate("stop") is None
+    # The arming authority and the DDS agent are boot-level: a start or a stop
+    # of the stack touches neither, so neither waits for the download.
+    for command in ("stop", "start", "boot"):
+        assert harness.controller.command_gate(command) is None, command
 
     class Manager:
         calls = []
@@ -654,12 +657,10 @@ def test_commands_are_refused_while_a_px4_log_downloads(tmp_path):
             return {"booted": True}
 
     manager = Manager()
-    for command in ("boot", "start", "restart", "shutdown", "kill_session"):
+    for command in ("restart", "shutdown", "kill_session", "service_stop", "service_restart"):
         response = asyncio.run(_handle_request(manager, {"command": command, "profile": "real"}, harness.controller))
         assert response["code"] == PX4_LOG_DOWNLOAD_IN_PROGRESS, command
     assert manager.calls == []
-
-    harness.downloader.state.update(blocking=False, state="idle")
     response = asyncio.run(_handle_request(manager, {"command": "boot", "profile": "real"}, harness.controller))
     assert response == {"ok": True, "result": {"booted": True}}
 

@@ -122,7 +122,7 @@ class _FlightData:
 
     def command_gate(self, command):
         self.gated.append(command)
-        if self.blocking and command in ("boot", "start", "restart", "shutdown", "kill_session"):
+        if self.blocking and command in ("restart", "shutdown", "kill_session", "service_stop", "service_restart"):
             return {"ok": False, "code": "PX4_LOG_DOWNLOAD_IN_PROGRESS", "error": "PX4 log still downloading", "px4_log": {}}
         return None
 
@@ -137,6 +137,8 @@ def test_daemon_reports_flight_data_in_status_and_on_its_own():
         "flight_data": {"root": "/x", "profile": "sim", "flight": None},
         # Live visualization (iii viz) is reported beside it; off without the module.
         "visualization": {"forwarding": False, "available": False},
+        # III's arming authority (registration and holds); no client here.
+        "arming": {"client_running": False, "detail": "the daemon has no arming hold client"},
     }
     response = asyncio.run(_handle_request(manager, {"command": "flight_data_status"}, flight_data))
     assert response == {"ok": True, "result": {"flight_data": flight_data.status()}}
@@ -150,7 +152,7 @@ def test_daemon_refuses_gated_commands_while_the_newest_px4_log_downloads():
     manager = _FakeManager()
     flight_data = _FlightData(blocking=True)
 
-    response = asyncio.run(_handle_request(manager, {"command": "boot", "profile": "sim"}, flight_data))
+    response = asyncio.run(_handle_request(manager, {"command": "shutdown", "select_nodes": [], "include_dependencies": False}, flight_data))
     assert response["ok"] is False and response["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
     assert _kill_session(flight_data)["code"] == "PX4_LOG_DOWNLOAD_IN_PROGRESS"
     # Stops are never refused.
@@ -186,3 +188,55 @@ def test_daemon_answers_a_px4_log_download_request_at_once():
     named = asyncio.run(_handle_request(_FakeManager(), {"command": "flight_data_px4_download",
                                                          "px4_logs": [{"kind": "latest"}]}, _FlightData()))
     assert named == {"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "boot and start III"}
+
+
+class _FakeHolds:
+    def __init__(self):
+        self.calls = []
+
+    def hold(self, name, reason):
+        self.calls.append(("hold", name, reason))
+
+    def release(self, name):
+        self.calls.append(("release", name))
+
+    def status(self):
+        return {"client_running": True, "detail": "registered with PX4", "authority": {"holds": []}}
+
+
+def test_a_lifecycle_command_holds_arming_while_it_runs():
+    from iii_drone_supervision.system_daemon import _DaemonRuntime
+
+    holds = _FakeHolds()
+    seen = []
+
+    class Manager(_FakeManager):
+        def start(self, **kwargs):
+            seen.append(list(holds.calls))
+            return kwargs
+
+    runtime = _DaemonRuntime(Manager(), arming_holds=holds)
+
+    async def run():
+        task = asyncio.create_task(runtime.run())
+        response = await asyncio.to_thread(
+            runtime.dispatch,
+            {"command": "start", "activate": True, "select_nodes": [], "include_dependencies": True},
+        )
+        ping = await asyncio.to_thread(runtime.dispatch, {"command": "ping"})
+        runtime.stop()
+        await task
+        return response, ping
+
+    response, ping = asyncio.run(run())
+    assert response["ok"] and ping["ok"]
+    # Held while start ran, released after; a query holds nothing.
+    assert seen == [[("hold", "lifecycle", "III system start running")]]
+    assert holds.calls == [("hold", "lifecycle", "III system start running"), ("release", "lifecycle")]
+
+
+def test_the_status_carries_the_arming_authority():
+    status = asyncio.run(_handle_request(_FakeManager(), {"command": "status"}, arming_holds=_FakeHolds()))
+    assert status["result"]["arming"]["detail"] == "registered with PX4"
+    status = asyncio.run(_handle_request(_FakeManager(), {"command": "status"}))
+    assert status["result"]["arming"]["client_running"] is False

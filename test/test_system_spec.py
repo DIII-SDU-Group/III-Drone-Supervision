@@ -247,6 +247,7 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
     }.isdisjoint(profile.entity_map())
     assert [service.service_id for service in profile.services] == [
         "micro_ros_agent",
+        "arming_authority",
         "opti_track_pose_relay",
     ]
     assert profile.entity_map()["tf"].managed_node.node_name == "tf_real_launch_manager"
@@ -323,7 +324,7 @@ def test_cable_profile_graphs_are_unchanged_by_the_opti_track_graph(profile_name
         "mission_executor": {"micro_ros_agent": "ready"},
         "custom_operation": {"micro_ros_agent": "ready"},
     }
-    assert [service.service_id for service in profile.services] == ["micro_ros_agent"]
+    assert [service.service_id for service in profile.services] == ["micro_ros_agent", "arming_authority"]
 
 
 @pytest.mark.parametrize("profile_name", _PROFILES)
@@ -552,8 +553,8 @@ def test_tmux_spec_only_references_entities_from_the_profile():
 @pytest.mark.parametrize(
     ("profile_name", "services"),
     [
-        ("opti_track", ["micro_ros_agent", "opti_track_pose_relay"]),
-        ("real", ["micro_ros_agent"]),
+        ("opti_track", ["micro_ros_agent", "arming_authority", "opti_track_pose_relay"]),
+        ("real", ["micro_ros_agent", "arming_authority"]),
     ],
 )
 def test_tmux_services_window_follows_the_profile_services(profile_name, services):
@@ -716,3 +717,26 @@ def test_node_management_config_is_always_the_installed_copy(tmp_path, monkeypat
     assert system_spec_module.resolve_node_management_config("cable_camera.yaml") == (
         "/install/share/iii_drone_supervision/node_management_config/cable_camera.yaml"
     )
+
+
+@pytest.mark.parametrize("profile_name", _PROFILES)
+def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_name, monkeypatch):
+    """One agent per profile, up from boot (HIL keeps its SITL port 8890)."""
+    monkeypatch.delenv("III_MICRO_ROS_AGENT_COMMAND", raising=False)
+    monkeypatch.delenv("III_MICRO_ROS_AGENT_UDP_PORT", raising=False)
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
+    profile = get_system_profile(profile_name)
+    agents = [service for service in profile.services if "MicroXRCEAgent" in service.command(profile_name)
+              or service.service_id == "micro_ros_agent"]
+    assert [agent.service_id for agent in agents] == ["micro_ros_agent"]
+    assert {service.service_id for service in profile.boot_services()} == {"micro_ros_agent", "arming_authority"}
+    authority = profile.service_map()["arming_authority"]
+    assert authority.command(profile_name).startswith("/opt/iii_drone_mission/lib/iii_drone_mission/arming_authority")
+    assert authority.readiness_topics[0].topic == "/arming_authority/status"
+    assert authority.health_restart_after_sec and authority.restart_on_exit
+    assert profile.service_map()["micro_ros_agent"].health_restart_after_sec is None
+    port = "8890" if profile_name == "hil" else "8888"
+    assert profile.service_map()["micro_ros_agent"].command(profile_name).endswith(f"udp4 -p {port}")
+    for service in profile.services:
+        if service.service_id == "opti_track_pose_relay":
+            assert service.scope == "start"

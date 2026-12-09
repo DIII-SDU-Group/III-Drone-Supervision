@@ -1,0 +1,419 @@
+"""The system daemon's holds at III's arming authority.
+
+III has one arming authority (``arming_authority`` in III-Drone-Mission, a
+boot service of the system daemon; docs/runtime-launch-and-node-graph.md,
+"Arming authority"). It registers one PX4 external arming check and has PX4
+deny arming while any hold is active. Owners place a hold with
+``/arming_authority/hold`` (``iii_drone_interfaces/srv/SetArmingHold``) and
+keep it by holding again before its ttl ends; the authority lists the active
+holds and its PX4 registration on ``/arming_authority/status``
+(``ArmingAuthorityStatus``, reliable, transient local, about once a second).
+
+``ArmingHolds`` is the daemon's client: ``hold(name, reason)`` and
+``release(name)`` change the daemon's wanted holds (owner
+``system_daemon/<name>``) and never wait; its own thread sends them at once
+and refreshes every ``REFRESH_S`` (ttl ``DEFAULT_TTL_S``), and sends a hold
+again at once when the authority's status lacks it (an authority restart).
+``authority()`` is the authority's last status as received
+(``AuthorityStatus``, with its monotonic receipt time); ``status()`` is the
+``arming`` object of the daemon's status reply (``iii system status``).
+
+The node is never added to the daemon's executor: the thread spins a private
+executor, as ``flight_data.ros_inputs`` does. Without ``rclpy`` or the
+interfaces nothing is held and ``status()`` says why; it never raises into
+the daemon.
+
+``HoldBook`` is the pure part (wanted holds, what to send when), tested
+without ROS.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import threading
+import time
+from typing import Any, Callable
+
+HOLD_SERVICE = "/arming_authority/hold"
+STATUS_TOPIC = "/arming_authority/status"
+OWNER_PREFIX = "system_daemon"
+# A dead daemon blocks arming for at most this long.
+DEFAULT_TTL_S = 10.0
+REFRESH_S = 3.0
+# The authority publishes its status about once a second.
+STATUS_STALE_S = 3.5
+POLL_S = 0.1
+# A request the authority never answered is forgotten after this long.
+REQUEST_TIMEOUT_S = 5.0
+
+OP_HOLD = 0
+OP_RELEASE = 1
+
+
+@dataclass(frozen=True)
+class HeldEntry:
+    owner: str
+    reason: str
+    age_s: float
+    ttl_s: float
+    expires_in_s: float
+    reported_to_px4: bool
+
+    def as_dict(self) -> dict:
+        return {
+            "owner": self.owner,
+            "reason": self.reason,
+            "age_s": round(self.age_s, 1),
+            "ttl_s": round(self.ttl_s, 1),
+            "expires_in_s": round(self.expires_in_s, 1),
+            "reported_to_px4": self.reported_to_px4,
+        }
+
+
+@dataclass(frozen=True)
+class AuthorityStatus:
+    """The authority's status message and when (monotonic) it arrived."""
+
+    received_at: float
+    px4_registered: bool = False
+    px4_detail: str = ""
+    last_px4_request_age_s: float = -1.0
+    px4_requests: int = 0
+    arming_denied: bool = False
+    max_ttl_s: float = 0.0
+    holds: tuple[HeldEntry, ...] = field(default_factory=tuple)
+
+    @classmethod
+    def from_message(cls, message: Any, received_at: float) -> "AuthorityStatus":
+        return cls(
+            received_at=received_at,
+            px4_registered=bool(message.px4_registered),
+            px4_detail=str(message.px4_detail),
+            last_px4_request_age_s=float(message.last_px4_request_age_s),
+            px4_requests=int(message.px4_requests),
+            arming_denied=bool(message.arming_denied),
+            max_ttl_s=float(message.max_ttl_s),
+            holds=tuple(
+                HeldEntry(
+                    owner=str(hold.owner),
+                    reason=str(hold.reason),
+                    age_s=float(hold.age_s),
+                    ttl_s=float(hold.ttl_s),
+                    expires_in_s=float(hold.expires_in_s),
+                    reported_to_px4=bool(hold.reported_to_px4),
+                )
+                for hold in message.holds
+            ),
+        )
+
+    def hold(self, owner: str) -> HeldEntry | None:
+        return next((entry for entry in self.holds if entry.owner == owner), None)
+
+    def as_dict(self, now: float) -> dict:
+        return {
+            "status_age_s": round(now - self.received_at, 1),
+            "px4_registered": self.px4_registered,
+            "px4_detail": self.px4_detail,
+            "last_px4_request_age_s": (
+                None if self.last_px4_request_age_s < 0 else round(self.last_px4_request_age_s, 1)
+            ),
+            "px4_requests": self.px4_requests,
+            "arming_denied": self.arming_denied,
+            "max_ttl_s": self.max_ttl_s,
+            "holds": [entry.as_dict() for entry in self.holds],
+        }
+
+
+@dataclass
+class _Wanted:
+    reason: str
+    ttl_s: float
+    # Monotonic time it was last sent (None: send now).
+    sent_at: float | None = None
+
+
+class HoldBook:
+    """The wanted holds and what to send when; no ROS. Thread safe."""
+
+    def __init__(
+        self,
+        *,
+        prefix: str = OWNER_PREFIX,
+        refresh_s: float = REFRESH_S,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self._prefix = prefix
+        self._refresh = refresh_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._wanted: dict[str, _Wanted] = {}
+        self._releases: list[str] = []
+        self._authority: AuthorityStatus | None = None
+
+    def owner(self, name: str) -> str:
+        return f"{self._prefix}/{name}"
+
+    def hold(self, name: str, reason: str, ttl_s: float = DEFAULT_TTL_S) -> None:
+        owner = self.owner(name)
+        with self._lock:
+            wanted = self._wanted.get(owner)
+            if wanted is None or wanted.reason != reason or wanted.ttl_s != ttl_s:
+                self._wanted[owner] = _Wanted(reason=reason, ttl_s=ttl_s)
+            if owner in self._releases:
+                self._releases.remove(owner)
+
+    def release(self, name: str) -> bool:
+        owner = self.owner(name)
+        with self._lock:
+            held = self._wanted.pop(owner, None) is not None
+            if held and owner not in self._releases:
+                self._releases.append(owner)
+            return held
+
+    def wanted(self) -> dict[str, str]:
+        with self._lock:
+            return {owner: wanted.reason for owner, wanted in self._wanted.items()}
+
+    def note_status(self, status: AuthorityStatus) -> None:
+        """A status of the authority: a wanted hold it lacks is sent again at once."""
+        with self._lock:
+            self._authority = status
+            for owner, wanted in self._wanted.items():
+                # Sent before this status was published (about 1 s ago at most)
+                # and still missing: the authority lost it (it restarted).
+                if (wanted.sent_at is not None and status.received_at - wanted.sent_at > 1.5
+                        and status.hold(owner) is None):
+                    wanted.sent_at = None
+
+    def authority(self) -> AuthorityStatus | None:
+        with self._lock:
+            return self._authority
+
+    def due(self, now: float | None = None) -> list[tuple[int, str, str, float]]:
+        """The requests to send now: (op, owner, reason, ttl_s); marked as sent."""
+        now = self._clock() if now is None else now
+        requests: list[tuple[int, str, str, float]] = []
+        with self._lock:
+            for owner in self._releases:
+                requests.append((OP_RELEASE, owner, "", 0.0))
+            self._releases = []
+            for owner, wanted in self._wanted.items():
+                if wanted.sent_at is None or now - wanted.sent_at >= self._refresh:
+                    wanted.sent_at = now
+                    requests.append((OP_HOLD, owner, wanted.reason, wanted.ttl_s))
+        return requests
+
+    def unsent(self, requests: list[tuple[int, str, str, float]]) -> None:
+        """These could not be sent (no authority): send them again at the next chance."""
+        with self._lock:
+            for op, owner, _reason, _ttl in requests:
+                if op == OP_RELEASE:
+                    if owner not in self._releases and owner not in self._wanted:
+                        self._releases.append(owner)
+                elif owner in self._wanted:
+                    self._wanted[owner].sent_at = None
+
+
+class ArmingHolds:
+    """The daemon's holds at the arming authority, over ROS on its own thread."""
+
+    def __init__(
+        self,
+        *,
+        prefix: str = OWNER_PREFIX,
+        node_name: str = "arming_holds",
+        refresh_s: float = REFRESH_S,
+        poll_s: float = POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+        hold_service: str = HOLD_SERVICE,
+        status_topic: str = STATUS_TOPIC,
+    ):
+        self.book = HoldBook(prefix=prefix, refresh_s=refresh_s, clock=clock)
+        self._clock = clock
+        self._poll = poll_s
+        self._node_name = node_name
+        self._hold_service = hold_service
+        self._status_topic = status_topic
+        self._node: Any = None
+        self._executor: Any = None
+        self._client: Any = None
+        self._request_type: Any = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._pending: list[tuple[Any, float, tuple[int, str, str, float]]] = []
+        self._error: str | None = None
+        self._last_refusal: str | None = None
+
+    # -- the wanted holds ----------------------------------------------------------
+
+    def owner(self, name: str) -> str:
+        return self.book.owner(name)
+
+    def hold(self, name: str, reason: str, ttl_s: float = DEFAULT_TTL_S) -> None:
+        """Hold arming for ``name`` with ``reason`` (sent at once, refreshed until released)."""
+        self.book.hold(name, reason, ttl_s)
+        self._wake.set()
+
+    def release(self, name: str) -> None:
+        if self.book.release(name):
+            self._wake.set()
+
+    def authority(self) -> AuthorityStatus | None:
+        """The authority's last status (None: none received while this daemon runs)."""
+        return self.book.authority()
+
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def status(self) -> dict:
+        """The daemon status reply's ``arming`` object."""
+        now = self._clock()
+        authority = self.authority()
+        result: dict[str, Any] = {
+            "client_running": self.running(),
+            "client_error": self._error,
+            "daemon_holds": self.book.wanted(),
+            "last_refusal": self._last_refusal,
+        }
+        if authority is None:
+            result["authority"] = None
+            result["detail"] = "no status from III's arming authority (it runs while III is booted)"
+        else:
+            result["authority"] = authority.as_dict(now)
+            age = now - authority.received_at
+            if age > STATUS_STALE_S:
+                result["detail"] = f"III's arming authority has not reported for {age:.0f} s"
+            elif authority.px4_registered:
+                result["detail"] = "registered with PX4"
+            else:
+                result["detail"] = f"not registered with PX4: {authority.px4_detail}"
+        return result
+
+    # -- lifecycle ---------------------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        try:
+            self._create_node()
+        except Exception as exc:  # no rclpy, no interfaces, no context
+            self._error = f"arming holds unavailable: {exc}"
+            self._destroy_node()
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="arming-holds", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        self._thread = None
+        self._destroy_node()
+
+    def _create_node(self) -> None:
+        import rclpy
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from iii_drone_interfaces.msg import ArmingAuthorityStatus
+        from iii_drone_interfaces.srv import SetArmingHold
+
+        if not rclpy.ok():
+            rclpy.init(args=["--ros-args", "--disable-external-lib-logs"])
+        node = rclpy.create_node(self._node_name, namespace="/supervision")
+        self._node = node
+        self._request_type = SetArmingHold.Request
+        self._client = node.create_client(SetArmingHold, self._hold_service)
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        node.create_subscription(
+            ArmingAuthorityStatus,
+            self._status_topic,
+            lambda msg: self.book.note_status(AuthorityStatus.from_message(msg, self._clock())),
+            qos,
+        )
+        executor = SingleThreadedExecutor(context=node.context)
+        executor.add_node(node)
+        self._executor = executor
+
+    def _destroy_node(self) -> None:
+        executor, node = self._executor, self._node
+        self._executor = None
+        self._node = None
+        self._client = None
+        if executor is not None:
+            try:
+                executor.shutdown(timeout_sec=0.5)
+            except Exception:
+                pass
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+
+    # -- the thread ---------------------------------------------------------------------
+
+    def _send(self) -> None:
+        client = self._client
+        if client is None:
+            return
+        requests = self.book.due()
+        if not requests:
+            return
+        if not client.service_is_ready():
+            self.book.unsent(requests)
+            return
+        for request_tuple in requests:
+            op, owner, reason, ttl_s = request_tuple
+            request = self._request_type()
+            request.op = op
+            request.owner = owner
+            request.reason = reason
+            request.ttl_s = float(ttl_s)
+            self._pending.append((client.call_async(request), self._clock(), request_tuple))
+
+    def _collect(self) -> None:
+        now = self._clock()
+        still: list[tuple[Any, float, tuple[int, str, str, float]]] = []
+        for future, sent_at, request_tuple in self._pending:
+            if future.done():
+                try:
+                    response = future.result()
+                except Exception as exc:
+                    response = None
+                    self._last_refusal = f"{request_tuple[1]}: {exc}"
+                if response is not None and not response.accepted:
+                    self._last_refusal = f"{request_tuple[1]}: {response.message}"
+                    print(f"[arming_holds] the arming authority refused {request_tuple[1]}: {response.message}",
+                          flush=True)
+            elif now - sent_at > REQUEST_TIMEOUT_S:
+                # Lost (the authority went away): sent again at the next chance.
+                self.book.unsent([request_tuple])
+            else:
+                still.append((future, sent_at, request_tuple))
+        self._pending = still
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            executor = self._executor
+            if executor is None:
+                return
+            try:
+                self._send()
+                executor.spin_once(timeout_sec=0.0)
+                for _ in range(4):
+                    executor.spin_once(timeout_sec=0.0)
+                self._collect()
+            except Exception as exc:  # the context shut down under us
+                self._error = f"arming holds stopped: {exc}"
+                return
+            self._wake.wait(self._poll)
+            self._wake.clear()

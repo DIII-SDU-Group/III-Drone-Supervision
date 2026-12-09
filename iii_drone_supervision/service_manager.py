@@ -393,6 +393,10 @@ class ServiceReadinessMonitor:
 
 LogWriter = Callable[[str | bytes], None]
 
+# A process that exits within this long after its start counts as a quick
+# exit: its next automatic restart waits twice as long (bounded).
+QUICK_EXIT_SECONDS = 30.0
+
 
 def directory_log_writer(log_dir: Path) -> tuple[LogWriter, str]:
     """A writer appending to ``<log_dir>/output.log`` (bounded), and that path."""
@@ -428,8 +432,12 @@ class ServiceProcess:
         log: LogWriter | Path,
         *,
         environment: dict[str, str] | None = None,
+        on_event: Callable[[str, dict], None] | None = None,
     ):
         self.spec = spec
+        # ``node_started``/``node_stopped`` with a reason, for the open
+        # flight's timeline: exits and automatic restarts.
+        self._on_event = on_event
         self.profile_name = profile_name
         self._node = node
         if callable(log):
@@ -450,7 +458,27 @@ class ServiceProcess:
         self._stop_requested = False
         self._watcher_thread: Thread | None = None
         self._output_thread: Thread | None = None
+        # Automatic restarts: quick exits in a row back off (bounded).
+        self._started_at: float | None = None
+        self._quick_exits = 0
+        self._restart_count = 0
+        self._next_restart_in: float | None = None
+        self._unhealthy_since: float | None = None
+        self._health_thread: Thread | None = None
         self._write_prepared_log()
+
+    def _event(self, name: str, **fields) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(name, {"node": self.spec.service_id, **fields})
+        except Exception:
+            pass
+
+    def restart_delay(self) -> float:
+        """The delay before the next automatic restart: doubles per quick exit, bounded."""
+        delay = self.spec.restart_delay_sec * (2 ** max(0, self._quick_exits - 1))
+        return min(delay, max(self.spec.restart_delay_sec, self.spec.restart_backoff_max_sec))
 
     def _write(self, text: str | bytes) -> None:
         try:
@@ -551,6 +579,9 @@ class ServiceProcess:
 
             self._process = process
             self._start_count += 1
+            self._started_at = time.monotonic()
+            self._unhealthy_since = None
+            self._next_restart_in = None
             header = self._run_separator(
                 "START",
                 service_id=self.spec.service_id,
@@ -572,6 +603,11 @@ class ServiceProcess:
             )
             self._output_thread.start()
             self._watcher_thread.start()
+            if self.spec.health_restart_after_sec and (
+                self._health_thread is None or not self._health_thread.is_alive()
+            ):
+                self._health_thread = Thread(target=self._watch_health, daemon=True)
+                self._health_thread.start()
 
             return {"success": True, "already_running": False, "pid": process.pid}
 
@@ -584,13 +620,19 @@ class ServiceProcess:
     def _watch_process(self, process: subprocess.Popen, generation: int) -> None:
         returncode = process.wait()
         restart = False
+        delay = self.spec.restart_delay_sec
         with self._lock:
             current = self._process is process and self._generation == generation
+            unexpected = current and not self._stop_requested
             if current:
                 self._exit_count += 1
                 self._last_returncode = returncode
                 self._process = None
                 restart = self.spec.restart_on_exit and not self._stop_requested
+                ran = time.monotonic() - (self._started_at or time.monotonic())
+                self._quick_exits = self._quick_exits + 1 if ran < QUICK_EXIT_SECONDS else 1
+                delay = self.restart_delay()
+                self._next_restart_in = delay if restart else None
 
         footer = self._run_separator(
             "END",
@@ -600,13 +642,66 @@ class ServiceProcess:
             returncode=returncode,
         )
         self._write(footer)
+        if unexpected:
+            self._event("node_stopped", reason=f"process exited (return code {returncode})")
 
         if restart and rclpy.ok():
-            time.sleep(self.spec.restart_delay_sec)
+            self._write(
+                f"[system_manager] {self.spec.service_id} exited unexpectedly (return code {returncode}); "
+                f"restarting in {delay:.1f} s (exit {self._quick_exits} in a row within "
+                f"{QUICK_EXIT_SECONDS:.0f} s of its start; the delay doubles up to "
+                f"{self.spec.restart_backoff_max_sec:.0f} s)\n"
+            )
+            time.sleep(delay)
             with self._lock:
                 if self._stop_requested:
                     return
-            self.start()
+            result = self.start()
+            if result.get("success") and not result.get("already_running"):
+                with self._lock:
+                    self._restart_count += 1
+                self._event("node_started", reason=f"restarted automatically after {delay:.1f} s",
+                            pid=result.get("pid"))
+
+    def _watch_health(self) -> None:
+        """Restart a running process whose heartbeat stays away (a hung process)."""
+        limit = float(self.spec.health_restart_after_sec or 0.0)
+        while rclpy.ok():
+            time.sleep(1.0)
+            with self._lock:
+                if self._stop_requested:
+                    return
+                process = self._process
+                started_at = self._started_at or time.monotonic()
+            if process is None or process.poll() is not None:
+                continue
+            ready, reason = self._monitor.readiness()
+            now = time.monotonic()
+            if ready:
+                self._unhealthy_since = None
+                continue
+            since = self._unhealthy_since or started_at
+            self._unhealthy_since = since
+            if now - since < limit:
+                continue
+            self._write(
+                f"[system_manager] {self.spec.service_id} runs but its heartbeat is missing for "
+                f"{now - since:.0f} s ({reason}); restarting it\n"
+            )
+            self._event("node_stopped", reason=f"heartbeat missing for {now - since:.0f} s ({reason})")
+            with self._lock:
+                self._quick_exits += 1
+                delay = self.restart_delay()
+            self.stop()
+            time.sleep(delay)
+            with self._lock:
+                self._stop_requested = False
+            result = self.start()
+            if result.get("success"):
+                with self._lock:
+                    self._restart_count += 1
+                    self._stop_requested = False
+                self._event("node_started", reason="restarted after a missing heartbeat", pid=result.get("pid"))
 
     def stop(self) -> dict:
         with self._lock:
@@ -660,6 +755,15 @@ class ServiceProcess:
             time.sleep(0.2)
         snapshot = self.snapshot()
         return snapshot.ready, snapshot.ready_reason or last_reason
+
+    def restart_state(self) -> dict:
+        """Automatic restarts so far and the backoff (for the status)."""
+        with self._lock:
+            return {
+                "restarts": self._restart_count,
+                "quick_exits": self._quick_exits,
+                "next_restart_in_s": self._next_restart_in,
+            }
 
     def snapshot(self) -> ServiceRuntimeSnapshot:
         with self._lock:

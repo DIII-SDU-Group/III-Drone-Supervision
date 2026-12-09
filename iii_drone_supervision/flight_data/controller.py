@@ -19,27 +19,29 @@ system daemon:
   (``Px4LogDownloader``) for the daemon's whole life. PX4 logs are downloaded
   only on request (``request_px4_download``, ``iii flight-data pull``):
   refused unless the aircraft is disarmed and landed, the onboard clock is
-  trusted and III's PX4 arming check confirms it refuses arming
-  (``DownloadArmingLock``); arming cancels a download all the same. The
-  request may also name PX4 logs (``px4_logs``: latest, latest-flown, an id,
-  a time), also logs of no flight (``<profile>/px4-only``), or only list
-  PX4's logs (``list_logs``, ``iii flight-data px4-logs``). Without III
-  booted and started the system daemon still runs and lists PX4's logs, but
-  III's arming check (in the mission executor) does not answer PX4, so every
-  download is refused at once with how to proceed;
+  trusted and III's arming authority confirms PX4 denies arming for the
+  download's hold (``DownloadArmingLock`` over the daemon's ``ArmingHolds``);
+  arming cancels a download all the same. The request may also name PX4 logs
+  (``px4_logs``: latest, latest-flown, an id, a time), also logs of no flight
+  (``<profile>/px4-only``), or only list PX4's logs (``list_logs``, ``iii
+  flight-data px4-logs``). Without III booted the system daemon still runs
+  and lists PX4's logs, but the arming authority (a boot service) does not
+  run, so every download is refused at once with how to proceed;
 - refusals (``command_gate``): while a PX4 log downloads (or PX4 still sends
-  a cancelled one), ``boot``, ``start``, ``restart``, ``shutdown`` and
-  ``kill_session`` are refused (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they would
-  stop the arming check that keeps the aircraft on the ground meanwhile;
-  while the flight controller reboots, ``boot``, ``start`` and ``restart``
-  are refused (``PX4_REBOOT_IN_PROGRESS``);
+  a cancelled one), ``restart``, ``shutdown``, ``kill_session``,
+  ``service_stop`` and ``service_restart`` are refused
+  (``PX4_LOG_DOWNLOAD_IN_PROGRESS``): they could stop the arming authority or
+  the DDS agent that keep the aircraft on the ground meanwhile (``start`` and
+  ``stop`` touch neither); while the flight controller reboots, ``boot``,
+  ``start`` and ``restart`` are refused (``PX4_REBOOT_IN_PROGRESS``);
 - the flight controller reboot (``request_px4_reboot``, ``iii px4 reboot``,
   ``px4_reboot.Px4Rebooter``): refused unless PX4 reports disarmed and
   landed, no mission or custom operation is active, no PX4 log downloads, no
   lifecycle command runs and III's flight stack is stopped; sent through the
   PX4 link and followed until PX4's parameters answer again, with
   ``px4_reboot`` events in the open flight, then PX4's logs listed (unless
-  the listing when the link returned succeeded) and a clock check;
+  the listing when the link returned succeeded) and a clock check. While it
+  runs the daemon holds arming (``system_daemon/px4_reboot``);
 - the onboard clock: a flight opened while chrony has not synchronized the
   clock (no RTC on the Pi: after a power cycle the clock is stale until NTP)
   is marked ``clock_synchronized: false`` with its ``clock_reference`` (the
@@ -101,8 +103,13 @@ from ..log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes
 
 PX4_LOG_DOWNLOAD_IN_PROGRESS = "PX4_LOG_DOWNLOAD_IN_PROGRESS"
 PX4_LOG_DOWNLOAD_REFUSED = "PX4_LOG_DOWNLOAD_REFUSED"
-# Daemon commands refused while a PX4 log downloads.
-GATED_COMMANDS = ("boot", "start", "restart", "shutdown", "kill_session")
+# Daemon commands refused while a PX4 log downloads: they could stop the
+# arming authority or the DDS agent (boot services) that keep the aircraft on
+# the ground meanwhile. A (cold) restart may shut III down and boot it again.
+GATED_COMMANDS = ("restart", "shutdown", "kill_session", "service_stop", "service_restart")
+# The daemon's arming hold while the flight controller reboots.
+PX4_REBOOT_HOLD = "px4_reboot"
+PX4_REBOOT_HOLD_REASON = "flight controller reboot running"
 
 PROFILE_ENVIRONMENT = "III_SYSTEM_PROFILE"
 
@@ -243,6 +250,7 @@ class FlightDataController:
         clock_state: Callable[[], Any] | None = None,
         boot_id: Callable[[], str] = read_boot_id,
         rebooter_factory: Callable[..., Any] | None = None,
+        arming_holds: Any = None,
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -300,7 +308,10 @@ class FlightDataController:
         self._rebooter: Any = None
 
         self._last_armed: bool | None = None
-        self.arming_lock = DownloadArmingLock(lambda: self._ros_inputs)
+        # The daemon's holds at III's arming authority (arming_holds.ArmingHolds).
+        self._arming_holds = arming_holds
+        self.arming_lock = DownloadArmingLock(lambda: self._arming_holds)
+        self._reboot_held = False
         self._last_error: str | None = None
         self._error_times: dict[str, float] = {}
         self._storage_used: int | None = None
@@ -1174,8 +1185,9 @@ class FlightDataController:
     # -- refusals -----------------------------------------------------------------------
 
     def command_gate(self, command: str) -> dict | None:
-        """A refusal while a PX4 log downloads (III's arming check must keep running)
-        or while the flight controller reboots (no PX4 to start III against)."""
+        """A refusal while a PX4 log downloads (III's arming authority and the DDS
+        agent must keep running) or while the flight controller reboots (no PX4
+        to start III against)."""
         rebooter = self._rebooter
         if command in px4_reboot.GATED_COMMANDS and rebooter is not None and rebooter.active:
             status = rebooter.status()
@@ -1304,6 +1316,7 @@ class FlightDataController:
             return {"ok": False, "code": px4_reboot.PX4_REBOOT_REFUSED, "error": str(exc), **reply}
         print("[flight_data] flight controller reboot requested" + (f" (--force: {', '.join(overridden)})" if overridden else ""),
               flush=True)
+        self._hold_for_reboot(True)
         return {"ok": True, "allowed": True, **reply, "px4_reboot": status}
 
     # -- the tick -----------------------------------------------------------------------
@@ -1316,9 +1329,24 @@ class FlightDataController:
             return Px4Telemetry()
         return link.telemetry()
 
+    def _hold_for_reboot(self, rebooting: bool) -> None:
+        """Hold arming while the flight controller reboots (best effort: PX4 drops
+        every registration as it reboots, and the arming authority registers
+        again with the hold kept once PX4 is back)."""
+        holds = self._arming_holds
+        if holds is None or rebooting == self._reboot_held:
+            return
+        self._reboot_held = rebooting
+        if rebooting:
+            self._guard("holding arming for the reboot", holds.hold, PX4_REBOOT_HOLD, PX4_REBOOT_HOLD_REASON)
+        else:
+            self._guard("releasing the reboot's arming hold", holds.release, PX4_REBOOT_HOLD)
+
     def tick(self) -> None:
         """One step: clock, cut decisions, arming, recorder, node logs."""
         self._follow_clock()
+        rebooter = self._rebooter
+        self._hold_for_reboot(bool(rebooter is not None and getattr(rebooter, "active", False)))
         now = self._now()
         telemetry = self._guard("reading the PX4 link", self._telemetry)
         connected = bool(getattr(telemetry, "connected", False))

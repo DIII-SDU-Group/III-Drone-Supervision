@@ -197,7 +197,54 @@ class SystemManager:
                 profile_name,
                 self._node,
                 lambda text, service_id=service_id: self._write_entity_log(service_id, text),
+                on_event=self._service_event,
             )
+
+    def _service_event(self, name: str, fields: dict) -> None:
+        """A service's exit or automatic restart: the open flight's timeline."""
+        self._flight_event(name, **fields)
+        self.publish_health_status()
+
+    def _boot_service_ids(self) -> set[str]:
+        """The boot-level entities: processes that run whenever III is booted."""
+        return {
+            service_id
+            for service_id, service in getattr(self, "_service_runtimes", {}).items()
+            if getattr(getattr(service, "spec", None), "boot_scoped", False)
+        }
+
+    def _split_selection(self, select_nodes: list[str]) -> tuple[list[str], list[str]]:
+        """(boot-level entities named, the rest): boot-level entities are acted
+        on only when named."""
+        boot = self._boot_service_ids()
+        named = [node for node in select_nodes if node in boot]
+        return named, [node for node in select_nodes if node not in boot]
+
+    def _start_boot_services(self, *, reason: str) -> dict:
+        """Start the boot-level entities that do not run (never waits for readiness)."""
+        results = {}
+        for service_id in sorted(self._boot_service_ids()):
+            service = self._service_runtimes[service_id]
+            result = service.start()
+            results[service_id] = result
+            if result.get("success") and not result.get("already_running"):
+                self._flight_event("node_started", node=service_id, reason=reason)
+            elif not result.get("success"):
+                print(f"[system_manager] boot entity {service_id} did not start: {result.get('error')}", flush=True)
+        return results
+
+    def _act_on_boot_services(self, service_ids: list[str], action: str, *, reason: str) -> dict:
+        """Start, stop or restart boot-level entities named in --select-nodes."""
+        results = {}
+        for service_id in service_ids:
+            service = self._service_runtimes[service_id]
+            result = getattr(service, action)()
+            results[service_id] = result
+            if action in ("stop", "restart") and result.get("success") and not result.get("already_stopped"):
+                self._flight_event("node_stopped", node=service_id, reason=reason)
+            if action in ("start", "restart") and result.get("success") and not result.get("already_running"):
+                self._flight_event("node_started", node=service_id, reason=reason)
+        return results
 
     # -- flight data -------------------------------------------------------------
 
@@ -241,7 +288,11 @@ class SystemManager:
                 if state.alive and state.desired_active:
                     running.add(entity_id)
             services = dict(self._service_runtimes)
+        boot = self._boot_service_ids()
         for service_id, service in services.items():
+            if service_id in boot:
+                # Boot-level: they run while III is booted, not with the stack.
+                continue
             try:
                 if service.alive:
                     running.add(service_id)
@@ -449,12 +500,17 @@ class SystemManager:
             self._reported_drift = set()
             self._booted = True
 
+        # Boot-level entities (the DDS agent, the arming authority) run from
+        # now until the shutdown; start, stop and restart leave them alone.
+        boot_services = self._start_boot_services(reason="system boot")
+
         time.sleep(1.0)
 
         return self._return_with_health({
             "booted": True,
             "profile": self._profile_name,
             "tmux": self.tmux_session_spec(),
+            "boot_entities": boot_services,
             **self._log_location(),
         })
 
@@ -476,6 +532,8 @@ class SystemManager:
                 "last_returncode": snapshot.last_returncode,
                 "reason": snapshot.ready_reason,
                 "command": snapshot.command,
+                "scope": getattr(getattr(service, "spec", None), "scope", "start"),
+                **(service.restart_state() if hasattr(service, "restart_state") else {}),
             }
         return statuses
 
@@ -493,6 +551,9 @@ class SystemManager:
                 required_service_ids.update(dependencies.get(node_id, {}).keys())
         else:
             required_service_ids.update(service.service_id for service in profile.services if service.autostart)
+        # Boot-level entities run from the boot on: a start never starts,
+        # stops or restarts them (it only waits for their readiness).
+        required_service_ids -= self._boot_service_ids()
 
         started = {}
         for service_id in sorted(required_service_ids):
@@ -523,9 +584,21 @@ class SystemManager:
         }
         for service_id in sorted(service_ids):
             service = self._service_runtimes[service_id]
+            boot_level = service_id in self._boot_service_ids()
+            if boot_level and not service.snapshot().alive:
+                # Stopped by hand ('iii system service stop'): nothing to wait for.
+                existing = service_results.get(service_id, {})
+                service_results[service_id] = {
+                    **existing,
+                    "alive": False,
+                    "ready": False,
+                    "reason": f"boot entity {service_id} is not running; start it with "
+                    f"'iii system service start {service_id}'",
+                }
+                continue
             service.wait_ready(service.spec.ready_timeout_sec)
             snapshot = service.snapshot()
-            if snapshot.alive and not snapshot.ready:
+            if snapshot.alive and not snapshot.ready and not boot_level:
                 restart_result = service.restart()
                 service.wait_ready(service.spec.ready_timeout_sec)
                 snapshot = service.snapshot()
@@ -733,8 +806,30 @@ class SystemManager:
         return degraded
 
     def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
+        """Start the stack; boot-level entities only when named in ``select_nodes``."""
         self._ensure_ros_runtime()
         self._require_booted()
+        named_boot, rest = self._split_selection(select_nodes)
+        if not named_boot:
+            return self._start_stack(
+                activate=activate, select_nodes=select_nodes, include_dependencies=include_dependencies
+            )
+        boot_results = self._act_on_boot_services(named_boot, "start", reason="system start (named)")
+        boot_ok = all(item.get("success") for item in boot_results.values())
+        if not rest:
+            return self._return_with_health({
+                "success": boot_ok,
+                "managed_nodes": [],
+                "services": boot_results,
+                "blocked_nodes": {},
+                **({} if boot_ok else {"error": "A named boot entity did not start (see its log)."}),
+            })
+        result = self._start_stack(activate=activate, select_nodes=rest, include_dependencies=include_dependencies)
+        result["services"] = {**(result.get("services") or {}), **boot_results}
+        result["success"] = bool(result.get("success")) and boot_ok
+        return result
+
+    def _start_stack(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         assert self._supervisor is not None
 
         service_results = self._start_profile_services(select_nodes, wait_ready=bool(select_nodes))
@@ -891,6 +986,28 @@ class SystemManager:
         """
         self._ensure_ros_runtime()
         self._require_booted()
+        named_boot, rest = self._split_selection(select_nodes)
+        if not named_boot:
+            return self._stop_stack(
+                cleanup=cleanup, select_nodes=select_nodes, include_dependencies=include_dependencies, reason=reason
+            )
+        boot_results = self._act_on_boot_services(named_boot, "stop", reason=reason or "system stop (named)")
+        if not rest:
+            return self._return_with_health({"success": True, "managed_nodes": [], "services": boot_results})
+        result = self._stop_stack(
+            cleanup=cleanup, select_nodes=rest, include_dependencies=include_dependencies, reason=reason
+        )
+        result["services"] = {**(result.get("services") or {}), **boot_results}
+        return result
+
+    def _stop_stack(
+        self,
+        *,
+        cleanup: bool,
+        select_nodes: list[str],
+        include_dependencies: bool,
+        reason: str | None = None,
+    ) -> dict:
         assert self._supervisor is not None
         desired_nodes = select_nodes or self.managed_node_ids()
         self._set_desired_active(desired_nodes, False)
@@ -908,7 +1025,10 @@ class SystemManager:
             result["error"] = self._format_stop_failure(cleanup=cleanup)
         elif not select_nodes:
             service_results = {}
+            boot = self._boot_service_ids()
             for service_id, service in sorted(getattr(self, "_service_runtimes", {}).items()):
+                if service_id in boot:
+                    continue  # boot-level: stopped only by the shutdown or by name
                 service_results[service_id] = service.stop()
                 if isinstance(service_results[service_id], dict) and not service_results[service_id].get("already_stopped"):
                     self._flight_event("node_stopped", node=service_id, reason=stop_reason)

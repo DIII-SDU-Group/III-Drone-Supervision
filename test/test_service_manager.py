@@ -423,3 +423,76 @@ def test_px4_readiness_snapshot_never_runs_synchronous_probe(monkeypatch):
         assert topic_name in reason
     finally:
         monitor.destroy()
+
+
+def test_automatic_restarts_back_off_and_the_backoff_is_bounded(tmp_path):
+    spec = SystemServiceSpec(
+        service_id="arming_authority",
+        command_factory=lambda profile: "true",
+        restart_delay_sec=2.0,
+        restart_backoff_max_sec=30.0,
+        scope="boot",
+    )
+    service = ServiceProcess(spec, "real", None, tmp_path)
+    delays = []
+    for quick_exits in range(1, 8):
+        service._quick_exits = quick_exits
+        delays.append(service.restart_delay())
+    assert delays == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+
+
+def test_an_exit_and_an_automatic_restart_are_timeline_events(tmp_path, monkeypatch):
+    events = []
+    spec = SystemServiceSpec(
+        service_id="arming_authority",
+        command_factory=lambda profile: "exit 3",
+        restart_delay_sec=0.05,
+        restart_backoff_max_sec=0.1,
+        scope="boot",
+    )
+    # rclpy is not initialized here: pretend it is, so the watcher restarts.
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert service.start()["success"] is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and service.restart_state()["restarts"] < 2:
+            time.sleep(0.02)
+        state = service.restart_state()
+        assert state["restarts"] >= 2 and state["quick_exits"] >= 2
+        assert ("node_stopped", {"node": "arming_authority", "reason": "process exited (return code 3)"}) in events
+        assert any(name == "node_started" and "restarted automatically" in fields["reason"] for name, fields in events)
+        log = (tmp_path / "output.log").read_text()
+        assert "exited unexpectedly (return code 3); restarting in" in log
+    finally:
+        service.stop()
+    count = service.restart_state()["restarts"]
+    time.sleep(0.3)
+    assert service.restart_state()["restarts"] == count  # a stop is final
+
+
+def test_a_running_process_without_its_heartbeat_is_restarted(tmp_path, monkeypatch):
+    events = []
+    spec = SystemServiceSpec(
+        service_id="arming_authority",
+        command_factory=lambda profile: "sleep 30",
+        restart_delay_sec=0.05,
+        restart_backoff_max_sec=0.1,
+        health_restart_after_sec=1.0,
+        scope="boot",
+    )
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    # Its heartbeat never arrives.
+    monkeypatch.setattr(service._monitor, "readiness", lambda: (False, "waiting for topic(s): /arming_authority/status"))
+    try:
+        service.start()
+        first_pid = service.snapshot().pid
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and service.restart_state()["restarts"] < 1:
+            time.sleep(0.05)
+        assert service.restart_state()["restarts"] >= 1
+        assert service.snapshot().alive and service.snapshot().pid != first_pid
+        assert any(name == "node_stopped" and "heartbeat missing" in fields["reason"] for name, fields in events)
+    finally:
+        service.stop()

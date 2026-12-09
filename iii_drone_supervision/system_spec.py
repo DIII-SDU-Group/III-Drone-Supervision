@@ -8,7 +8,7 @@ from typing import Callable, Iterable
 import os
 import shlex
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import GroupAction, SetEnvironmentVariable
 from launch_ros.actions import Node
@@ -18,6 +18,21 @@ from iii_drone_configuration.schema_utils import resolve_active_parameter_file, 
 
 LaunchFactory = Callable[..., Node]
 ServiceCommandFactory = Callable[[str], str]
+
+# When a supervised process (``SystemServiceSpec``) runs. ``boot``: a
+# boot-level entity, always running while III is booted. The system manager
+# starts it at ``iii system boot`` and stops it at ``iii system shutdown``;
+# ``iii system start``, ``stop`` and ``restart`` leave it alone unless it is
+# named in ``--select-nodes``; it is restarted with a bounded backoff when it
+# exits (or, with ``health_restart_after_sec``, when its heartbeat stays
+# away). The DDS agent and the arming authority are boot-level. A boot-level
+# entity uses no III managed parameters (the Configurator): only managed nodes
+# that the spec lists in ``parameter_nodes`` may (test_managed_parameters).
+# ``start``: a stack service, run from ``iii system start`` to ``iii system
+# stop``.
+SERVICE_SCOPE_BOOT = "boot"
+SERVICE_SCOPE_START = "start"
+SERVICE_SCOPES = (SERVICE_SCOPE_BOOT, SERVICE_SCOPE_START)
 
 # `opti_track` is the reduced "flight basics" profile for the OptiTrack lab,
 # which has no cable: payload, perception and overview entities run only in
@@ -87,9 +102,23 @@ class SystemServiceSpec:
     autostart: bool = True
     restart_on_exit: bool = True
     restart_delay_sec: float = 2.0
+    # Quick exits in a row double the restart delay up to this.
+    restart_backoff_max_sec: float = 30.0
+    # Restart a running process whose readiness heartbeat stays away this
+    # long (None: never; the agent is unready whenever PX4 is absent).
+    health_restart_after_sec: float | None = None
     stop_timeout_sec: float = 5.0
     ready_timeout_sec: float = 5.0
     profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil")
+    scope: str = SERVICE_SCOPE_START
+    # Where its source is (workspace-relative paths), scanned by the tests for
+    # III managed parameters; ``external`` for a third-party binary instead.
+    sources: tuple[str, ...] = ()
+    external: bool = False
+
+    @property
+    def boot_scoped(self) -> bool:
+        return self.scope == SERVICE_SCOPE_BOOT
 
     def command(self, profile_name: str) -> str:
         return self.command_factory(profile_name)
@@ -110,6 +139,10 @@ class SystemEntitySpec:
     profiles: tuple[str, ...] = ("sim", "real", "opti_track", "hil")
     # The mission capability this entity provides; None for required entities.
     capability: str | None = None
+    # The fully qualified names of the nodes this entity runs that use III
+    # managed parameters (the Configurator). Only these are served by the
+    # configuration server (``managed_parameter_nodes``).
+    parameter_nodes: tuple[str, ...] = ()
 
     @property
     def optional(self) -> bool:
@@ -153,6 +186,19 @@ class SystemProfileSpec:
 
     def service_map(self) -> dict[str, SystemServiceSpec]:
         return {service.service_id: service for service in self.services}
+
+    def managed_parameter_nodes(self) -> tuple[str, ...]:
+        """The nodes the configuration server serves III managed parameters to:
+        the ``parameter_nodes`` of the profile's managed entities."""
+        return tuple(sorted({
+            node
+            for entity in self.entities
+            if entity.managed_node is not None
+            for node in entity.parameter_nodes
+        }))
+
+    def boot_services(self) -> tuple[SystemServiceSpec, ...]:
+        return tuple(service for service in self.services if service.boot_scoped)
 
     def service_dependencies(self) -> dict[str, dict[str, str]]:
         dependencies = {}
@@ -262,6 +308,14 @@ def _micro_ros_agent_command(profile_name: str) -> str:
     return f"{_micro_ros_agent_binary()} udp4 -p {port}"
 
 
+def _arming_authority_command(profile_name: str) -> str:
+    """III's arming authority (iii_drone_mission), run directly: no `ros2 run`
+    Python wrapper stays resident beside it on the Pi."""
+    del profile_name
+    executable = Path(get_package_prefix("iii_drone_mission")) / "lib" / "iii_drone_mission" / "arming_authority"
+    return f"{shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
+
+
 def _opti_track_pose_relay_command(profile_name: str) -> str:
     # A service inherits the daemon's environment, not an entity's launch
     # environment (no III_SYSTEM_PARAMETER_FILE), so pass the profile
@@ -289,6 +343,7 @@ def _node_entity(
     sim_time: bool = True,
     capability: str | None = None,
     extra_parameters: Callable[[str], dict] | None = None,
+    uses_managed_parameters: bool = False,
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "") -> Node:
         extra = extra_parameters(profile_name) if extra_parameters is not None else {}
@@ -320,7 +375,12 @@ def _node_entity(
         respawn=respawn,
         profiles=profiles,
         capability=capability,
+        parameter_nodes=(_fq_name(namespace, name or executable),) if uses_managed_parameters else (),
     )
+
+
+def _fq_name(namespace: str | None, name: str) -> str:
+    return f"{(namespace or '').rstrip('/')}/{name}" if namespace and namespace != "/" else f"/{name}"
 
 
 def _managed_wrapper_entity(
@@ -331,6 +391,7 @@ def _managed_wrapper_entity(
     profiles: tuple[str, ...],
     respawn: bool = True,
     capability: str | None = None,
+    parameter_nodes: tuple[str, ...] = (),
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "") -> Node:
         del profile_name
@@ -353,6 +414,7 @@ def _managed_wrapper_entity(
         respawn=respawn,
         profiles=profiles,
         capability=capability,
+        parameter_nodes=tuple(parameter_nodes),
     )
 
 
@@ -362,6 +424,11 @@ def _mission_executor_parameters(profile_name: str) -> dict:
     # An empty list has no ROS parameter type; without the parameter the
     # executor watches nothing and refuses no mission for capabilities.
     return {"capability_lifecycle_nodes": list(nodes)} if nodes else {}
+
+
+def _configuration_server_parameters(profile_name: str) -> dict:
+    """The nodes the configuration server may serve: the managed parameter nodes."""
+    return {"managed_parameter_nodes": list(get_system_profile(profile_name).managed_parameter_nodes())}
 
 
 def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
@@ -377,6 +444,8 @@ def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
             service_depend={"micro_ros_agent": "ready"},
         ),
         profiles=profiles,
+        # custom_operation_node runs as /custom_operation (custom_operation.yaml).
+        parameter_nodes=("/custom_operation",),
     )
 
 
@@ -395,11 +464,15 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         # wall-clock. Sim time made rclpy handle every /clock message
         # (125 Hz in HIL) in Python, ~13 % of a Pi core.
         sim_time=False,
+        # It serves III managed parameters only to the profile's managed
+        # parameter nodes.
+        extra_parameters=_configuration_server_parameters,
     ),
     _node_entity(
         "charger_gripper",
         package="iii_drone_core",
         executable="charger_gripper_node.py",
+        uses_managed_parameters=True,
         namespace="/payload/charger_gripper",
         name="charger_gripper",
         managed_node=ManagedNodeSpec(
@@ -413,6 +486,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         "hough_transformer",
         package="iii_drone_core",
         executable="hough_transformer",
+        uses_managed_parameters=True,
         namespace="/perception/hough_transformer",
         name="hough_transformer",
         managed_node=ManagedNodeSpec(
@@ -427,6 +501,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         "pl_dir_computer",
         package="iii_drone_core",
         executable="pl_dir_computer",
+        uses_managed_parameters=True,
         namespace="/perception/pl_dir_computer",
         name="pl_dir_computer",
         managed_node=ManagedNodeSpec(
@@ -441,6 +516,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         "pl_mapper",
         package="iii_drone_core",
         executable="pl_mapper",
+        uses_managed_parameters=True,
         namespace="/perception/pl_mapper",
         name="pl_mapper",
         managed_node=ManagedNodeSpec(
@@ -456,6 +532,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         "trajectory_generator",
         package="iii_drone_core",
         executable="trajectory_generator",
+        uses_managed_parameters=True,
         namespace="/control/trajectory_generator",
         name="trajectory_generator",
         managed_node=ManagedNodeSpec(
@@ -467,6 +544,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
         "maneuver_controller",
         package="iii_drone_core",
         executable="maneuver_controller",
+        uses_managed_parameters=True,
         namespace="/control/maneuver_controller",
         name="maneuver_controller",
         managed_node=ManagedNodeSpec(
@@ -529,6 +607,7 @@ _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
             service_depend={"micro_ros_agent": "ready"},
         ),
         extra_parameters=_mission_executor_parameters,
+        uses_managed_parameters=True,
     ),
 )
 
@@ -555,6 +634,38 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
         # mode registration gate from completing.
         px4_message_format_readiness=(),
         ready_timeout_sec=120.0,
+        # Up from boot: the arming authority's PX4 registration and PX4 log
+        # downloads need it without a started stack.
+        scope=SERVICE_SCOPE_BOOT,
+        # Micro XRCE-DDS Agent: a third-party binary, no III parameters.
+        external=True,
+    ),
+    SystemServiceSpec(
+        # III's one arming authority (docs/runtime-launch-and-node-graph.md):
+        # one PX4 external arming check that denies arming while any hold is
+        # active. A boot service, so stopping or starting the stack and
+        # restarting the mission executor never drop its PX4 registration.
+        # Ready while its status (about 1 Hz) arrives; PX4's registration is
+        # in that status, not in the readiness.
+        service_id="arming_authority",
+        command_factory=_arming_authority_command,
+        readiness_topics=(
+            TopicReadinessSpec(
+                topic="/arming_authority/status",
+                message_type="iii_drone_interfaces/msg/ArmingAuthorityStatus",
+                timeout_sec=3.0,
+            ),
+        ),
+        ready_timeout_sec=15.0,
+        # It publishes its status every second, PX4 or not: silence is a hang.
+        health_restart_after_sec=10.0,
+        scope=SERVICE_SCOPE_BOOT,
+        # Its settings come from III_ARMING_AUTHORITY_* in the environment,
+        # never from III managed parameters.
+        sources=(
+            "src/III-Drone-Mission/src/arming",
+            "src/III-Drone-Mission/include/iii_drone_mission/arming",
+        ),
     ),
     SystemServiceSpec(
         service_id="opti_track_pose_relay",
@@ -590,6 +701,8 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("sim",),
+            # The launch's drone_frame_broadcaster (iii_drone_core).
+            parameter_nodes=("/drone_frame_broadcaster/drone_frame_broadcaster",),
         ),
         _managed_wrapper_entity(
             "sim_assets",
@@ -624,6 +737,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("real",),
+            parameter_nodes=("/drone_frame_broadcaster/drone_frame_broadcaster",),
         ),
         _managed_wrapper_entity(
             "cable_camera",
@@ -662,6 +776,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("opti_track",),
+            parameter_nodes=("/drone_frame_broadcaster/drone_frame_broadcaster",),
         ),
         _custom_operation_entity(profiles=("opti_track",)),
     ),
@@ -677,6 +792,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
                 node_namespace="/managed_nodes",
             ),
             profiles=("hil",),
+            parameter_nodes=("/drone_frame_broadcaster/drone_frame_broadcaster",),
         ),
         _custom_operation_entity(profiles=("hil",)),
     ),
@@ -706,6 +822,9 @@ def _validate_profile(profile: SystemProfileSpec) -> None:
                 )
 
     service_ids = set(profile.service_map())
+    for service in profile.services:
+        if service.scope not in SERVICE_SCOPES:
+            raise ValueError(f"Service '{service.service_id}' has unknown scope '{service.scope}'.")
     for node_id, dependencies in profile.service_dependencies().items():
         for service_id, required_state in dependencies.items():
             if service_id not in service_ids:
@@ -786,6 +905,7 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                         service_depend=dict(override.get("service_depend", managed.service_depend)),
                     ),
                     service_depend=dict(entity.service_depend),
+                    parameter_nodes=entity.parameter_nodes,
                 )
             )
         else:
