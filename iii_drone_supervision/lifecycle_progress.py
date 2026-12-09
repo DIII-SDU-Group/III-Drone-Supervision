@@ -1,7 +1,8 @@
 """Live progress of III's lifecycle operations, step by step (one stream for every client).
 
 The daemon runs one lifecycle command at a time (boot, start, stop, restart
-warm or cold, shutdown, service start/stop/restart, auto-boot). Each is an
+warm or cold, shutdown, service start/stop/restart, auto-boot, and the
+automatic recovery of an entity that went down on its own). Each is an
 operation: queued when its request arrives, running while the system manager
 works through its steps, then succeeded or failed. The system manager reports
 each step (``Reporter.step``): shutting entities down, opening the flight,
@@ -52,6 +53,8 @@ TITLES = {
     "service_start": "Service start",
     "service_stop": "Service stop",
     "service_restart": "Service restart",
+    # The daemon's own: an entity that went down on its own (recovery.py).
+    "recover": "Automatic recovery",
 }
 
 

@@ -79,8 +79,8 @@ docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
 once, and ``visualization`` in the ``status`` reply.
 
 Every lifecycle command (``boot``, ``start``, ``stop``, ``restart``,
-``shutdown``, ``service_start``, ``service_stop``, ``service_restart``, and
-an auto-boot attempt) is an operation of steps (``lifecycle_progress``,
+``shutdown``, ``service_start``, ``service_stop``, ``service_restart``, an
+auto-boot attempt, and an automatic recovery attempt) is an operation of steps (``lifecycle_progress``,
 ``iii.lifecycle-operation/v1``): queued when its request arrives, then running
 step by step (shutting entities down, opening the flight, each boot-level
 entity starting and becoming ready, each node's lifecycle transitions, waiting
@@ -97,6 +97,16 @@ running command (a long poll of up to 30 s for the next event)::
 "label", "state", "detail", "phase"}], "finish": {"ok", "error", "result"}}``
 adds a client's own steps to an operation it asked for with ``"hold_open":
 true`` and ends it (the Runtime API's "Apply pending constants").
+
+Automatic recovery (``recovery``, docs/supervision-and-process-management.md
+section 10): an entity the operator started that goes down on its own (its
+process exits, or its wrapper sees its process exit or its monitor topic go
+silent) is brought back by the daemon. When no lifecycle command is queued or
+running, each due attempt runs as a lifecycle operation ``recover`` (source
+``auto-recovery``, title ``Automatic recovery (<entity>, attempt n of 5)``),
+without an arming hold; a PX4 reboot waits for it like for any lifecycle
+command. ``recovery`` in the ``status`` and ``runtime_status`` replies has
+each entity's state.
 
 Auto-boot (``autoboot``): when the daemon starts on a host with a provisioned
 aircraft profile it boots III (never starts the stack), retrying a failed boot
@@ -270,6 +280,11 @@ LIFECYCLE_COMMANDS = (
 # The daemon's arming hold while a lifecycle command runs (an operation hold:
 # system_daemon/lifecycle/<n>, ending at the command's timeout).
 LIFECYCLE_HOLD = "lifecycle"
+# The daemon's own lifecycle operation: an automatic recovery attempt of an
+# entity that went down on its own (recovery.py). It holds no arming: it
+# restores what the operator started, also in flight (the airborne-safety
+# table in docs/supervision-and-process-management.md section 10).
+RECOVER_COMMAND = "recover"
 DEFAULT_REQUEST_TIMEOUT_S = 300.0
 
 
@@ -642,6 +657,12 @@ class _DaemonRuntime:
                 processed = True
 
             if not processed:
+                due = self._recovery_due()
+                if due:
+                    await self._recovery_attempt(due[0])
+                    processed = True
+
+            if not processed:
                 await asyncio.sleep(0.05)
 
     def _begin_operation(self, request: dict):
@@ -736,6 +757,48 @@ class _DaemonRuntime:
             "auto_boot", profile=profile, attempt=autoboot.attempts,
             outcome="retrying" if delay is not None else "failed", error=error,
         )
+
+    def _recovery_due(self) -> list[str]:
+        due = getattr(self.manager, "recovery_due", None)
+        if not callable(due):
+            return []
+        try:
+            return list(due())
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_daemon] reading the due recovery attempts failed: {exc}", flush=True)
+            return []
+
+    async def _recovery_attempt(self, entity_id: str) -> None:
+        """One automatic recovery attempt, serialized with the operator's commands like one of them.
+
+        A lifecycle operation of its own (``recover``, source ``auto-recovery``):
+        the CLI, the GUI and the MCP follow it like any other. No arming hold.
+        """
+        manager = self.manager
+        try:
+            attempt, maximum, reason = manager.next_recovery_attempt(entity_id)
+        except Exception:  # pragma: no cover - only the title
+            attempt, maximum, reason = 0, 0, ""
+        request = {
+            "command": RECOVER_COMMAND, "select_nodes": [entity_id], "reason": reason,
+            "title": f"Automatic recovery ({entity_id}, attempt {attempt} of {maximum})",
+            "source": "auto-recovery",
+        }
+        with self.lifecycle_lock:
+            self._lifecycle.append(RECOVER_COMMAND)
+        reporter = self._begin_operation(request)
+        response = None
+        try:
+            result = await asyncio.to_thread(manager.run_recovery_attempt, entity_id)
+            response = {"ok": True, "result": result}
+        except Exception as exc:  # pragma: no cover - run_recovery_attempt reports its own failures
+            traceback.print_exc()
+            response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            self._end_operation(reporter, response)
+            with self.lifecycle_lock:
+                if RECOVER_COMMAND in self._lifecycle:
+                    self._lifecycle.remove(RECOVER_COMMAND)
 
     def _flight_event(self, name: str, **fields) -> None:
         event = getattr(self.manager, "_flight_event", None)
