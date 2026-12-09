@@ -859,6 +859,8 @@ class SystemManager:
                 "state": getattr(snapshot, "state", None)
                 or ("ready" if snapshot.ready else "starting" if snapshot.alive else "stopped"),
                 "state_detail": getattr(snapshot, "state_detail", None),
+                # The service's own status (the pose relay: forwarding or not calibrated).
+                "detail": getattr(snapshot, "status_detail", None),
                 "command": snapshot.command,
                 "scope": getattr(getattr(service, "spec", None), "scope", "start"),
                 **(service.restart_state() if hasattr(service, "restart_state") else {}),

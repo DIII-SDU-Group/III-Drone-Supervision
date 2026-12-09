@@ -168,8 +168,8 @@ stack:
 - `tf` (the `tf_real_launch.yaml` wrapper; world->drone comes from PX4
   odometry), `trajectory_generator`, `maneuver_controller`, `mission_executor`,
   and `custom_operation`
-- the boot-level services `configuration_server`, `micro_ros_agent` and
-  `arming_authority`, and the stack service `opti_track_pose_relay`
+- the boot-level services `configuration_server`, `micro_ros_agent`,
+  `arming_authority` and `opti_track_pose_relay`
 
 Payload (`charger_gripper`), sensor (`cable_camera`, `mmwave`), perception
 (`hough_transformer`, `pl_dir_computer`, `pl_mapper`), and corridor overview
@@ -203,37 +203,51 @@ Lifecycle nodes can declare service dependencies in `ManagedNodeSpec.service_dep
 
 ### `opti_track_pose_relay`
 
-In `opti_track` only, the daemon runs the motion-capture pose relay:
+In `opti_track` only, the daemon runs the motion-capture pose relay as a
+boot-level entity (`scope="boot"`), directly, like the arming authority:
 
 ```bash
-ros2 run iii_drone_core opti_track_pose_relay --ros-args --params-file <profile parameter file>
+<iii_drone_core prefix>/lib/iii_drone_core/opti_track_pose_relay --ros-args --disable-external-lib-logs
 ```
 
-A service inherits the daemon's environment rather than an entity's launch
-environment, so the command carries the profile's active parameter file,
-resolved exactly as for the entities. The relay reads the boot-only
-`/opti_track/pose_relay/*` parameters from it, subscribes to the lab gateway's
-`/body_splitter/body_<id>/pose` on the lab ROS domain, and publishes
-`/fmu/in/vehicle_visual_odometry` on the stack's domain.
+It starts at `iii system boot`, is restarted with the bounded backoff when it
+exits, and `iii system start`/`stop`/`restart` leave it alone, so stopping the
+stack never cuts PX4's position source. It uses no III managed parameters and
+gets no parameter file: its settings are `III_OPTI_TRACK_*` in the daemon's
+environment (`/etc/iii/opti_track.env` on the aircraft), and its body
+alignment comes from its calibration file. `test_managed_parameters.py`
+scans its Core sources for the Configurator. It subscribes to the lab
+gateway's `/body_splitter/body_<id>/pose` on the lab ROS domain, and publishes
+`/fmu/in/vehicle_visual_odometry` on the stack's domain only with a valid
+calibration.
 
-The service is ready while the relay's heartbeat `/opti_track/pose_relay/fresh`
+It is ready while the relay's heartbeat `/opti_track/pose_relay/fresh`
 (`std_msgs/msg/Header`, 2 Hz) arrives: seen within 2 s and stable for 2 s. The
 relay publishes the heartbeat only while it forwards fresh poses to PX4. The
 message has no `timestamp` field, so readiness is arrival-based. The daemon
 watches this low-rate heartbeat instead of the visual odometry itself, which it
 would otherwise deserialize in Python at the relay's output rate (50 Hz by
-default) for its whole lifetime. The ready timeout is 120 s.
+default) for its whole lifetime. The ready timeout is 120 s. There is no
+heartbeat restart: the heartbeat is away whenever the relay does not forward
+(no motion capture, no calibration), which is no hang.
 
-With `/opti_track/pose_relay/rigid_body_id` unset (`-1`) the relay stays alive
-but never becomes ready: its health (`/opti_track/pose_relay/health`) reports
-ERROR and it publishes no heartbeat, so it does not crash-loop.
+Its `status_topic` is its health (`/opti_track/pose_relay/health`, 2 Hz): the
+daemon keeps the newest message and reports it as the service's `detail`
+(`forwarding: ok`, `not calibrated: <reason>; pose stream: ...`), shown by
+`iii system status` and appended to the readiness reason while it is not
+ready, so a start that times out on the relay says why.
+
+Without a rigid-body ID or with an invalid setting the relay stays alive but
+idle: its health reports ERROR naming the variable and it publishes no
+heartbeat, so it does not crash-loop.
 
 In `opti_track`, `mission_executor` requires
 `opti_track_pose_relay: ready` beside `micro_ros_agent: ready`, so the executor
 starts only once PX4 is fed motion-capture poses. `custom_operation` activates
 through `mission_executor` and carries the same requirement; otherwise starting
 it would pull the executor in ungated, and a relay restart would leave it
-active on a stopped executor.
+active on a stopped executor. A start waits for the relay but, as for every
+boot-level entity, never restarts it.
 
 The relay and the agent need no start order: the relay publishes without the
 agent, and the agent picks the odometry topic up whenever it (re)starts.

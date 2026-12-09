@@ -74,7 +74,9 @@ def test_the_daemon_and_supervisor_use_no_configurator():
 
 def test_there_are_boot_level_entities_and_each_says_where_its_source_is():
     services = boot_services()
-    assert {"micro_ros_agent", "arming_authority", "configuration_server"} <= set(services)
+    # The OptiTrack pose relay (opti_track) is one: its settings are host
+    # settings (III_OPTI_TRACK_*) and its calibration a file.
+    assert {"micro_ros_agent", "arming_authority", "configuration_server", "opti_track_pose_relay"} <= set(services)
     for service_id, service in services.items():
         assert service.external or service.sources, (
             f"boot-level entity {service_id} must name its sources (scanned for the Configurator) "

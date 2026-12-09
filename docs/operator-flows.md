@@ -86,7 +86,7 @@ iii system service restart micro_ros_agent
 
 `micro_ros_agent` may be alive but not ready. That means the agent process is running, but the PX4 FMU topics used as readiness checks are absent or stale. This is valid while PX4 SITL or the physical flight controller is unavailable.
 
-In `opti_track`, `opti_track_pose_relay` is ready only while it feeds PX4 fresh motion-capture poses on `/fmu/in/vehicle_visual_odometry`, which it signals with its 2 Hz `/opti_track/pose_relay/fresh` heartbeat. While Motive does not stream the configured rigid body, `mission_executor` and `custom_operation` stay inactive. With `/opti_track/pose_relay/rigid_body_id` unset (`-1`) the relay stays alive but never becomes ready (its health reports ERROR); set the id in the `opti_track` parameter set and restart the service.
+In `opti_track`, `opti_track_pose_relay` is a boot-level entity, ready only while it feeds PX4 fresh motion-capture poses on `/fmu/in/vehicle_visual_odometry`, which it signals with its 2 Hz `/opti_track/pose_relay/fresh` heartbeat. It forwards only with a valid body-alignment calibration from its calibration file. While Motive does not stream the configured rigid body, or the aircraft is not calibrated, `mission_executor` and `custom_operation` stay inactive; `iii system status` shows the relay's own status (`not calibrated: <reason>` or the pose stream's state). Without `III_OPTI_TRACK_RIGID_BODY_ID` the relay stays alive but never becomes ready (its health reports ERROR); provision it with `iii host provision --profile opti_track --opti-track-rigid-body-id <id>`.
 
 ## Restart Semantics
 

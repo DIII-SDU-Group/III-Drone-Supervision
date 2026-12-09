@@ -296,46 +296,30 @@ def test_opti_track_profile_runs_the_reduced_flight_basics_graph(monkeypatch):
     _assert_parameter_entities_wait_for_the_configuration_server(profile)
 
 
-def test_opti_track_pose_relay_service_reads_the_profile_parameter_file(monkeypatch):
+def test_the_opti_track_pose_relay_is_a_boot_level_entity_without_a_parameter_file(monkeypatch):
     resolved = []
-
-    def resolve(profile_name):
-        resolved.append(profile_name)
-        return f"/config/iii_drone/parameter_sets/{profile_name}/tracked/default.yaml"
-
-    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", resolve)
+    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda name: resolved.append(name))
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
     relay = get_system_profile("opti_track").service_map()["opti_track_pose_relay"]
 
+    # Run directly; settings from III_OPTI_TRACK_* in the daemon's environment.
     assert relay.command("opti_track") == (
-        "ros2 run iii_drone_core opti_track_pose_relay --ros-args --disable-external-lib-logs "
-        "--params-file /config/iii_drone/parameter_sets/opti_track/tracked/default.yaml"
+        "/opt/iii_drone_core/lib/iii_drone_core/opti_track_pose_relay --ros-args --disable-external-lib-logs"
     )
-    assert resolved == ["opti_track"]
+    assert resolved == []
+    assert relay.scope == "boot" and relay.boot_scoped
     assert relay.profiles == ("opti_track",)
     assert relay.autostart is True and relay.restart_on_exit is True
+    # Its heartbeat is away whenever it does not forward: no health restart.
+    assert relay.health_restart_after_sec is None
     assert relay.ready_timeout_sec == 120.0
     assert relay.px4_message_format_readiness == ()
     assert [
         (topic.topic, topic.message_type, topic.timeout_sec, topic.stable_for_sec)
         for topic in relay.readiness_topics
     ] == [("/opti_track/pose_relay/fresh", "std_msgs/msg/Header", 2.0, 2.0)]
-
-    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda _name: "/odd dir/p.yaml")
-    assert relay.command("opti_track").endswith("--params-file '/odd dir/p.yaml'")
-
-
-def test_opti_track_pose_relay_uses_the_same_parameter_file_as_the_entities(monkeypatch):
-    monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
-    monkeypatch.setattr(
-        system_spec_module, "resolve_ros_params_file", lambda profile_name: f"/active/{profile_name}.yaml"
-    )
-    profile = get_system_profile("opti_track")
-    mission_executor = profile.entity_map()["mission_executor"].launch_factory("opti_track")
-
-    assert mission_executor["parameters"] == ["/active/opti_track.yaml", {"use_sim_time": False}]
-    assert profile.service_map()["opti_track_pose_relay"].command("opti_track").endswith(
-        "--params-file /active/opti_track.yaml"
-    )
+    assert relay.status_topic.topic == "/opti_track/pose_relay/health"
+    assert relay.sources and not relay.external
 
 
 @pytest.mark.parametrize("profile_name", ["sim", "real", "hil"])
@@ -761,10 +745,12 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
     agents = [service for service in profile.services if "MicroXRCEAgent" in service.command(profile_name)
               or service.service_id == "micro_ros_agent"]
     assert [agent.service_id for agent in agents] == ["micro_ros_agent"]
+    relay = {"opti_track_pose_relay"} if profile_name == "opti_track" else set()
     assert {service.service_id for service in profile.boot_services()} == {
         "configuration_server",
         "micro_ros_agent",
         "arming_authority",
+        *relay,
     }
     authority = profile.service_map()["arming_authority"]
     # Line buffered (stdbuf), so its output reaches the flight's log at once.
@@ -776,9 +762,8 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
     assert profile.service_map()["micro_ros_agent"].health_restart_after_sec is None
     port = "8890" if profile_name == "hil" else "8888"
     assert profile.service_map()["micro_ros_agent"].command(profile_name).endswith(f"udp4 -p {port} -v 4")
-    for service in profile.services:
-        if service.service_id == "opti_track_pose_relay":
-            assert service.scope == "start"
+    # Every service of every profile is boot-level now.
+    assert all(service.scope == "boot" for service in profile.services)
 
 
 @pytest.mark.parametrize("profile_name", _PROFILES)
