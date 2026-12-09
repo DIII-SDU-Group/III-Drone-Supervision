@@ -26,11 +26,12 @@ ServiceCommandFactory = Callable[[str], str]
 # ``iii system start``, ``stop`` and ``restart`` leave it alone unless it is
 # named in ``--select-nodes``; it is restarted with a bounded backoff when it
 # exits (or, with ``health_restart_after_sec``, when its heartbeat stays
-# away). The DDS agent, the arming authority and the configuration server are
-# boot-level. A boot-level entity uses no III managed parameters (the
-# Configurator): only managed nodes that the spec lists in ``parameter_nodes``
-# may (test_managed_parameters). The configuration server serves the
-# Configurator; it does not use it.
+# away). The DDS agent, the arming authority, the configuration server and
+# (opti_track) the OptiTrack pose relay are boot-level. A boot-level entity
+# uses no III managed parameters (the Configurator): only managed nodes that
+# the spec lists in ``parameter_nodes`` may (test_managed_parameters). The
+# configuration server serves the Configurator; it does not use it. The
+# others take their settings from the daemon's environment.
 # ``start``: a stack service, run from ``iii system start`` to ``iii system
 # stop``.
 SERVICE_SCOPE_BOOT = "boot"
@@ -99,6 +100,16 @@ class TopicReadinessSpec:
 
 
 @dataclass(frozen=True)
+class StatusTopicSpec:
+    """A service's own ``diagnostic_msgs/DiagnosticStatus``, whose message the
+    status shows as the service's detail (and appends to its readiness reason
+    while it is not ready)."""
+
+    topic: str
+    stale_after_sec: float = 3.0
+
+
+@dataclass(frozen=True)
 class Px4MessageFormatReadinessSpec:
     """PX4 message-format round trip used by px4_ros2 mode registration."""
 
@@ -115,6 +126,7 @@ class SystemServiceSpec:
     working_directory: str = "$HOME"
     readiness_topics: tuple[TopicReadinessSpec, ...] = ()
     px4_message_format_readiness: tuple[Px4MessageFormatReadinessSpec, ...] = ()
+    status_topic: StatusTopicSpec | None = None
     autostart: bool = True
     restart_on_exit: bool = True
     restart_delay_sec: float = 2.0
@@ -337,14 +349,14 @@ def _arming_authority_command(profile_name: str) -> str:
 
 
 def _opti_track_pose_relay_command(profile_name: str) -> str:
-    # A service inherits the daemon's environment, not an entity's launch
-    # environment (no III_SYSTEM_PARAMETER_FILE), so pass the profile
-    # parameter file explicitly, resolved exactly as for the entities.
-    params_file = shlex.quote(resolve_ros_params_file(profile_name))
-    return (
-        f"ros2 run iii_drone_core opti_track_pose_relay --ros-args {DISABLE_ROS_FILE_LOGGING} "
-        f"--params-file {params_file}"
-    )
+    """The OptiTrack pose relay (iii_drone_core), run directly like the arming
+    authority. A boot-level entity: its settings come from III_OPTI_TRACK_* in
+    the daemon's environment (/etc/iii/opti_track.env on the aircraft) and its
+    body alignment from its calibration file, never from III managed
+    parameters, so it gets no parameter file."""
+    del profile_name
+    executable = Path(get_package_prefix("iii_drone_core")) / "lib" / "iii_drone_core" / "opti_track_pose_relay"
+    return f"{shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
 
 
 def _node_entity(
@@ -751,15 +763,20 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
         ),
     ),
     SystemServiceSpec(
+        # The OptiTrack pose relay (docs/opti-track-lab-readiness.md): PX4's
+        # only position source in the lab. A boot service, so stopping or
+        # starting the stack never interrupts motion capture to PX4.
         service_id="opti_track_pose_relay",
         command_factory=_opti_track_pose_relay_command,
         # Ready while the relay's 2 Hz heartbeat arrives; the relay publishes it
-        # only while it forwards fresh poses to PX4 (Header has no `timestamp`,
-        # so readiness is arrival-based). Watching the visual odometry itself
-        # (50 Hz by default) would cost the daemon Python deserialization for
-        # its whole lifetime. The relay needs nothing from the agent to
-        # publish, and the agent picks the odometry topic up whenever it
-        # (re)starts, so the two need no start order.
+        # only while it forwards fresh poses to PX4, which needs a valid
+        # calibration (Header has no `timestamp`, so readiness is
+        # arrival-based). Watching the visual odometry itself (50 Hz by
+        # default) would cost the daemon Python deserialization for its whole
+        # lifetime. The relay needs nothing from the agent to publish, and the
+        # agent picks the odometry topic up whenever it (re)starts, so the two
+        # need no start order. `iii system start` waits up to
+        # ready_timeout_sec for it before the mission nodes.
         readiness_topics=(
             TopicReadinessSpec(
                 topic="/opti_track/pose_relay/fresh",
@@ -768,8 +785,24 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
                 stable_for_sec=2.0,
             ),
         ),
+        # Its health (2 Hz) says what it does: "forwarding: ...", or
+        # "not calibrated: <reason>; pose stream: ...".
+        status_topic=StatusTopicSpec(topic="/opti_track/pose_relay/health"),
         ready_timeout_sec=120.0,
+        # No health restart: the heartbeat is away whenever it does not
+        # forward (no motion capture, no calibration), which is no hang.
         profiles=("opti_track",),
+        scope=SERVICE_SCOPE_BOOT,
+        sources=(
+            "src/III-Drone-Core/src/utils/opti_track_pose_relay_node",
+            "src/III-Drone-Core/include/iii_drone_core/utils/opti_track_pose_relay_node",
+            "src/III-Drone-Core/src/utils/opti_track_pose_relay.cpp",
+            "src/III-Drone-Core/src/utils/opti_track_calibration_file.cpp",
+            "src/III-Drone-Core/src/utils/opti_track_body_alignment.cpp",
+            "src/III-Drone-Core/include/iii_drone_core/utils/opti_track_pose_relay.hpp",
+            "src/III-Drone-Core/include/iii_drone_core/utils/opti_track_calibration_file.hpp",
+            "src/III-Drone-Core/include/iii_drone_core/utils/opti_track_body_alignment.hpp",
+        ),
     ),
 )
 
@@ -850,7 +883,7 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
     "opti_track": (
         # Reduced "flight basics" graph: control, mission and runtime only.
         # The Pi owns world->drone from PX4 odometry, which PX4 fuses from
-        # the opti_track_pose_relay service's motion-capture pose.
+        # the opti_track_pose_relay boot entity's motion-capture pose.
         _managed_wrapper_entity(
             "tf",
             config_file="tf_real_launch.yaml",

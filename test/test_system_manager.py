@@ -818,7 +818,15 @@ _RELAY_WAITING = "waiting for topic(s): /opti_track/pose_relay/fresh"
 
 
 class _UnreadyRelay(_FakeService):
+    """The pose relay: a boot-level entity, waited for by a start but never restarted by one."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.spec = SimpleNamespace(ready_timeout_sec=0.0, boot_scoped=True, scope="boot")
+        self.restarts = 0
+
     def restart(self):
+        self.restarts += 1
         return {"success": True, "pid": 101}
 
 
@@ -864,6 +872,9 @@ def test_opti_track_selected_mission_start_is_blocked_by_the_pose_relay(monkeypa
         service.start_called != getattr(service.spec, "boot_scoped", False)
         for service in manager._service_runtimes.values()
     )
+    # The relay runs from the boot: the start neither starts nor restarts it.
+    relay = manager._service_runtimes["opti_track_pose_relay"]
+    assert relay.start_called is False and relay.restarts == 0
     assert supervisor.start_calls == []
 
 
@@ -887,7 +898,10 @@ def test_opti_track_full_start_keeps_mission_nodes_behind_the_pose_relay(monkeyp
         "maneuver_controller",
         "tf",
     }
-    assert result["services"]["opti_track_pose_relay"]["readiness_restart"] == {"success": True, "pid": 101}
+    # A boot-level relay that is not ready (no motion capture, no calibration)
+    # is waited for, never restarted.
+    assert "readiness_restart" not in result["services"]["opti_track_pose_relay"]
+    assert manager._service_runtimes["opti_track_pose_relay"].restarts == 0
 
 
 def test_opti_track_pose_relay_restart_cycles_both_gated_mission_nodes(monkeypatch):
@@ -1274,12 +1288,6 @@ class _BootService(_FakeService):
         return {"restarts": 0, "quick_exits": 0, "next_restart_in_s": None}
 
 
-class _StackService(_BootService):
-    def __init__(self, service_id, **kwargs):
-        super().__init__(service_id, **kwargs)
-        self.spec = SimpleNamespace(ready_timeout_sec=0.0, boot_scoped=False, scope="start")
-
-
 class _StoppingSupervisor(_RecordingSupervisor):
     def __init__(self):
         super().__init__()
@@ -1304,7 +1312,7 @@ def _boot_level_manager(monkeypatch):
         "micro_ros_agent": _BootService("micro_ros_agent", alive=False, ready=False),
         "arming_authority": _BootService("arming_authority", alive=False, ready=False),
         "configuration_server": _BootService("configuration_server", alive=False, ready=False),
-        "opti_track_pose_relay": _StackService("opti_track_pose_relay", alive=False, ready=True),
+        "opti_track_pose_relay": _BootService("opti_track_pose_relay", alive=False, ready=True),
     }
     manager._supervisor = _StoppingSupervisor()
     monkeypatch.setattr(manager, "_ensure_ros_runtime", lambda: None)
@@ -1322,26 +1330,27 @@ def test_boot_level_entities_start_at_boot_and_stop_and_start_leave_them_alone(m
     server = manager._service_runtimes["configuration_server"]
 
     results = manager._start_boot_services(reason="system boot")
-    assert set(results) == {"micro_ros_agent", "arming_authority", "configuration_server"}
-    assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == []
+    assert set(results) == {"micro_ros_agent", "arming_authority", "configuration_server", "opti_track_pose_relay"}
+    assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == ["start"]
     assert server.calls == ["start"]
     assert ("node_started", {"node": "arming_authority", "reason": "system boot"}) in manager._flight_data.events
+    assert ("node_started", {"node": "opti_track_pose_relay", "reason": "system boot"}) in manager._flight_data.events
     # Not part of the flight stack (the PX4 reboot's "III running" check).
     assert manager.running_entities() == set()
 
-    # A full stop stops the stack services only.
+    # A full stop stops the stack only: the pose relay keeps feeding PX4.
     result = manager.stop(cleanup=False, select_nodes=[], include_dependencies=False)
     assert result["success"] is True
-    assert set(result["services"]) == {"opti_track_pose_relay"}
-    assert agent.calls == ["start"] and authority.calls == ["start"]
+    assert set(result.get("services", {})) == set()
+    assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == ["start"]
     # The configuration server survives the stack's stop.
     assert server.calls == ["start"] and server.alive
 
-    # A start never starts, stops or restarts them; it waits for the agent's readiness.
+    # A start never starts, stops or restarts them; it waits for their readiness.
     agent.ready = True
     started = manager._start_profile_services([], wait_ready=False)
-    assert set(started) == {"opti_track_pose_relay"}
-    assert agent.calls == ["start"] and authority.calls == ["start"]
+    assert set(started) == set()
+    assert agent.calls == ["start"] and authority.calls == ["start"] and relay.calls == ["start"]
     assert server.calls == ["start"]
 
     # Named in --select-nodes, they are acted on.
@@ -1373,7 +1382,7 @@ def test_the_status_shows_the_scope_of_each_service(monkeypatch):
     manager = _boot_level_manager(monkeypatch)
     statuses = manager._service_statuses()
     assert statuses["arming_authority"]["scope"] == "boot"
-    assert statuses["opti_track_pose_relay"]["scope"] == "start"
+    assert statuses["opti_track_pose_relay"]["scope"] == "boot"
     assert statuses["micro_ros_agent"]["restarts"] == 0
 
 

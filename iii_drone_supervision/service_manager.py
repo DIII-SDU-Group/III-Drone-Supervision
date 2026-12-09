@@ -17,7 +17,7 @@ from rclpy import qos
 from rclpy.node import Node
 from rclpy.wait_for_message import wait_for_message
 
-from .system_spec import Px4MessageFormatReadinessSpec, SystemServiceSpec, TopicReadinessSpec
+from .system_spec import Px4MessageFormatReadinessSpec, StatusTopicSpec, SystemServiceSpec, TopicReadinessSpec
 from .log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
 
 
@@ -43,6 +43,8 @@ class ServiceRuntimeSnapshot:
     # not_ready and exited are failures (iii_drone_contracts.lifecycle_text).
     state: str = "stopped"
     state_detail: str | None = None
+    # The service's own status message (StatusTopicSpec), while fresh.
+    status_detail: str | None = None
 
 
 class TopicReadinessMonitor:
@@ -361,8 +363,54 @@ class Px4MessageFormatReadinessMonitor:
             self._publisher = None
 
 
+class ServiceStatusMonitor:
+    """The newest message of a service's own DiagnosticStatus topic."""
+
+    def __init__(self, node: Node, spec: StatusTopicSpec):
+        from diagnostic_msgs.msg import DiagnosticStatus
+
+        self._node = node
+        self._spec = spec
+        self._lock = Lock()
+        self._message: str | None = None
+        self._received: float | None = None
+        self._subscription = node.create_subscription(
+            DiagnosticStatus,
+            spec.topic,
+            self._mark,
+            qos.QoSProfile(
+                reliability=qos.QoSReliabilityPolicy.BEST_EFFORT,
+                durability=qos.QoSDurabilityPolicy.VOLATILE,
+                history=qos.QoSHistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
+        )
+
+    def _mark(self, message) -> None:
+        with self._lock:
+            self._message = str(getattr(message, "message", "") or "") or None
+            self._received = time.monotonic()
+
+    def detail(self) -> str | None:
+        with self._lock:
+            if self._received is None or time.monotonic() - self._received > self._spec.stale_after_sec:
+                return None
+            return self._message
+
+    def reset(self) -> None:
+        with self._lock:
+            self._message = None
+            self._received = None
+
+    def destroy(self) -> None:
+        if self._subscription is not None:
+            self._node.destroy_subscription(self._subscription)
+            self._subscription = None
+
+
 class ServiceReadinessMonitor:
-    """Combines passive topic flow and active protocol probes for a service."""
+    """Combines passive topic flow and active protocol probes for a service,
+    and follows its own status topic for the detail shown in the status."""
 
     def __init__(self, node: Node, spec: SystemServiceSpec):
         self._has_checks = bool(spec.readiness_topics or spec.px4_message_format_readiness)
@@ -371,6 +419,11 @@ class ServiceReadinessMonitor:
             node,
             spec.px4_message_format_readiness,
         )
+        status_topic = getattr(spec, "status_topic", None)
+        self._status_monitor = ServiceStatusMonitor(node, status_topic) if status_topic is not None else None
+
+    def detail(self) -> str | None:
+        return self._status_monitor.detail() if self._status_monitor is not None else None
 
     def readiness(self) -> tuple[bool, str]:
         if not self._has_checks:
@@ -392,10 +445,14 @@ class ServiceReadinessMonitor:
     def reset(self) -> None:
         self._topic_monitor.reset()
         self._px4_message_format_monitor.reset()
+        if self._status_monitor is not None:
+            self._status_monitor.reset()
 
     def destroy(self) -> None:
         self._topic_monitor.destroy()
         self._px4_message_format_monitor.destroy()
+        if self._status_monitor is not None:
+            self._status_monitor.destroy()
 
 
 LogWriter = Callable[[str | bytes], None]
@@ -824,8 +881,14 @@ class ServiceProcess:
             restarting_reason = self._restarting_reason
 
         state_detail: str | None = None
+        detail = None
         if alive:
             ready, reason = self._monitor.readiness()
+            detail_of = getattr(self._monitor, "detail", None)
+            detail = detail_of() if detail_of is not None else None
+            if not ready and detail:
+                # Why it is not ready, in its own words (the relay: "not calibrated: ...").
+                reason = f"{reason}; {self.spec.service_id}: {detail}"
             if ready:
                 state = "ready"
             else:
@@ -866,6 +929,7 @@ class ServiceProcess:
             ready_reason=reason,
             state=state,
             state_detail=state_detail,
+            status_detail=detail,
         )
 
     @property

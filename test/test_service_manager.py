@@ -190,11 +190,49 @@ def test_pose_relay_readiness_follows_its_fresh_pose_heartbeat(monkeypatch):
             monitor._mark_seen(topic, Header())
         assert monitor.readiness() == (True, "ready")
 
-        # Stale motion capture or an unset rigid body stops the heartbeat.
+        # Stale motion capture, no calibration or an unset rigid body stops the heartbeat.
         now += 2.5
         ready, reason = monitor.readiness()
         assert ready is False
         assert reason == f"{topic} stale for 2.5s"
+    finally:
+        monitor.destroy()
+
+
+def test_the_pose_relays_health_is_its_status_detail_and_names_why_it_is_not_ready(monkeypatch):
+    from diagnostic_msgs.msg import DiagnosticStatus
+
+    from iii_drone_supervision.system_spec import get_system_profile
+
+    now = 100.0
+    monkeypatch.setattr(service_manager.time, "monotonic", lambda: now)
+    relay = get_system_profile("opti_track").service_map()["opti_track_pose_relay"]
+    assert relay.status_topic.topic == "/opti_track/pose_relay/health"
+    monitor = service_manager.ServiceReadinessMonitor(_FakeNode(), relay)
+    service = ServiceProcess.__new__(ServiceProcess)
+    service.spec = relay
+    service._monitor = monitor
+    service._lock = service_manager.Lock()
+    service._process = SimpleNamespace(poll=lambda: None, pid=4242)
+    for name, value in (("_start_count", 1), ("_exit_count", 0), ("_generation", 1), ("_command", "relay"),
+                        ("_log_path", None), ("_last_returncode", None)):
+        setattr(service, name, value)
+    try:
+        assert service.snapshot().status_detail is None
+        health = DiagnosticStatus()
+        health.message = "not calibrated: no calibration file at /cal/calibration.yaml; pose stream: ok"
+        monitor._status_monitor._mark(health)
+        snapshot = service.snapshot()
+        assert snapshot.status_detail == health.message
+        assert snapshot.ready is False
+        assert snapshot.ready_reason == (
+            "waiting for topic(s): /opti_track/pose_relay/fresh; opti_track_pose_relay: " + health.message
+        )
+
+        # A stale status is no detail.
+        now += 3.5
+        assert service.snapshot().status_detail is None
+        assert service.snapshot().ready_reason == "waiting for topic(s): /opti_track/pose_relay/fresh"
     finally:
         monitor.destroy()
 
