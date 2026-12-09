@@ -40,7 +40,7 @@ Visualization Manager:
     Value: true
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
-    Name: 'True structure (SIM world: pylon meshes, conductors yellow, ground)'
+    Name: 'True structure (SIM world: pylon meshes, conductors yellow)'
     Namespaces: {}
     Topic:
       Depth: 5

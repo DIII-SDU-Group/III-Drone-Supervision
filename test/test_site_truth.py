@@ -77,6 +77,59 @@ def test_world_projection_matches_px4_and_the_overview_provider_to_the_millimetr
         assert north == pytest.approx(x, abs=1e-3) and -west == pytest.approx(y, abs=1e-3)
 
 
+def _twin_geo():
+    """The workstation digital twin's geodesy (tools/digital_twin/iii_twin/geo.py), when checked out."""
+    path = _find("tools/digital_twin/iii_twin/geo.py")
+    if path is None:
+        return None
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    import sys
+
+    spec = spec_from_file_location("iii_twin_geo", path)
+    module = module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_site_points_far_from_the_origin_land_where_px4_puts_them_not_at_their_true_distance():
+    """PX4's local frame is sphere-metric (R = 6371 km): at 55.47 deg north true distances are 1.0012x (N) and
+    1.0034x (E) PX4's local metres. Every site
+    point (conductor samples, footprints, each mesh origin) goes through PX4's projection itself, so it lands
+    where PX4 puts that WGS84 position at any distance, not where a rigid true-metre transform would (17 cm off
+    at 50 m)."""
+    site = site_truth.parse_site({
+        "format": site_truth.SITE_FORMAT, "format_version": 2, "site": "t", "horizontal_datum": "WGS84",
+        "vertical_datum": {"name": "t"}, "ground": {"altitude_m": 16.0},
+        "conductors": [{"id": "c", "points": [list(site_truth.enu_to_geodetic(e, n, 9.0, 55.47, 10.33, 16.0))
+                                               for e, n in ((0.0, 0.0), (50.0, 0.0), (0.0, 50.0), (-60.0, 80.0))]}],
+        "pylons": [{"id": "p", "base_altitude_m": 16.0, "top_altitude_m": 26.0, "footprint": [[55.47, 10.33, 16.0]],
+                    "mesh": {"file": "p.stl", "yaw_deg": 0.0,
+                             "position": list(site_truth.enu_to_geodetic(-60.0, 80.0, 9.0, 55.47, 10.33, 16.0))}}],
+    })
+    o = origin(55.47, 10.33, 0.0)
+    world = site_truth.site_in_world(site, o)
+    points = world["conductors"]["c"]
+    # 50 m true east and 50 m true north of the origin, in PX4's local metres.
+    assert points[1][0] == pytest.approx(0.0, abs=0.01) and -points[1][1] == pytest.approx(50.0 / 1.0034, abs=0.01)
+    assert points[2][0] == pytest.approx(50.0 / 1.0012, abs=0.01) and points[2][1] == pytest.approx(0.0, abs=0.01)
+    assert 50.0 - (-points[1][1]) == pytest.approx(0.17, abs=0.01)  # what a rigid transform would get wrong
+    # Exactly PX4's MapProjection::project of each WGS84 position (PX4's own vectors: the test above).
+    for point, raw in zip(points, site.conductors[0].points):
+        north, west, _ = site_truth.gnss_to_world(raw.lat, raw.lon, raw.alt, o)
+        assert point[:2] == pytest.approx((north, west), abs=1e-9)
+        lat, lon, _ = site_truth.world_to_gnss(point[0], point[1], point[2], o)
+        assert (lat, lon) == pytest.approx((raw.lat, raw.lon), abs=1e-11)  # round trip, sub-millimetre
+    mesh = world["pylons"]["p"]["mesh"]
+    assert mesh["position"][:2] == pytest.approx(points[3][:2], abs=1e-6)  # the mesh origin: the same projection
+    twin = _twin_geo()
+    if twin is not None:  # the digital twin's exact conversion agrees to the micrometre
+        for point, raw in zip(points, site.conductors[0].points):
+            north, east = twin.px4_project(raw.lat, raw.lon, o.ref_lat_deg, o.ref_lon_deg)
+            assert (point[0], -point[1]) == pytest.approx((float(north), float(east)), abs=1e-6)
+
+
 def test_world_axes_are_north_west_up_about_a_float32_ref_alt():
     o = origin(55.0, 10.0, -0.91409206390380859)
     assert o.ref_alt_m == pytest.approx(-0.914092063903808, abs=1e-12)  # float32, as PX4 sends it
@@ -247,7 +300,8 @@ def test_the_site_meshes_exist_and_sit_on_the_pylon_boxes():
     """Each pylon's STL, placed by its world pose (SIM and real), fills its bounding box from the world's mesh."""
     site = site_truth.load_site(SITE)
     assert all(path.is_file() for path in site.mesh_paths()), site.mesh_paths()
-    assert site.ground_mesh is not None and site.ground_mesh.rgba is None  # the ground uses its texture
+    assert [p.name for p in site.mesh_paths()] == ["pylon.stl"]  # the pylons only: no ground or terrain
+    assert "mesh" not in yaml.safe_load(SITE.read_text())["ground"]
     o = origin(55.470206325183696, 10.329188222818917, -0.914)
     for alignment in (None, site.field_alignment):
         world = site_truth.site_in_world(site, o, alignment=alignment)
@@ -278,8 +332,7 @@ def _square_site(alignment: dict | None = None) -> site_truth.Site:
     raw = {
         "format": site_truth.SITE_FORMAT, "format_version": 2, "site": "test", "horizontal_datum": "WGS84",
         "vertical_datum": {"name": "test"},
-        "ground": {"altitude_m": 16.0, "mesh": {"file": "meshes/ground.dae", "position": geo(15, 0, 0),
-                                                "yaw_deg": 0.0, "scale": 0.5}},
+        "ground": {"altitude_m": 16.0},
         "conductors": [{"id": "c1", "radius_m": 0.0125, "points": [geo(0, 0, 8), geo(15, 0, 7), geo(30, 0, 8)]}],
         "pylons": [{"id": f"p{i}", "base_altitude_m": 16.0, "top_altitude_m": 26.0,
                     "footprint": [geo(x, -1, 0), geo(x + 2, -1, 0), geo(x + 2, 1, 0), geo(x, 1, 0)],
