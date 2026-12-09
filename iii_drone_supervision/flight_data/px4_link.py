@@ -65,7 +65,7 @@ def grpc_port_from_environment(environ: dict[str, str] | None = None) -> int:
     value = (environ if environ is not None else os.environ).get(GRPC_PORT_ENVIRONMENT, "")
     try:
         port = int(value)
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return DEFAULT_GRPC_PORT
     return port if 0 < port < 65536 else DEFAULT_GRPC_PORT
 
@@ -102,12 +102,12 @@ async def default_system_factory(address: str, port: int) -> Any:
 async def _port_open(address: str, port: int, timeout: float) -> bool:
     try:
         _reader, writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout)
-    except (OSError, asyncio.TimeoutError):
+    except (OSError, asyncio.TimeoutError):  # silent: absent or unreadable; the fallback stands in
         return False
     writer.close()
     try:
         await writer.wait_closed()
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         pass
     return True
 
@@ -125,7 +125,7 @@ async def _close_system(system: Any) -> None:
         result = close()
         if inspect.isawaitable(result):
             await asyncio.wait_for(result, 2.0)
-    except Exception:
+    except Exception:  # silent: teardown or cleanup, best effort
         pass
 
 
@@ -190,7 +190,7 @@ class Px4Link:
             ready.set()
             try:
                 loop.run_until_complete(self._main_task)
-            except BaseException:
+            except BaseException:  # silent: a status read never fails; the fallback stands in
                 pass
             finally:
                 try:
@@ -199,7 +199,7 @@ class Px4Link:
                         task.cancel()
                     if pending:
                         loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                except Exception:
+                except Exception:  # silent: teardown or cleanup, best effort
                     pass
                 loop.close()
 
@@ -213,7 +213,7 @@ class Px4Link:
         if loop is not None and task is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(task.cancel)
-            except RuntimeError:
+            except RuntimeError:  # silent: teardown or cleanup, best effort
                 pass
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
@@ -415,5 +415,5 @@ class Px4Link:
         if changed and self._on_telemetry is not None:
             try:
                 self._on_telemetry(telemetry)
-            except Exception:
+            except Exception:  # silent: reporting never fails its caller
                 pass

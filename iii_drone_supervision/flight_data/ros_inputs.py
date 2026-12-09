@@ -314,12 +314,12 @@ class RosInputs:
         if executor is not None:
             try:
                 executor.shutdown(timeout_sec=0.5)
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
         if node is not None:
             try:
                 node.destroy_node()
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
 
     def _run(self) -> None:

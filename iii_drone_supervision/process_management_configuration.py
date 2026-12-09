@@ -172,7 +172,7 @@ class ProcessManagementConfiguration:
             # Pop key from config_keys:
             try:
                 config_keys.remove(key)
-            except ValueError:
+            except ValueError:  # silent: not a valid value; the fallback stands in
                 pass
             
         if len(config_keys) > 0:

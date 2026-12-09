@@ -43,6 +43,10 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from ..log_setup import get_logger
+
+LOGGER = get_logger("iii.flight_data.px4_reboot")
+
 PX4_REBOOT_REFUSED = "PX4_REBOOT_REFUSED"
 PX4_REBOOT_IN_PROGRESS = "PX4_REBOOT_IN_PROGRESS"
 # Daemon commands refused while the flight controller reboots: they would
@@ -236,7 +240,7 @@ class Px4Rebooter:
             return
         try:
             self._on_event(name, fields)
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             pass
 
     def _seconds(self) -> float:
@@ -278,13 +282,13 @@ class Px4Rebooter:
     def _connected_since(self) -> float | None:
         try:
             return self._link.connected_since()
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def _connected(self) -> bool:
         try:
             return bool(self._link.telemetry().connected)
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return False
 
     def _wait(self, condition: Callable[[], bool], deadline: float) -> bool:
@@ -305,11 +309,11 @@ class Px4Rebooter:
         seconds = self._seconds()
         self._update(active=False, state="failed", error=error, seconds=seconds, detail=error)
         self._event("px4_reboot_failed", error=error, seconds=seconds)
-        print(f"[px4_reboot] failed after {seconds:.1f} s: {error}", flush=True)
+        LOGGER.warning(f"failed after {seconds:.1f} s: {error}")
 
     def _sequence(self) -> None:
         before = self._connected_since()
-        print("[px4_reboot] sending the reboot to PX4", flush=True)
+        LOGGER.info("sending the reboot to PX4")
         ack_error: str | None = None
         try:
             self._link.run(lambda system: system.action.reboot(), self._ack_timeout,
@@ -374,4 +378,4 @@ class Px4Rebooter:
         if heartbeat is not None:
             fields["heartbeat_after_seconds"] = heartbeat
         self._event("px4_reboot_completed", **fields)
-        print(f"[px4_reboot] PX4 is back with its parameters after {seconds:.1f} s", flush=True)
+        LOGGER.info(f"PX4 is back with its parameters after {seconds:.1f} s")

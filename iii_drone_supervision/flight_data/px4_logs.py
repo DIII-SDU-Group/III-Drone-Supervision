@@ -153,6 +153,9 @@ from .layout import (
     read_flight_yaml,
 )
 from .px4_link import Px4LinkUnavailable
+from ..log_setup import get_logger
+
+LOGGER = get_logger("iii.flight_data.px4_logs")
 
 # PX4 closes a log at the disarm that cuts the flight, a moment after the cut
 # opened the next flight; a log is assigned by its listed (last-written) time
@@ -241,7 +244,7 @@ class Px4LogEntry:
     def when(self) -> datetime | None:
         try:
             value = datetime.fromisoformat(self.date.replace("Z", "+00:00"))
-        except ValueError:
+        except ValueError:  # silent: not a valid value; the fallback stands in
             return None
         if value.year < 2000:
             return None
@@ -370,7 +373,7 @@ def partial_files(profile_root: Path) -> list[Path]:
 def _ledger_rows(profile_root: Path) -> list[dict]:
     try:
         lines = (Path(profile_root) / LEDGER_FILE).read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
     rows: list[dict] = []
     for line in lines:
@@ -403,7 +406,7 @@ def flight_px4_logs(flight_dir: Path) -> list[dict]:
 def _entry_key(entry: dict) -> tuple[str, int] | None:
     try:
         return (str(entry["file"]), int(entry.get("size") or 0))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -526,7 +529,7 @@ def ulog_span_seconds(path: Path) -> float | None:
             if newest is None:
                 stream.seek(16)
                 newest = _last_ulog_timestamp(stream.read(), 0, start)
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
     if newest is None:
         return None
@@ -661,7 +664,7 @@ def ulog_flown(path: Path) -> bool | None:
                             elif struct.unpack_from("<Q", buffer, at)[0] != 0:
                                 return True
                 position = end
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
     return False if subscribed and watched else None
 
@@ -680,7 +683,7 @@ def _iso_time(value: Any) -> str | None:
     for pattern in ("%Y-%m-%d_%H-%M-%SZ", "%Y-%m-%d_%H-%M-%S"):
         try:
             return datetime.strptime(text, pattern).replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except ValueError:
+        except ValueError:  # silent: not a valid value; the fallback stands in
             pass
     when = parse_iso8601(text.replace(" ", "T", 1))
     return when.strftime("%Y-%m-%dT%H:%M:%SZ") if when is not None else None
@@ -814,7 +817,7 @@ def _listed_date(entry: dict) -> Any:
         name = Path(str(entry.get("file") or "")).name
         try:
             when = datetime.strptime(name[:20], "%Y-%m-%d_%H-%M-%SZ").replace(tzinfo=timezone.utc)
-        except ValueError:
+        except ValueError:  # silent: not a valid value; the fallback stands in
             return None
     return when.date()
 
@@ -1334,7 +1337,7 @@ class Px4LogDownloader:
             return
         try:
             self._on_event(name, flight_id, fields)
-        except Exception:
+        except Exception:  # silent: reporting never fails its caller
             pass
 
     def _fail(self, message: str) -> None:
@@ -1382,7 +1385,7 @@ class Px4LogDownloader:
         getter = getattr(self._link, "connected_since", None)
         try:
             return getter() if callable(getter) else None
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def _closed_state(self) -> tuple[str, str] | None:
@@ -1547,13 +1550,13 @@ class Px4LogDownloader:
             with self._lock:
                 if self._listing_owed is None and self._retry is None:
                     self._retry = retry
-            print(f"[px4_logs] {retry.what} ({retry.reason}) failed, try {retry.tries}/{total}: {error}; "
-                  f"trying again in {delay:g} s", flush=True)
+            LOGGER.warning(f"{retry.what} ({retry.reason}) failed, try {retry.tries}/{total}: {error}; "
+                           f"trying again in {delay:g} s")
             self._set("idle", f"{retry.what} failed (try {retry.tries}/{total}): {error}; "
                               f"trying again in {delay:g} s")
             return
-        print(f"[px4_logs] {retry.what} ({retry.reason}) failed after {retry.tries} tries: {error}; "
-              "tried again at the next cut, link connect or pull", flush=True)
+        LOGGER.warning(f"{retry.what} ({retry.reason}) failed after {retry.tries} tries: {error}; "
+                       "tried again at the next cut, link connect or pull")
         fields = {"reason": retry.reason, "result": "failed", "tries": retry.tries, "error": error}
         if retry.kind == "listing":
             self._fail(f"listing PX4's logs failed after {retry.tries} tries: {error}")
@@ -1566,15 +1569,15 @@ class Px4LogDownloader:
     def _succeeded(self, retry: _Retry) -> None:
         on_try = f" on try {retry.tries}" if retry.tries > 1 else ""
         if retry.kind == "sd_card":
-            print(f"[px4_logs] PX4's SD card read ({retry.reason}){on_try}", flush=True)
+            LOGGER.info(f"PX4's SD card read ({retry.reason}){on_try}")
             self._emit("px4_sd_card", None, {"reason": retry.reason, "result": "read", "tries": retry.tries})
             self._set("idle", self._idle_detail())
             return
         with self._lock:
             sd_error = (self._sd_card or {}).get("error") if self._sd_card_reader is not None else None
         listed, _still, new = self._last_listing or ([], [], 0)
-        print(f"[px4_logs] PX4's logs listed ({retry.reason}){on_try}: {len(listed)} on PX4, {new} new"
-              + (f"; SD card: {sd_error}" if sd_error else ""), flush=True)
+        LOGGER.info(f"PX4's logs listed ({retry.reason}){on_try}: {len(listed)} on PX4, {new} new"
+                    + (f"; SD card: {sd_error}" if sd_error else ""))
         fields: dict[str, Any] = {"reason": retry.reason, "result": "listed", "tries": retry.tries,
                                   "logs": len(listed), "new": new}
         if sd_error:
@@ -1716,8 +1719,8 @@ class Px4LogDownloader:
                                   "reason": "torn"})
             if path.parent == px4_only_dir(root):
                 # A log of no flight: PX4 still has it; a pull names it again.
-                print(f"[px4_logs] {PX4_ONLY_DIRECTORY}/{path.name} was torn ({found_size} of {key[1]} bytes); "
-                      "deleted", flush=True)
+                LOGGER.warning(f"{PX4_ONLY_DIRECTORY}/{path.name} was torn ({found_size} of {key[1]} bytes); "
+                               "deleted")
                 self._emit("px4_log_torn", None, {"file": path.name, "size": key[1], "found_size": found_size,
                                                   "listed_as": key[0], "px4_only": True})
                 continue
@@ -2267,9 +2270,9 @@ class Px4LogDownloader:
         with self._lock:
             self._last_pulled = {"file": pulled_file, "flight_id": target.flight_id, "size_bytes": entry.size,
                                  "at": at, **({"px4_only": True} if target.px4_only else {})}
-        print(f"[px4_logs] PX4 log {entry.file_name} (id {entry.id}) pulled into "
-              + (f"flight {target.flight_id}" if target.flight_id else PX4_ONLY_DIRECTORY)
-              + f" as {pulled_file} in {elapsed:.0f} s", flush=True)
+        LOGGER.info(f"PX4 log {entry.file_name} (id {entry.id}) pulled into "
+                    + (f"flight {target.flight_id}" if target.flight_id else PX4_ONLY_DIRECTORY)
+                    + f" as {pulled_file} in {elapsed:.0f} s")
         self._emit("px4_log_pulled", target.flight_id, {
             "file": pulled_file, "size": entry.size, "seconds": round(elapsed, 1),
             "downloaded_as": target.listed_as or target.file,
@@ -2326,6 +2329,6 @@ def _listed_time_of(file_name: str) -> str | None:
     """The ISO time of a listed name (``YYYY-MM-DD_HH-MM-SSZ.ulg``)."""
     try:
         when = datetime.strptime(Path(file_name).name[:20], "%Y-%m-%d_%H-%M-%SZ")
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")

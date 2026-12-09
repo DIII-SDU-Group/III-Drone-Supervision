@@ -70,7 +70,7 @@ def current_boot_id(path: Path | None = None) -> str | None:
     """This OS boot's identity, or None when it cannot be read."""
     try:
         value = (path or BOOT_ID_PATH).read_text(encoding="ascii").strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # silent: absent or unreadable; the fallback stands in
         return None
     return value or None
 
@@ -85,7 +85,7 @@ def provisioned_profile(path: Path | None = None) -> str | None:
     path = path or runtime_env_path()
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
     for line in lines:
         if line.startswith("III_SYSTEM_PROFILE="):
@@ -131,7 +131,7 @@ class BootPolicy:
         document: dict[str, Any] = {"autoboot": True, "shutdown": None}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        except FileNotFoundError:  # silent: absent or unreadable; the fallback stands in
             return document
         except (OSError, ValueError) as exc:
             self.error = f"{self.path} could not be read ({exc}); auto-boot defaults to on"

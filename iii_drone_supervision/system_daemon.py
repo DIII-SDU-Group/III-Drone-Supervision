@@ -130,6 +130,7 @@ from dataclasses import dataclass
 import fcntl
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -138,7 +139,6 @@ import socketserver
 import sys
 from threading import Event, Lock, Thread
 import time
-import traceback
 
 from . import autoboot as autoboot_policy
 from . import lifecycle_gate
@@ -154,6 +154,51 @@ from .log_retention import (
     configured_max_bytes,
     write_bounded_log,
 )
+from .log_setup import configure_daemon_logging, get_logger
+
+LOGGER = get_logger("iii.daemon")
+
+
+class _DaemonStopLogs(logging.Filter):
+    """At a daemon stop, launch's SIGTERM handler logs four ERROR lines ("user
+    interrupted with ctrl-\\ (SIGTERM)", "using SIGTERM can result in orphaned
+    processes", "make sure no processes launched are still running", "run task
+    was canceled"). The stop is expected: one INFO line instead."""
+
+    SIGTERM_TEXTS = (
+        "using SIGTERM can result in orphaned processes",
+        "make sure no processes launched are still running",
+        "run task was canceled",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stopping = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self.stopping:
+            return True
+        message = record.getMessage()
+        if message.startswith("user interrupted with ctrl-"):
+            record.levelno, record.levelname = logging.INFO, "INFO"
+            record.msg, record.args = "the daemon stops: ending the launched processes", ()
+            return True
+        return not any(text in message for text in self.SIGTERM_TEXTS)
+
+
+def _closed_loop_unraisable_hook(previous):
+    """The launch's subprocess transports collected after the daemon's event
+    loop closed raise "Event loop is closed" in ``__del__`` (a 15-line
+    traceback each, 14 at a stop): one DEBUG line each instead."""
+
+    def hook(unraisable) -> None:
+        exc = unraisable.exc_value
+        if isinstance(exc, RuntimeError) and str(exc) == "Event loop is closed":
+            LOGGER.debug("transport collected after the event loop closed: %r", unraisable.object)
+            return
+        previous(unraisable)
+
+    return hook
 
 
 def default_socket_path() -> Path:
@@ -184,7 +229,7 @@ def _daemon_lock(socket_path: Path):
         lock_file.close()
         try:
             lock_path.unlink()
-        except FileNotFoundError:
+        except FileNotFoundError:  # silent: teardown or cleanup, best effort
             pass
 
 
@@ -266,7 +311,7 @@ def _gate(flight_data, command: str) -> dict | None:
     try:
         return flight_data.command_gate(command)
     except Exception as exc:  # pragma: no cover - defensive runtime path
-        print(f"[system_daemon] flight data gate failed: {exc}", flush=True)
+        LOGGER.warning("flight data gate failed: %s; the command is not gated", exc)
         return None
 
 
@@ -294,7 +339,7 @@ def _request_timeout(request: dict) -> float:
             request.get("daemon_timeout_sec")
             or os.environ.get("III_SYSTEM_DAEMON_REQUEST_TIMEOUT_SEC", str(DEFAULT_REQUEST_TIMEOUT_S))
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # silent: not a valid value; the fallback stands in
         return DEFAULT_REQUEST_TIMEOUT_S
 
 
@@ -343,12 +388,13 @@ def _lifecycle_refusal(manager, request: dict, flight_data=None, arming_holds=No
     remaining = lifecycle_gate.blocking(found, force=bool(request.get("force")))
     if remaining:
         reply = lifecycle_gate.refusal_reply(command, what, found, remaining)
-        print(f"[system_daemon] {reply['error']}", flush=True)
+        # An expected refusal (in flight, the authority's holds): one line.
+        LOGGER.warning("%s", reply['error'])
         return reply, []
     forced = [refusal.as_dict() for refusal in found]
     if forced:
-        print(f"[system_daemon] {command.replace('_', ' ')}: --force overrode: "
-              + "; ".join(refusal["reason"] for refusal in forced), flush=True)
+        LOGGER.warning("%s: --force overrode: %s", command.replace('_', ' '),
+                       "; ".join(refusal["reason"] for refusal in forced))
     return None, forced
 
 
@@ -370,7 +416,7 @@ def _running_entities(manager) -> list[str]:
     try:
         return sorted(running())
     except Exception as exc:  # pragma: no cover - defensive runtime path
-        print(f"[system_daemon] reading the running entities failed: {exc}", flush=True)
+        LOGGER.warning("reading the running entities failed: %s", exc)
         return []
 
 
@@ -387,7 +433,7 @@ def _px4_reboot(manager, flight_data, request: dict, *, lifecycle=()) -> dict:
             running=_running_entities(manager),
         )
     except Exception as exc:  # never fail the daemon
-        traceback.print_exc()
+        LOGGER.exception("the PX4 reboot request failed")
         return {"ok": False, "error": f"the PX4 reboot request failed: {exc}"}
     if not reply.get("ok"):
         return reply
@@ -429,6 +475,9 @@ def _progress_command(progress: LifecycleProgress | None, request: dict) -> dict
         return {"ok": False, "error": f"invalid lifecycle progress request: {exc}"}
 
 
+_STATUS_FAILURE: dict[str, str] = {}
+
+
 def _status_reply(manager, flight_data=None, *, visualization=None, arming_holds=None, autoboot=None,
                   progress: LifecycleProgress | None = None) -> dict:
     """``status``: the system, flight data, visualization, arming, software, auto-boot and
@@ -436,8 +485,14 @@ def _status_reply(manager, flight_data=None, *, visualization=None, arming_holds
     try:
         status = manager.status()
     except Exception as exc:  # pragma: no cover - exercised in integration tests
-        traceback.print_exc()
+        # Polled every second: the traceback once per failure text.
+        failure = f"{type(exc).__name__}: {exc}"
+        if _STATUS_FAILURE.get("text") != failure:
+            LOGGER.exception("status failed")
+        _STATUS_FAILURE["text"] = failure
         return {"ok": False, "error": str(exc)}
+    if _STATUS_FAILURE.pop("text", None) is not None:
+        LOGGER.info("status recovered")
     status["flight_data"] = _flight_data_status(flight_data)
     status["visualization"] = _visualization_status(visualization)
     status["arming"] = _arming_status(arming_holds)
@@ -482,7 +537,7 @@ def _autoboot_command(autoboot, request: dict) -> dict:
         snapshot = autoboot.set_enabled(enabled)
     except Exception as exc:  # never fail the daemon
         return {"ok": False, "error": f"switching auto-boot failed: {exc}"}
-    print(f"[system_daemon] auto-boot switched {'on' if enabled else 'off'}", flush=True)
+    LOGGER.info("auto-boot switched %s", "on" if enabled else "off")
     return {"ok": True, "result": {"autoboot": snapshot}}
 
 
@@ -549,14 +604,30 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
         else:
             response = self.server.dispatch(request)  # type: ignore[attr-defined]
+        _log_immediate_request(request, response)
         try:
             self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError):  # silent: the client went away
             # The caller can legitimately time out or disconnect while a
             # bounded lifecycle command is still completing. The command
             # result remains available from daemon state; avoid an unhandled
             # socketserver traceback that obscures the actual lifecycle logs.
             return
+
+
+def _log_immediate_request(request: dict, response: dict | None) -> None:
+    """One line per state-changing request answered at once (PX4 reboot, PX4 log download)."""
+    command = request.get("command")
+    if command == "px4_reboot" and not request.get("check"):
+        subject = f"px4_reboot (force={bool(request.get('force'))})"
+    elif command == "flight_data_px4_download" and not request.get("list"):
+        subject = "flight_data_px4_download"
+    else:
+        return
+    if (response or {}).get("ok"):
+        LOGGER.info("request %s accepted", subject)
+    else:
+        LOGGER.info("request %s refused: %s", subject, (response or {}).get("error"))
 
 
 @dataclass
@@ -681,7 +752,7 @@ class _DaemonRuntime:
         try:
             reporter.finish(ok=ok, error=error, result=summary)
         except Exception as exc:  # pragma: no cover - progress never fails a command
-            print(f"[system_daemon] finishing the lifecycle progress failed: {exc}", flush=True)
+            LOGGER.warning("finishing the lifecycle progress failed: %s", exc)
 
     def _record_boot_intent(self, command, request: dict, response: dict | None) -> None:
         """An explicit shutdown holds III down through later daemon starts; an explicit boot lifts that."""
@@ -692,13 +763,12 @@ class _DaemonRuntime:
         try:
             if command == "shutdown":
                 self.autoboot.policy.record_shutdown(_reason(request))
-                print("[system_daemon] operator shutdown recorded: III stays down until iii system boot "
-                      "or a power cycle", flush=True)
+                LOGGER.info("operator shutdown recorded: III stays down until iii system boot or a power cycle")
             elif self.manager.booted:
                 self._report_cleared_hold()
                 self.autoboot.policy.clear_shutdown()
         except Exception as exc:  # never fail the command
-            print(f"[system_daemon] recording the {command} for auto-boot failed: {exc}", flush=True)
+            LOGGER.warning("recording the %s for auto-boot failed: %s", command, exc)
 
     def _report_cleared_hold(self) -> None:
         """Once: the hold this daemon start cleared after a power cycle, in the open flight's timeline."""
@@ -717,7 +787,7 @@ class _DaemonRuntime:
         """One auto-boot attempt, serialized with the operator's commands like one of them."""
         autoboot = self.autoboot
         profile = autoboot.begin()
-        print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+        LOGGER.info("auto-boot: %s", autoboot.detail)
         request = {
             "command": "boot", "profile": profile, "reason": "auto-boot at daemon start",
             "title": f"Auto-boot ({profile}, attempt {autoboot.attempts})", "source": "auto-boot",
@@ -746,13 +816,13 @@ class _DaemonRuntime:
                     self._lifecycle.remove("boot")
         if response.get("ok") and getattr(self.manager, "booted", False):
             autoboot.succeeded(response.get("result"))
-            print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+            LOGGER.info("auto-boot: %s", autoboot.detail)
             self._report_cleared_hold()
             self._flight_event("auto_boot", profile=profile, attempt=autoboot.attempts, outcome="booted")
             return
         error = str(response.get("error") or "the boot did not leave III booted")
         delay = autoboot.failed(error)
-        print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+        LOGGER.info("auto-boot: %s", autoboot.detail)
         self._flight_event(
             "auto_boot", profile=profile, attempt=autoboot.attempts,
             outcome="retrying" if delay is not None else "failed", error=error,
@@ -765,7 +835,7 @@ class _DaemonRuntime:
         try:
             return list(due())
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_daemon] reading the due recovery attempts failed: {exc}", flush=True)
+            LOGGER.warning("reading the due recovery attempts failed: %s", exc)
             return []
 
     async def _recovery_attempt(self, entity_id: str) -> None:
@@ -792,7 +862,7 @@ class _DaemonRuntime:
             result = await asyncio.to_thread(manager.run_recovery_attempt, entity_id)
             response = {"ok": True, "result": result}
         except Exception as exc:  # pragma: no cover - run_recovery_attempt reports its own failures
-            traceback.print_exc()
+            LOGGER.exception("automatic recovery of %s failed", entity_id)
             response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             self._end_operation(reporter, response)
@@ -807,7 +877,7 @@ class _DaemonRuntime:
         try:
             event(name, **fields)
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_daemon] flight event {name} failed: {exc}", flush=True)
+            LOGGER.warning("flight event %s failed: %s", name, exc)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -830,7 +900,7 @@ class _DaemonRuntime:
         try:
             owner = holds.acquire(LIFECYCLE_HOLD, reason, _request_timeout(request))
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_daemon] WARN: holding arming for {command} failed: {exc}", flush=True)
+            LOGGER.warning("holding arming for %s failed: %s", command, exc)
             return None, {"held": False, "detail": f"holding arming failed: {exc}"}
         unreachable = None
         check = getattr(holds, "unreachable", None)
@@ -840,14 +910,14 @@ class _DaemonRuntime:
             except Exception as exc:  # pragma: no cover - defensive runtime path
                 unreachable = str(exc)
         if unreachable is not None and getattr(self.manager, "booted", False):
-            print(f"[system_daemon] WARN: {command} runs without an arming hold: {unreachable}", flush=True)
+            LOGGER.warning("%s runs without an arming hold: %s", command, unreachable)
         return owner, {"owner": owner, "held": unreachable is None, "detail": unreachable or "held"}
 
     def _release_hold(self, owner: str) -> None:
         try:
             self.arming_holds.release_owner(owner)
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_daemon] releasing the lifecycle arming hold failed: {exc}", flush=True)
+            LOGGER.warning("releasing the lifecycle arming hold failed: %s", exc)
 
 
 async def _maybe_await(result):
@@ -886,9 +956,32 @@ def _command_refusal(manager, request: dict, flight_data=None, arming_holds=None
     """Why a queued command must not run now: a PX4 log download, a reboot, or in flight."""
     refusal = _gate(flight_data, request.get("command"))
     if refusal is not None:
+        LOGGER.info("request %s refused: %s", request.get("command"), refusal.get("error"))
         return refusal
     reply, _forced = _lifecycle_refusal(manager, request, flight_data, arming_holds, autoboot)
     return reply
+
+
+def _request_context(request: dict) -> str:
+    """The fields of a lifecycle request worth a log line."""
+    fields = []
+    for key in ("profile", "reason", "select_nodes", "service_id", "source", "force"):
+        value = request.get(key)
+        if value not in (None, "", [], False):
+            fields.append(f"{key}={value}")
+    return f" ({', '.join(fields)})" if fields else ""
+
+
+def _exception_text(exc: BaseException) -> str:
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc)
+
+
+# Raised by the manager's guards for an expected refusal (not booted, already
+# booted with another profile, unknown entity or profile): one WARNING line,
+# no traceback (the logging audit's S3).
+REFUSAL_EXCEPTIONS = (RuntimeError, KeyError, ValueError)
 
 
 async def _handle_request(
@@ -896,119 +989,148 @@ async def _handle_request(
     autoboot=None, gated: bool = False,
 ) -> dict:
     command = request["command"]
+    logged = command in LIFECYCLE_COMMANDS
+    if logged:
+        LOGGER.info("request %s%s", command, _request_context(request))
+    started = time.monotonic()
     if not gated:
         refusal = _command_refusal(manager, request, flight_data, arming_holds, autoboot)
         if refusal is not None:
             return refusal
     try:
-        if command == "ping":
-            return {"ok": True, "result": {"booted": manager.booted}}
-        if command == "boot":
-            return {
-                "ok": True,
-                "result": await _maybe_await(manager.boot(request["profile"], reason=_reason(request))),
-            }
-        if command == "start":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.start,
-                    activate=request["activate"],
+        response = await _run_request(
+            manager, request, flight_data, visualization=visualization, arming_holds=arming_holds,
+            autoboot=autoboot,
+        )
+    except REFUSAL_EXCEPTIONS as exc:
+        LOGGER.warning("request %s refused: %s", command, _exception_text(exc))
+        LOGGER.debug("request %s refusal", command, exc_info=exc)
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # pragma: no cover - exercised in integration tests
+        LOGGER.exception("request %s failed", command)
+        return {"ok": False, "error": str(exc)}
+    if response is None:
+        LOGGER.warning("unknown request %s", command)
+        return {"ok": False, "error": f"Unknown command: {command}"}
+    if logged:
+        elapsed = time.monotonic() - started
+        if response.get("ok"):
+            LOGGER.info("request %s done: ok in %.1f s", command, elapsed)
+        else:
+            LOGGER.warning("request %s failed in %.1f s: %s", command, elapsed, response.get("error"))
+    return response
+
+
+async def _run_request(
+    manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None,
+    autoboot=None,
+) -> dict | None:
+    """The reply of ``request`` (None for an unknown command); guards raise."""
+    command = request["command"]
+    if command == "ping":
+        return {"ok": True, "result": {"booted": manager.booted}}
+    if command == "boot":
+        return {
+            "ok": True,
+            "result": await _maybe_await(manager.boot(request["profile"], reason=_reason(request))),
+        }
+    if command == "start":
+        return {
+            "ok": True,
+            "result": await asyncio.to_thread(
+                manager.start,
+                activate=request["activate"],
+                select_nodes=request["select_nodes"],
+                include_dependencies=request["include_dependencies"],
+            ),
+        }
+    if command == "stop":
+        return {
+            "ok": True,
+            "result": await asyncio.to_thread(
+                manager.stop,
+                cleanup=request["cleanup"],
+                select_nodes=request["select_nodes"],
+                include_dependencies=request["include_dependencies"],
+                reason=_reason(request),
+            ),
+        }
+    if command == "restart":
+        return {
+            "ok": True,
+            "result": await _maybe_await(
+                manager.restart(
+                    cold=request["cold"],
                     select_nodes=request["select_nodes"],
                     include_dependencies=request["include_dependencies"],
-                ),
-            }
-        if command == "stop":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.stop,
-                    cleanup=request["cleanup"],
+                )
+            ),
+        }
+    if command == "shutdown":
+        return {
+            "ok": True,
+            "result": await _maybe_await(
+                manager.shutdown_runtime(
                     select_nodes=request["select_nodes"],
                     include_dependencies=request["include_dependencies"],
                     reason=_reason(request),
-                ),
-            }
-        if command == "restart":
-            return {
-                "ok": True,
-                "result": await _maybe_await(
-                    manager.restart(
-                        cold=request["cold"],
-                        select_nodes=request["select_nodes"],
-                        include_dependencies=request["include_dependencies"],
-                    )
-                ),
-            }
-        if command == "shutdown":
-            return {
-                "ok": True,
-                "result": await _maybe_await(
-                    manager.shutdown_runtime(
-                        select_nodes=request["select_nodes"],
-                        include_dependencies=request["include_dependencies"],
-                        reason=_reason(request),
-                    )
-                ),
-            }
-        if command == "status":
-            return await asyncio.to_thread(
-                _status_reply, manager, flight_data, visualization=visualization, arming_holds=arming_holds,
-                autoboot=autoboot,
-            )
-        if command == "flight_data_status":
-            return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
-        if command == "kill_session":
-            return {"ok": True, "result": {"allowed": True}}
-        if command == "flight_data_px4_download":
-            return _px4_download(flight_data, request)
-        if command == "px4_reboot":
-            return _px4_reboot(manager, flight_data, request)
-        if command == "px4_reboot_status":
-            return _px4_reboot_status(flight_data)
-        if command == "runtime_status":
-            return {"ok": True, "result": manager.runtime_snapshot()}
-        if command == "autoboot":
-            return _autoboot_command(autoboot, request)
-        if command == "lifecycle_check":
-            return _lifecycle_check(manager, request, flight_data, arming_holds, autoboot)
-        if command == "list_nodes":
-            return {"ok": True, "result": {"managed_nodes": manager.managed_node_ids()}}
-        if command == "list_services":
-            return {"ok": True, "result": {"services": manager.service_ids()}}
-        if command == "service_start":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.service_start, request["service_id"]
-                ),
-            }
-        if command == "service_stop":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.service_stop, request["service_id"]
-                ),
-            }
-        if command == "service_restart":
-            return {
-                "ok": True,
-                "result": await asyncio.to_thread(
-                    manager.service_restart, request["service_id"]
-                ),
-            }
-        if command == "tmux_spec":
-            return {"ok": True, "result": manager.tmux_session_spec()}
-        if command == "log_dir":
-            return {
-                "ok": True,
-                "result": {"log_dir": manager.log_dir(request["entity_id"])},
-            }
-    except Exception as exc:  # pragma: no cover - exercised in integration tests
-        traceback.print_exc()
-        return {"ok": False, "error": str(exc)}
-
-    return {"ok": False, "error": f"Unknown command: {command}"}
+                )
+            ),
+        }
+    if command == "status":
+        return await asyncio.to_thread(
+            _status_reply, manager, flight_data, visualization=visualization, arming_holds=arming_holds,
+            autoboot=autoboot,
+        )
+    if command == "flight_data_status":
+        return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
+    if command == "kill_session":
+        return {"ok": True, "result": {"allowed": True}}
+    if command == "flight_data_px4_download":
+        return _px4_download(flight_data, request)
+    if command == "px4_reboot":
+        return _px4_reboot(manager, flight_data, request)
+    if command == "px4_reboot_status":
+        return _px4_reboot_status(flight_data)
+    if command == "runtime_status":
+        return {"ok": True, "result": manager.runtime_snapshot()}
+    if command == "autoboot":
+        return _autoboot_command(autoboot, request)
+    if command == "lifecycle_check":
+        return _lifecycle_check(manager, request, flight_data, arming_holds, autoboot)
+    if command == "list_nodes":
+        return {"ok": True, "result": {"managed_nodes": manager.managed_node_ids()}}
+    if command == "list_services":
+        return {"ok": True, "result": {"services": manager.service_ids()}}
+    if command == "service_start":
+        return {
+            "ok": True,
+            "result": await asyncio.to_thread(
+                manager.service_start, request["service_id"]
+            ),
+        }
+    if command == "service_stop":
+        return {
+            "ok": True,
+            "result": await asyncio.to_thread(
+                manager.service_stop, request["service_id"]
+            ),
+        }
+    if command == "service_restart":
+        return {
+            "ok": True,
+            "result": await asyncio.to_thread(
+                manager.service_restart, request["service_id"]
+            ),
+        }
+    if command == "tmux_spec":
+        return {"ok": True, "result": manager.tmux_session_spec()}
+    if command == "log_dir":
+        return {
+            "ok": True,
+            "result": {"log_dir": manager.log_dir(request["entity_id"])},
+        }
+    return None
 
 
 def serve(socket_path: Path) -> None:
@@ -1023,16 +1145,16 @@ def serve(socket_path: Path) -> None:
             arming_holds = ArmingHolds()
             arming_holds.start()
         except Exception:  # arming holds never keep the daemon from serving
-            traceback.print_exc()
+            LOGGER.exception("arming hold client unavailable; the daemon serves without it")
         autoboot = None
         try:
             # Decided once, at this daemon start (docs: "Auto-boot").
             autoboot = autoboot_policy.at_daemon_start()
             if autoboot.cleared_shutdown_note:
-                print(f"[system_daemon] auto-boot: {autoboot.cleared_shutdown_note}", flush=True)
-            print(f"[system_daemon] auto-boot: {autoboot.state}: {autoboot.detail}", flush=True)
+                LOGGER.info("auto-boot: %s", autoboot.cleared_shutdown_note)
+            LOGGER.info("auto-boot: %s: %s", autoboot.state, autoboot.detail)
         except Exception:  # auto-boot never keeps the daemon from serving
-            traceback.print_exc()
+            LOGGER.exception("auto-boot unavailable; the daemon serves without it")
         runtime = _DaemonRuntime(manager, arming_holds=arming_holds, autoboot=autoboot)
         flight_data = None
         viz = None
@@ -1052,7 +1174,7 @@ def serve(socket_path: Path) -> None:
             runtime.flight_data = flight_data
             flight_data.start()
         except Exception:  # flight data never keeps the daemon from serving
-            traceback.print_exc()
+            LOGGER.exception("flight data unavailable; the daemon serves without it")
         try:
             # Off until `iii viz start`; its output goes to the open flight.
             viz = visualization.VisualizationController(
@@ -1060,7 +1182,7 @@ def serve(socket_path: Path) -> None:
             )
             runtime.visualization = viz
         except Exception:  # visualization never keeps the daemon from serving
-            traceback.print_exc()
+            LOGGER.exception("live visualization unavailable; the daemon serves without it")
         server = _DaemonServer(str(socket_path), manager, flight_data, viz)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
         server.runtime = runtime  # type: ignore[attr-defined]
@@ -1069,9 +1191,14 @@ def serve(socket_path: Path) -> None:
         )
         server_thread.start()
 
+        stop_logs = _DaemonStopLogs()
+        logging.getLogger("launch").addFilter(stop_logs)
+        sys.unraisablehook = _closed_loop_unraisable_hook(sys.unraisablehook)
+
         def request_stop(signum, frame):
             del frame
-            print(f"System daemon received signal {signum}; stopping.", flush=True)
+            LOGGER.info("received signal %s; stopping", signal.Signals(signum).name)
+            stop_logs.stopping = True
             runtime.stop()
 
         previous_handlers = {
@@ -1117,6 +1244,7 @@ def main(argv: list[str] | None = None) -> int:
     if configured == "-":
         # Under systemd: log to the journal, which flight data copies into
         # the open flight's logs/journal/.
+        configure_daemon_logging()
         serve(Path(args.socket))
         return 0
     daemon_log = Path(
@@ -1130,6 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
     stream = BoundedLogStream(daemon_log, max_bytes)
     sys.stdout = stream
     sys.stderr = stream
+    configure_daemon_logging(journal=False)
     serve(Path(args.socket))
     return 0
 

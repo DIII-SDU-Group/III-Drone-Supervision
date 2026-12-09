@@ -98,7 +98,7 @@ def read_timeline(path: Path) -> list[dict]:
     events = []
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
     for line in text.splitlines():
         try:

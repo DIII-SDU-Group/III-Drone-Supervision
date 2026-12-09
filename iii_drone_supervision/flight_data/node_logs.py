@@ -111,7 +111,7 @@ class FlightLogRouter:
             try:
                 stream.flush()
                 os.fsync(stream.fileno())
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
         self._dirty.clear()
         self._last_fsync = self._clock()
@@ -132,7 +132,7 @@ class FlightLogRouter:
                 self._partial[entity_id] = rest
             try:
                 self._append(entity_id, complete)
-            except OSError:
+            except OSError:  # silent: absent or unreadable; the fallback stands in
                 return
             if self._clock() - self._last_fsync >= self._fsync_period_s:
                 self._fsync_dirty()
@@ -146,7 +146,7 @@ class FlightLogRouter:
         for stream in self._files.values():
             try:
                 stream.close()
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
         self._files.clear()
         self._sizes.clear()
@@ -168,7 +168,7 @@ class FlightLogRouter:
             for entity_id, rest in list(self._partial.items()):
                 try:
                     self._append(entity_id, rest + b"\n")
-                except OSError:
+                except OSError:  # silent: teardown or cleanup, best effort
                     pass
             self._partial.clear()
             self._close_files()

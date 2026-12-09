@@ -228,7 +228,7 @@ def _installed_manifest_directory() -> Path | None:
         from ament_index_python.packages import get_package_share_directory
 
         return Path(get_package_share_directory(PACKAGE_NAME)).joinpath(*MANIFEST_DIRECTORY)
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return None
 
 
@@ -355,7 +355,7 @@ def flight_recorder_executable(environ: dict[str, str] | None = None) -> str | N
         from ament_index_python.packages import get_package_prefix
 
         prefix = Path(get_package_prefix(FLIGHT_RECORDER_PACKAGE))
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return None
     candidate = prefix / "lib" / FLIGHT_RECORDER_PACKAGE / FLIGHT_RECORDER_EXECUTABLE
     if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -407,7 +407,11 @@ def recorder_parameters_yaml(
 
 
 def build_flight_recorder_command(executable: str, parameters_path: Path) -> list[str]:
-    return [executable, "--ros-args", "--params-file", str(parameters_path)]
+    # Its console output (output.log) keeps every "Subscribed to topic" line,
+    # which the recording health reads (_read_topics); /rosout does not: about
+    # 150 lines at each recording start were 20-35 % of a flight's /rosout,
+    # and metadata.yaml lists the topics.
+    return [executable, "--ros-args", "--params-file", str(parameters_path), "--disable-rosout-logs"]
 
 
 def restart_backoff_s(failures: int) -> float:
@@ -430,7 +434,7 @@ def _directory_size(path: Path) -> int:
 def _storage_files(bag_dir: Path) -> list[Path]:
     try:
         return [entry for entry in Path(bag_dir).iterdir() if entry.suffix in (".mcap", ".db3")]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
 
 
@@ -449,7 +453,7 @@ def _needs_metadata(bag_dir: Path) -> bool:
     """No ``metadata.yaml``, or an empty one (written but not synced before a power loss)."""
     try:
         return (Path(bag_dir) / "metadata.yaml").stat().st_size == 0
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return True
 
 
@@ -457,7 +461,7 @@ def sync_bag(bag_dir: Path) -> None:
     """fsync every file of a bag, then the folder."""
     try:
         entries = [entry for entry in Path(bag_dir).iterdir() if entry.is_file()]
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return
     for entry in entries:
         try:
@@ -466,7 +470,7 @@ def sync_bag(bag_dir: Path) -> None:
             continue
         try:
             os.fsync(descriptor)
-        except OSError:
+        except OSError:  # silent: teardown or cleanup, best effort
             pass
         finally:
             os.close(descriptor)
@@ -479,7 +483,7 @@ def bag_directories(flight_dir: Path) -> list[Path]:
     found = []
     try:
         entries = list(Path(flight_dir).iterdir())
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
     for entry in entries:
         if entry.is_dir() and (entry.name == base or re.fullmatch(rf"{base}_\d+", entry.name)):
@@ -520,7 +524,7 @@ def reindex_bag(bag_dir: Path, *, run: Callable[..., Any] = subprocess.run, time
             timeout=timeout_s,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):  # silent: absent or unreadable; the fallback stands in
         return False
     return result.returncode == 0
 
@@ -689,7 +693,7 @@ class BagRecorder:
     def _signal(self, recording: _Recording, signum: int) -> None:
         try:
             self._killpg(recording.process.pid, signum)
-        except (ProcessLookupError, PermissionError, OSError):
+        except (ProcessLookupError, PermissionError, OSError):  # silent: the process is already gone
             pass
 
     def _stop_recording(self, recording: _Recording, timeout_s: float) -> RecorderEvent:
@@ -714,7 +718,7 @@ class BagRecorder:
                         error += " (it has not exited yet)"
         try:
             recording.log_stream.close()
-        except OSError:
+        except OSError:  # silent: teardown or cleanup, best effort
             pass
         self._read_topics(recording)
         self._sync(recording.bag_dir)
@@ -745,7 +749,7 @@ class BagRecorder:
             with recording.output_log.open("rb") as stream:
                 stream.seek(recording.log_offset)
                 chunk = stream.read()
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return
         last_newline = chunk.rfind(b"\n")
         if last_newline < 0:
@@ -834,7 +838,7 @@ class BagRecorder:
                     self._active = None
                     try:
                         recording.log_stream.close()
-                    except OSError:
+                    except OSError:  # silent: teardown or cleanup, best effort
                         pass
                     ran = self._clock() - recording.started_mono
                     self._failures = 1 if ran >= self._healthy_after_s else self._failures + 1

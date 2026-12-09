@@ -53,6 +53,10 @@ import threading
 import time
 from typing import Any, Callable
 
+from ..log_setup import get_logger
+
+LOGGER = get_logger("iii.flight_data.px4_clock")
+
 # PX4's GPS driver threshold (SET_CLOCK_DRIFT_TIME_S).
 DRIFT_THRESHOLD_SECONDS = 5.0
 CHECK_INTERVAL_SECONDS = 30.0
@@ -127,7 +131,7 @@ def parse_chronyc_tracking(
     leap_status = fields[13]
     try:
         offset = float(fields[4])
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return ClockSyncState(
             True, False, "unrecognized chronyc system time offset",
             leap_status=leap_status, reference=reference,
@@ -191,7 +195,7 @@ def parse_date_output(text: str) -> datetime | None:
     try:
         return datetime(int(year), _MONTHS.index(month) + 1, int(day), int(hour),
                         int(minute), int(second), tzinfo=timezone.utc)
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return None
 
 
@@ -369,13 +373,13 @@ class Px4ClockKeeper:
         getter = getattr(self._link, "gps_fix", None)
         try:
             return getter() if callable(getter) else None
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def _armed(self) -> bool | None:
         try:
             return self._link.telemetry().armed
-        except Exception:
+        except Exception:  # silent: a status read never fails; the fallback stands in
             return None
 
     def _loop(self) -> None:
@@ -410,7 +414,7 @@ class Px4ClockKeeper:
         if self._read_ok:
             if failures:
                 when = f"on try {failures + 1}" if failures < total else "again"
-                print(f"[px4_clock] PX4's clock read {when}", flush=True)
+                LOGGER.info(f"PX4's clock read {when}")
             return self._monotonic() + self._interval, 0
         if failures >= total:
             return self._monotonic() + self._interval, failures
@@ -419,11 +423,11 @@ class Px4ClockKeeper:
             error = self._last_error or "PX4's time was not read"
         if failures < total and self._armed() is False:
             delay = self._retry_delays[failures - 1]
-            print(f"[px4_clock] PX4 clock check failed, try {failures}/{total}: {error}; "
-                  f"trying again in {delay:g} s", flush=True)
+            LOGGER.warning(f"PX4 clock check failed, try {failures}/{total}: {error}; "
+                           f"trying again in {delay:g} s")
             return self._monotonic() + delay, failures
-        print(f"[px4_clock] PX4 clock check failed (try {failures}): {error}; "
-              f"checked every {self._interval:g} s from now", flush=True)
+        LOGGER.warning(f"PX4 clock check failed (try {failures}): {error}; "
+                       f"checked every {self._interval:g} s from now")
         return self._monotonic() + self._interval, total
 
     def check_now(self) -> ClockDecision | None:
@@ -526,7 +530,7 @@ class Px4ClockKeeper:
                         ),
                     },
                 )
-            except Exception:
+            except Exception:  # silent: a status read never fails; the fallback stands in
                 pass
 
 

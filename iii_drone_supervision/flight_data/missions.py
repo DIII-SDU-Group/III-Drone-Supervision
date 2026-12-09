@@ -58,7 +58,7 @@ def catalog_directories() -> list[Path]:
         from ament_index_python.packages import get_package_share_directory
 
         share = Path(get_package_share_directory("iii_drone_mission"))
-    except Exception:
+    except Exception:  # silent: not installed in this environment; the fallback stands in
         return []
     found = [share / "mission_catalog"]
     variants = share / "mission_catalog_variants"
@@ -74,7 +74,7 @@ def _sha256(data: bytes) -> str:
 def _load_catalog(directory: Path) -> dict | None:
     try:
         value = json.loads((directory / "catalog.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # silent: absent or unreadable; the fallback stands in
         return None
     return value if isinstance(value, dict) else None
 

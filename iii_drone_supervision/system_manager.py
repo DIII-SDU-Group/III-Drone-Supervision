@@ -9,7 +9,6 @@ from threading import Event, Lock, Thread
 import time
 import os
 import signal
-import traceback
 import uuid
 
 from launch import LaunchDescription, LaunchService
@@ -43,6 +42,7 @@ from .service_manager import ServiceProcess
 from .supervisor import Supervisor
 from .system_spec import DISABLE_ROS_FILE_LOGGING, get_system_profile, resolve_ros_params_file
 from .tmux_spec import get_tmux_session_spec
+from .log_setup import get_logger
 
 try:
     from iii_drone_interfaces.msg import SubsystemHealthStatus, SystemHealthStatus
@@ -55,6 +55,8 @@ try:
 except Exception:  # pragma: no cover - host-side unit tests without diagnostic_msgs
     DiagnosticStatus = None
 
+
+LOGGER = get_logger("iii.system_manager")
 
 SYSTEM_HEALTH_TOPIC = "/supervision/system_health"
 # The health is republished this often (and on every change), so a reader
@@ -94,7 +96,7 @@ def service_label(service_id: str) -> str:
 def boot_settle_seconds() -> float:
     try:
         return max(0.0, float(os.environ.get(BOOT_SETTLE_ENV, DEFAULT_BOOT_SETTLE_SEC)))
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return DEFAULT_BOOT_SETTLE_SEC
 
 
@@ -170,23 +172,24 @@ class SystemManager:
         if getattr(self, "_executor", None) is not None:
             try:
                 self._executor.shutdown(timeout_sec=0.1)
-            except Exception:
+            except Exception:  # silent: teardown or cleanup, best effort
                 pass
 
         self._executor = MultiThreadedExecutor()
         self._executor.add_node(self._node)
 
         def spin_executor() -> None:
+            last_failure = None
             while rclpy.ok() and self._executor is not None:
                 try:
                     self._executor.spin()
                     return
                 except Exception as exc:
-                    print(
-                        f"[system_manager] ROS executor spin failed: {type(exc).__name__}: {exc}",
-                        flush=True,
-                    )
-                    traceback.print_exc()
+                    # Retried every 0.2 s: the traceback once per failure text.
+                    failure = f"{type(exc).__name__}: {exc}"
+                    if failure != last_failure:
+                        LOGGER.exception("ROS executor spin failed: %s; spinning again", failure)
+                    last_failure = failure
                     time.sleep(0.2)
 
         self._executor_thread = Thread(target=spin_executor, daemon=True)
@@ -233,14 +236,14 @@ class SystemManager:
             if self._node is not None:
                 self._node.destroy_timer(timer)
         except Exception:  # pragma: no cover - defensive runtime path
-            pass
+            pass  # silent: teardown or cleanup, best effort
 
     def _health_tick(self) -> None:
         """Every second: the respawn delays follow the recovery backoff, and the health is republished."""
         try:
             self._update_respawn_delays()
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_manager] updating the respawn delays failed: {exc}", flush=True)
+            LOGGER.warning("updating the respawn delays failed: %s", exc)
         self.publish_health_status()
 
     def publish_health_status(self) -> None:
@@ -250,7 +253,7 @@ class SystemManager:
         try:
             publisher.publish(self.health_status_message())
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_manager] failed to publish health status: {exc}", flush=True)
+            LOGGER.warning(f"failed to publish health status: {exc}")
 
     def _return_with_health(self, result: dict) -> dict:
         self.publish_health_status()
@@ -490,7 +493,7 @@ class SystemManager:
             elif result.get("success"):
                 progress.step(f"service:{service_id}", None, "running", f"already running (pid {result.get('pid')})")
             else:
-                print(f"[system_manager] boot entity {service_id} did not start: {result.get('error')}", flush=True)
+                LOGGER.warning(f"boot entity {service_id} did not start: {result.get('error')}")
                 progress.step(f"service:{service_id}", None, "failed",
                               f"its process did not start: {result.get('error')}")
         return results
@@ -534,7 +537,7 @@ class SystemManager:
         try:
             return getattr(flight_data, method)(*args, **kwargs)
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            print(f"[system_manager] flight data {method} failed: {exc}", flush=True)
+            LOGGER.warning(f"flight data {method} failed: {exc}")
             return None
 
     def _write_entity_log(self, entity_id: str, text: str | bytes) -> None:
@@ -766,7 +769,7 @@ class SystemManager:
         health["process_pid"] = None
         try:
             os.killpg(int(pgid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, ValueError):
+        except (ProcessLookupError, PermissionError, ValueError):  # silent: the process is already gone
             return
         message = f"its wrapper exited; killed the process group {pgid} it left running"
         daemon_log("warn", f"{entity_id}: {message}")
@@ -800,7 +803,7 @@ class SystemManager:
                 return {"success": True, "entity": entity_id, "skipped": "no longer wanted active"}
             error = self._recover_entity(entity_id)
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            traceback.print_exc()
+            LOGGER.exception("automatic recovery attempt of %s failed", entity_id)
             error = f"{type(exc).__name__}: {exc}"
         if error is None:
             event = tracker.attempt_succeeded(entity_id)
@@ -1132,13 +1135,13 @@ class SystemManager:
             try:
                 service.destroy()
             except Exception as exc:  # pragma: no cover - defensive cleanup
-                print(f"[system_manager] discarding a service of the failed boot failed: {exc}", flush=True)
+                LOGGER.warning(f"discarding a service of the failed boot failed: {exc}")
         self._service_runtimes = {}
         if supervisor is not None:
             try:
                 supervisor.destroy()
             except Exception as exc:  # pragma: no cover - defensive cleanup
-                print(f"[system_manager] discarding the supervisor of the failed boot failed: {exc}", flush=True)
+                LOGGER.warning(f"discarding the supervisor of the failed boot failed: {exc}")
         self._profile_name = previous_profile
 
     def _require_booted(self) -> None:
@@ -1335,11 +1338,11 @@ class SystemManager:
                 return self._supervisor.wait_for_managed_nodes(
                     node_keys=node_keys, timeout_sec=timeout_sec, on_wait=on_wait
                 )
-            except TypeError:
+            except TypeError:  # silent: not a valid value; the fallback stands in
                 pass
         try:
             return self._supervisor.wait_for_managed_nodes(node_keys=node_keys, timeout_sec=timeout_sec)
-        except TypeError:
+        except TypeError:  # silent: not a valid value; the fallback stands in
             return self._supervisor.wait_for_managed_nodes()
 
     def _on_lifecycle_state_observed(self, entity_id: str, previous, new, source: str) -> None:
@@ -1375,7 +1378,7 @@ class SystemManager:
                 "the daemon recovers it automatically"
             )
             self._write_entity_log(entity_id, message + "\n")
-            print(message, flush=True)
+            LOGGER.warning("%s", message.removeprefix("[system_manager] "))
             self._flight_event(
                 "node_not_active", node=entity_id, state=details["state"], source=details["source"]
             )
@@ -1417,7 +1420,7 @@ class SystemManager:
         try:
             observed = observations()
         except Exception:  # pragma: no cover - status must not fail
-            return {}
+            return {}  # silent: a status read never fails; the fallback stands in
         down = self.recovery.down()
         with self._lock:
             # An entity in automatic recovery is reported with its recovery.
@@ -1499,7 +1502,7 @@ class SystemManager:
         try:
             return degraded()
         except Exception:  # pragma: no cover - status must not fail
-            return {}
+            return {}  # silent: a status read never fails; the fallback stands in
 
     def _degraded_and_drifted_entities(self) -> dict[str, dict[str, str]]:
         """degraded_entities() plus the optional entities that left ACTIVE since
@@ -1574,7 +1577,7 @@ class SystemManager:
             try:
                 keys = closure(list(select_nodes))
             except Exception:  # pragma: no cover - only the declaration
-                pass
+                pass  # silent: a status read never fails; the fallback stands in
         self._declare_node_steps(keys)
 
     def _verify_started(self, result: dict, *, activate: bool) -> None:
@@ -1997,7 +2000,7 @@ class SystemManager:
                           entity=entity_id)
             try:
                 os.kill(old_pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except ProcessLookupError:  # silent: the process is already gone
                 pass
 
         while pending and time.monotonic() < deadline:
@@ -2047,9 +2050,9 @@ class SystemManager:
             if len(stat_fields) >= 3 and stat_fields[2] == "Z":
                 return False
             os.kill(pid, 0)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError):  # silent: the process is already gone
             return False
-        except PermissionError:
+        except PermissionError:  # silent: absent or unreadable; the fallback stands in
             return True
         return True
 
@@ -2071,7 +2074,7 @@ class SystemManager:
         for pid in pending.values():
             try:
                 os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except ProcessLookupError:  # silent: the process is already gone
                 pass
 
         deadline = time.monotonic() + terminate_timeout_sec
@@ -2086,7 +2089,7 @@ class SystemManager:
         for pid in pending.values():
             try:
                 os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except ProcessLookupError:  # silent: the process is already gone
                 pass
 
         kill_deadline = time.monotonic() + kill_timeout_sec

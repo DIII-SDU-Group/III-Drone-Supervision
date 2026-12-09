@@ -53,7 +53,7 @@ def workspace_root() -> Path | None:
 def _read_json(path: Path) -> dict | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # silent: absent or unreadable; the fallback stands in
         return None
     return value if isinstance(value, dict) else None
 
@@ -76,7 +76,7 @@ def _summary(version: dict | None) -> str:
     try:
         from iii_drone_contracts.software_version import summary
     except ImportError:  # pragma: no cover - contracts are installed beside us
-        return str((version or {}).get("describe") or "unknown")
+        return str((version or {}).get("describe") or "unknown")  # silent: not installed in this environment; the fallback stands in
     return summary(version)
 
 

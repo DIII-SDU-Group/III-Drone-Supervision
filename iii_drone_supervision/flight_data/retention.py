@@ -69,7 +69,7 @@ WORKSTATION_PROFILES = frozenset({"sim"})
 def _configured_bytes(name: str, default: int) -> int:
     try:
         value = int(float(os.environ.get(name, "") or default))
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return default
     return value if value >= 0 else default
 
@@ -124,7 +124,7 @@ def _pulled_files(directory: Path) -> dict[str, int] | None:
     try:
         data = json.loads((Path(directory) / PULLED_MARKER).read_text(encoding="utf-8"))
         return {str(name): int(size) for name, size in data["files"]}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):  # silent: absent or unreadable; the fallback stands in
         return None
 
 
@@ -141,7 +141,7 @@ def _log_pulled(directory: Path, log: Path) -> bool:
         return False
     try:
         size = os.lstat(log).st_size
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return False
     return pulled.get(os.path.relpath(log, directory)) == size
 
@@ -160,7 +160,7 @@ def _size(path: Path) -> int:
     if path.is_file() or path.is_symlink():
         try:
             return os.lstat(path).st_size
-        except OSError:
+        except OSError:  # silent: absent or unreadable; the fallback stands in
             return 0
     size = 0
     for directory, _, names in os.walk(path):
@@ -177,7 +177,7 @@ def _loose_px4_logs(directory: Path, prefix: str) -> list[tuple[datetime, str, P
     found = []
     try:
         entries = list(directory.iterdir())
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return []
     for entry in entries:
         if not entry.is_file() or entry.name.endswith(PARTIAL_SUFFIXES) or entry.name.startswith(PULLED_MARKER):
@@ -223,7 +223,7 @@ def _free_bytes(profile_root: Path, disk_usage: Callable[[str], Any]) -> int | N
         probe = probe.parent
     try:
         return int(disk_usage(str(probe)).free)
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return None
 
 
@@ -256,7 +256,7 @@ def is_quiet_idle(path: Path) -> bool:
                     continue
                 if name not in QUIET_IDLE_EVENTS:
                     return False
-    except OSError:
+    except OSError:  # silent: absent or unreadable; the fallback stands in
         return False
     return True
 
@@ -306,7 +306,7 @@ def enforce(
         else:
             try:
                 path.unlink()
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
         if path.exists():
             continue
@@ -317,7 +317,7 @@ def enforce(
         if path.parent.parent == profile_root and layout.DATE_FOLDER.match(path.parent.name):
             try:
                 path.parent.rmdir()
-            except OSError:
+            except OSError:  # silent: teardown or cleanup, best effort
                 pass
     result.free_bytes = free
     result.over_budget, result.low_space = needed()

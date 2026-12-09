@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def say(text: str) -> None:
-    print(text, flush=True)
+    print(text, flush=True)  # log: cli (the iii viz play protocol on stdout)
 
 
 def bag_info(bag: Path) -> tuple[float, float]:
@@ -83,7 +83,7 @@ class Session:
     def signal_group(process: subprocess.Popen, signum: int) -> None:
         try:
             os.killpg(process.pid, signum)
-        except (ProcessLookupError, PermissionError):
+        except (ProcessLookupError, PermissionError):  # silent: the process is already gone
             pass
 
     def stop_all(self) -> None:
@@ -93,7 +93,7 @@ class Session:
         for process in self.children:
             try:
                 process.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired:  # silent: it is killed next
                 pass
         time.sleep(0.5)
         for process in self.children:  # what is left of each group, e.g. a node under ros2 run
@@ -304,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, terminate)
     try:
         return session.run()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # silent: a shutdown ends the spin
         return 130
     except Exception as exc:  # rclpy turns SIGINT into ExternalShutdownException while spinning
         if type(exc).__name__ == "ExternalShutdownException":

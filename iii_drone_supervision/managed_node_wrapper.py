@@ -28,7 +28,8 @@ from iii_drone_supervision.process_management_configuration import ProcessManage
 from iii_drone_supervision.managed_process import ManagedProcess
 from iii_drone_supervision.recovery import PROCESS_HEALTH_TOPIC, process_health_qos
 
-# Logs without a node (before it exists, or in a refused transition).
+# Logs without a node (before it exists, after it is destroyed, or in a
+# refused transition): rcutils, so they carry a severity.
 _LOGGER = rclpy.logging.get_logger('managed_node_wrapper')
 
 try:
@@ -56,16 +57,14 @@ def _start_debug_listener(node_name: str) -> None:
     try:
         debugpy = importlib.import_module('debugpy')
     except ImportError:
-        print(
-            f"Skipping debugger listener on port {debug_port}: debugpy is not installed"
-        )
+        _LOGGER.warning(f"Skipping debugger listener on port {debug_port}: debugpy is not installed")
         return
 
     try:
         debugpy.listen(('localhost', debug_port))
-        print(f"Listening for debugger on port {debug_port}")
+        _LOGGER.info(f"Listening for debugger on port {debug_port}")
     except RuntimeError as exc:
-        print(f"Skipping debugger listener on port {debug_port}: {exc}")
+        _LOGGER.warning(f"Skipping debugger listener on port {debug_port}: {exc}")
 
 def process_health_kind(reason: str) -> str:
     """``exited``, ``killed``, ``stalled`` or ``check_failed`` from a ManagedProcess.health() reason."""
@@ -131,6 +130,19 @@ class ManagedNodeWrapper(Node):
         )
 
         self._error = False
+
+    def _succeeded(self, transition: str) -> None:
+        """One INFO line per successful transition, with the process and its monitor."""
+        process = getattr(self.managed_process, "_process", None)
+        pid = getattr(process, "pid", None) if process is not None else None
+        try:
+            monitor = self.managed_process._monitor_description()
+        except Exception:  # silent: the description is only context
+            monitor = "unknown"
+        self.get_logger().info(
+            f"{self._node_label()}: {transition} succeeded "
+            f"(pid {pid if pid is not None else 'none'}, monitor '{monitor}')"
+        )
 
     def reload_process_management_configuration(
         self
@@ -221,7 +233,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_configure(state)
 
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class configure failed.")
+            self.get_logger().error("configure failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -232,11 +244,11 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Configuration succeeded.")
+            self._succeeded("configure")
             
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Configuration failed.")
+        self.get_logger().error("configure failed: the managed process could not be configured")
         
         return TransitionCallbackReturn.FAILURE
     
@@ -253,7 +265,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_activate(state)
 
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class activate failed.")
+            self.get_logger().error("activate failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -276,10 +288,10 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Activate succeeded.")
+            self._succeeded("activate")
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Activate failed.")
+        self.get_logger().error("activate failed: the managed process did not start or its monitor saw no output in time; see the preceding lines")
         return TransitionCallbackReturn.FAILURE
     
     def on_deactivate(
@@ -301,7 +313,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_deactivate(state)
         
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class deactivate failed.")
+            self.get_logger().error("deactivate failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -313,14 +325,14 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Deactivate succeeded.")
+            self._succeeded("deactivate")
             if not monitor_failure:
                 # Stopped on purpose: its process group is gone (the ERROR
                 # sample of a monitor failure keeps its reason instead).
                 self._publish_process_health(None, "stopped")
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Deactivate failed.")
+        self.get_logger().error("deactivate failed: the managed process did not stop; see the preceding lines")
         return TransitionCallbackReturn.FAILURE
     
     def on_cleanup(
@@ -337,7 +349,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_cleanup(state)
         
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class cleanup failed.")
+            self.get_logger().error("cleanup failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -348,10 +360,10 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Cleanup succeeded.")
+            self._succeeded("cleanup")
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Cleanup failed.")
+        self.get_logger().error("cleanup failed: the managed process could not be cleaned up; see the preceding lines")
         return TransitionCallbackReturn.FAILURE
     
     def on_shutdown(
@@ -368,7 +380,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_shutdown(state)
         
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class shutdown failed.")
+            self.get_logger().error("shutdown failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -379,7 +391,7 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Shutdown succeeded.")
+            self._succeeded("shutdown")
 
             def shutdown_rclpy():
                 time.sleep(1)
@@ -394,7 +406,7 @@ class ManagedNodeWrapper(Node):
             
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Shutdown failed.")
+        self.get_logger().error("shutdown failed: the managed process could not be cleaned up; see the preceding lines")
         return TransitionCallbackReturn.FAILURE
     
     def on_error(
@@ -411,7 +423,7 @@ class ManagedNodeWrapper(Node):
         ret = super().on_error(state)
         
         if ret == TransitionCallbackReturn.ERROR or ret == TransitionCallbackReturn.FAILURE:
-            self.get_logger().error("Base class error failed.")
+            self.get_logger().error("error handling failed: the lifecycle base transition returned FAILURE or ERROR")
             return ret
         
         try:
@@ -422,10 +434,10 @@ class ManagedNodeWrapper(Node):
             return TransitionCallbackReturn.ERROR
         
         if success:
-            self.get_logger().debug("Error succeeded.")
+            self.get_logger().info(f"{self._node_label()}: error handled from state {state.label}; the process is cleaned up")
             return TransitionCallbackReturn.SUCCESS
         
-        self.get_logger().error("Error failed.")
+        self.get_logger().error("error handling failed: the managed process could not be cleaned up")
         return TransitionCallbackReturn.FAILURE
 
     def _node_label(self) -> str:
@@ -512,7 +524,7 @@ class ManagedNodeWrapper(Node):
                 self._destroy_process_monitor_timer()
                 self._error = False
                 return
-            self.get_logger().error(
+            self.get_logger().error(  # log: edge (the monitor timer is destroyed)
                 f"Process health check failed: {reason}; deactivating (the system daemon recovers it)"
             )
             # Before the transition: the daemon takes this reason over the
@@ -523,7 +535,7 @@ class ManagedNodeWrapper(Node):
             try:
                 self.trigger_deactivate()
             except Exception as exc:
-                self.get_logger().error(
+                self.get_logger().error(  # log: edge (the monitor timer is destroyed)
                     "Failed to trigger lifecycle deactivation after process monitor failure: "
                     + str(exc)
                 )
@@ -580,13 +592,13 @@ def main() -> None:
         managed_node_wrapper.destroy_node()
         
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException, rclpy.exceptions.ROSInterruptException):
-        print("Received shutdown request. Shutting down gracefully.")
+        _LOGGER.info("Received shutdown request. Shutting down gracefully.")
         managed_node_wrapper.cleanup()
         managed_node_wrapper.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 
-    print("Finished shutting down.")
+    _LOGGER.debug("Finished shutting down.")
     
     return
 

@@ -46,9 +46,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import itertools
+import logging
 import threading
 import time
 from typing import Any, Callable, Iterator
+
+from .log_setup import get_logger
+
+LOGGER = get_logger("iii.arming_holds")
 
 HOLD_SERVICE = "/arming_authority/hold"
 STATUS_TOPIC = "/arming_authority/status"
@@ -295,6 +300,9 @@ class ArmingHolds:
         self._last_refusal: str | None = None
         # Since when wanted holds could not be sent (None: they could), for the WARN.
         self._unsent_since: float | None = None
+        # Per owner the last refusal or call failure logged (each once, and
+        # the acceptance after one once).
+        self._reported_refusal: dict[str, str] = {}
 
     # -- the wanted holds ----------------------------------------------------------
 
@@ -387,6 +395,7 @@ class ArmingHolds:
             self._create_node()
         except Exception as exc:  # no rclpy, no interfaces, no context
             self._error = f"arming holds unavailable: {exc}"
+            LOGGER.warning("%s; the daemon holds no arming", self._error)
             self._destroy_node()
             return
         self._stop.clear()
@@ -439,12 +448,12 @@ class ArmingHolds:
         if executor is not None:
             try:
                 executor.shutdown(timeout_sec=0.5)
-            except Exception:
+            except Exception:  # silent: teardown, the context may be gone
                 pass
         if node is not None:
             try:
                 node.destroy_node()
-            except Exception:
+            except Exception:  # silent: teardown, the context may be gone
                 pass
 
     # -- the thread ---------------------------------------------------------------------
@@ -455,8 +464,8 @@ class ArmingHolds:
             return
         requests = self.book.due()
         for owner, reason in self.book.take_expired():
-            print(f"[arming_holds] WARN: the hold {owner} ({reason}) ended at its operation's timeout while "
-                  "the operation still ran; arming is no longer held for it", flush=True)
+            LOGGER.warning("the hold %s (%s) ended at its operation's timeout while the operation still ran; "
+                           "arming is no longer held for it", owner, reason)
         if not requests:
             return
         if not client.service_is_ready():
@@ -464,12 +473,11 @@ class ArmingHolds:
             held = sorted({request[1] for request in requests if request[0] == OP_HOLD})
             if held and self._unsent_since is None:
                 self._unsent_since = self._clock()
-                print("[arming_holds] WARN: III's arming authority is unreachable (its hold service is not "
-                      f"available): arming is NOT held for {', '.join(held)}; sent once it is back", flush=True)
+                self._report_unreachable(held)
             return
         if self._unsent_since is not None:
-            print(f"[arming_holds] the arming authority is reachable again after "
-                  f"{self._clock() - self._unsent_since:.0f} s: holds sent", flush=True)
+            LOGGER.info("III's arming authority is reachable again after %.0f s: sending %d request(s)",
+                        self._clock() - self._unsent_since, len(requests))
             self._unsent_since = None
         for request_tuple in requests:
             op, owner, reason, ttl_s = request_tuple
@@ -479,6 +487,37 @@ class ArmingHolds:
             request.reason = reason
             request.ttl_s = float(ttl_s)
             self._pending.append((client.call_async(request), self._clock(), request_tuple))
+
+    def _report_unreachable(self, held: list[str]) -> None:
+        """Once while wanted holds cannot be sent: PX4 does not deny arming for them.
+
+        A lifecycle command's own hold is expected to wait (the authority is a
+        boot entity: it is not up yet during a boot, gone during a shutdown):
+        INFO. Any other unsent hold: WARNING.
+        """
+        lifecycle = self.book.owner("lifecycle")
+        expected = all(owner == lifecycle or owner.startswith(lifecycle + "/") for owner in held)
+        LOGGER.log(
+            logging.INFO if expected else logging.WARNING,
+            "III's arming authority is unreachable (its hold service %s is not available): %d wanted hold(s) "
+            "not sent, arming is NOT held for %s; PX4 does not deny arming for them; sent once it is back",
+            self._hold_service,
+            len(held),
+            ", ".join(held),
+        )
+
+    def _report_outcome(self, owner: str, failure: str | None) -> None:
+        """A refusal or failed call once per (owner, text); the acceptance after one once."""
+        previous = self._reported_refusal.get(owner)
+        if failure is None:
+            if previous is not None:
+                del self._reported_refusal[owner]
+                LOGGER.info("the arming authority accepted %s again", owner)
+            return
+        if previous == failure:
+            return
+        self._reported_refusal[owner] = failure
+        LOGGER.warning("arming hold %s %s", owner, failure)
 
     def _collect(self) -> None:
         now = self._clock()
@@ -490,10 +529,12 @@ class ArmingHolds:
                 except Exception as exc:
                     response = None
                     self._last_refusal = f"{request_tuple[1]}: {exc}"
+                    self._report_outcome(request_tuple[1], f"call failed: {exc}")
                 if response is not None and not response.accepted:
                     self._last_refusal = f"{request_tuple[1]}: {response.message}"
-                    print(f"[arming_holds] the arming authority refused {request_tuple[1]}: {response.message}",
-                          flush=True)
+                    self._report_outcome(request_tuple[1], f"refused: {response.message}")
+                elif response is not None:
+                    self._report_outcome(request_tuple[1], None)
             elif now - sent_at > REQUEST_TIMEOUT_S:
                 # Lost (the authority went away): sent again at the next chance.
                 self.book.unsent([request_tuple])
@@ -514,6 +555,8 @@ class ArmingHolds:
                 self._collect()
             except Exception as exc:  # the context shut down under us
                 self._error = f"arming holds stopped: {exc}"
+                if not self._stop.is_set():
+                    LOGGER.warning("%s; the daemon holds no arming until it restarts", self._error)
                 return
             self._wake.wait(self._poll)
             self._wake.clear()

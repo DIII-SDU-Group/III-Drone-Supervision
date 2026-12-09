@@ -19,7 +19,7 @@ def configured_max_bytes(environment_name: str, default: int) -> int:
     """Read a positive byte limit, falling back when configuration is invalid."""
     try:
         value = int(os.environ.get(environment_name, str(default)))
-    except ValueError:
+    except ValueError:  # silent: not a valid value; the fallback stands in
         return default
     return value if value > 0 else default
 

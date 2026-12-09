@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
 
         def _on_position(self, msg) -> None:
             if self.layers.update_origin(site_truth.origin_from_local_position(msg)):
-                self.get_logger().info(f"PX4 origin {self.layers.origin.describe()}: re-projecting")
+                self.get_logger().info(f"PX4 origin {self.layers.origin.describe()}: re-projecting")  # log: edge (the origin changed)
             if self.landed is not None and self._now() - self.landed[0] < 2.0:
                 landed = self.landed[1]
             else:  # no land detector forwarded: standing still with the ground under it
@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
                           and abs(msg.vx) < 0.2 and abs(msg.vy) < 0.2 and abs(msg.vz) < 0.2)
             self.layers.add_ground_sample(t_s=msg.timestamp * 1e-6, landed=landed, z_ned=float(msg.z))
             if self.layers.needs_publish():
-                self.get_logger().info(self.layers.caption())
+                self.get_logger().info(self.layers.caption())  # log: edge (the layers changed)
                 self._publish()
 
         def _marker(self, ns: str, marker_id: int, kind: int, rgba) -> Marker:
@@ -299,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
     node = GroundLayersNode()
     try:
         rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+    except (KeyboardInterrupt, ExternalShutdownException):  # silent: a shutdown ends the spin
         pass
     finally:
         node.destroy_node()
