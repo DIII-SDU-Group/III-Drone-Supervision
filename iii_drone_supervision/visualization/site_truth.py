@@ -4,8 +4,7 @@ A *site file* (``deployment/sites/<site>/powerline_truth.yaml`` in the
 workspace, written by ``scripts/workspace/extract_powerline_truth.py`` from the
 SIM world) holds the conductors and pylons in WGS84 latitude/longitude plus an
 altitude whose vertical datum the file states, and places the world's own
-meshes (pylons, ground; ``meshes/`` next to it) by a WGS84 position, a yaw and
-a scale. This module is the shared,
+pylon meshes (``meshes/`` next to it) by a WGS84 position, a yaw and a scale. This module is the shared,
 ROS-free part: it reads site files and the stored overview files, converts
 between Gazebo's local ENU frame and WGS84 the way Gazebo does (extraction),
 and between WGS84 and the stack's ``world`` frame the way PX4 does
@@ -224,7 +223,6 @@ class Site:
     source: Mapping[str, Any] = field(default_factory=dict)
     path: Path | None = None
     field_alignment: FieldAlignment | None = None
-    ground_mesh: MeshPlacement | None = None
 
     def mesh_path(self, mesh: MeshPlacement) -> Path:
         """The mesh file, absolute: relative paths are relative to the site file."""
@@ -234,8 +232,7 @@ class Site:
         return path.resolve()
 
     def mesh_paths(self) -> list[Path]:
-        meshes = [p.mesh for p in self.pylons] + ([self.ground_mesh] if self.ground_mesh else [])
-        return sorted({self.mesh_path(m) for m in meshes})
+        return sorted({self.mesh_path(p.mesh) for p in self.pylons})
 
     def alignment_for(self, profile: str | None) -> FieldAlignment | None:
         """The field alignment when it applies to the runtime profile (real flights), else None."""
@@ -295,9 +292,8 @@ def parse_site(raw: Mapping[str, Any], path: Path | None = None) -> Site:
         a = raw["field_alignment"]
         alignment = FieldAlignment(float(a["north_m"]), float(a["east_m"]),
                                    tuple(str(p) for p in a.get("applies_to") or ()), str(a.get("source", "")))
-    ground_mesh = _mesh(raw["ground"]["mesh"], f"{path}: ground") if raw["ground"].get("mesh") else None
     return Site(str(raw.get("site", "")), str(datum["name"]), float(raw["ground"]["altitude_m"]),
-                conductors, pylons, dict(raw.get("source") or {}), path, alignment, ground_mesh)
+                conductors, pylons, dict(raw.get("source") or {}), path, alignment)
 
 
 def load_site(path: Path | str) -> Site:
@@ -343,7 +339,6 @@ def site_in_world(site: Site, origin: Origin, datum_offset_m: float = 0.0,
             for p in site.pylons
         },
         "ground_z": site.ground_alt + datum_offset_m - origin.ref_alt_m,
-        "ground_mesh": pose(site.ground_mesh) if site.ground_mesh is not None else None,
     }
 
 

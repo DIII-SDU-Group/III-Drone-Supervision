@@ -9,8 +9,8 @@ domain, never on the Pi. It subscribes to PX4's ``/fmu/out/vehicle_local_positio
 - ``/viz/ground/site_truth`` (MarkerArray): the SIM world's own structure, from
   the site file (``site_truth.py``): the pylon meshes (MESH_RESOURCE, placed and
   scaled as the world places them), the conductors as the world's collision
-  cylinders (true diameter), the satellite-textured ground quad, labels and a
-  caption. Mesh URIs are ``file://`` paths resolved here from the site file's
+  cylinders (true diameter), labels and a caption; nothing else of the world
+  (no ground, terrain or buildings). Mesh URIs are ``file://`` paths resolved here from the site file's
   location, so RViz must see the same filesystem: it does, both run in the
   ground computer's devcontainer (``iii viz open`` and ``iii viz play``);
 - ``/viz/ground/overviews`` (MarkerArray): the stored powerline and pylon
@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
             return m
 
         def _mesh(self, ns: str, marker_id: int, pose: dict) -> Marker:
-            """A world mesh at its world pose: the site's colour, or the mesh's own materials (textured ground)."""
+            """A world mesh at its world pose: the site's colour, or the mesh's own materials."""
             embedded = pose["rgba"] is None
             m = self._marker(ns, marker_id, Marker.MESH_RESOURCE, (1.0, 1.0, 1.0, 1.0) if embedded else pose["rgba"])
             m.mesh_resource = pose["path"].as_uri()
@@ -268,8 +268,6 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - ROS runtim
                 cy = sum(p[1] for p in base) / len(base)
                 array.markers.append(self._text("pylon_labels", index, (cx, cy, top[0][2] + 0.8), pid,
                                                 PYLON_LABEL_RGBA, 0.5))
-            if truth["ground_mesh"] is not None:
-                array.markers.append(self._mesh("ground", 0, truth["ground_mesh"]))
             all_points = [p for pts in truth["conductors"].values() for p in pts]
             cx = sum(p[0] for p in all_points) / len(all_points)
             cy = sum(p[1] for p in all_points) / len(all_points)
