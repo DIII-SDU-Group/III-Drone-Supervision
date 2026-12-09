@@ -831,6 +831,13 @@ class FlightDataController:
         selectors (``px4_logs.parse_selectors``) naming PX4 logs, also logs
         of no flight. ``list_logs``: only list PX4's logs (``request['listed']``).
         The reply comes at once; ``status()['px4_log']['request']`` follows it.
+
+        A flight this daemon cannot serve (one of another profile, no such
+        flight, the open flight) is skipped with its reason in the reply's
+        ``skipped`` (``[{"flight_id", "reason", "detail", ("profile")}]``) and
+        the rest is downloaded. Only request-level reasons refuse the whole
+        request: the gate (link, disarmed and landed, clock), the arming lock
+        and a named PX4 log that matches none.
         """
         downloader = self._downloader
         if downloader is None:
@@ -845,31 +852,76 @@ class FlightDataController:
         except ValueError as exc:
             return {"ok": False, "code": PX4_LOG_SELECTION_FAILED, "error": str(exc)}
         known = {span.id: span for span in layout.list_flights(self.profile_root())}
+        open_id = self._record.id if self._record is not None else None
+        skipped: list[dict] = []
         if all_flights:
             wanted = [span.id for span in known.values()]
         else:
-            wanted, unknown = [], []
-            for flight_id in flights or []:
-                (wanted if flight_id in known else unknown).append(flight_id)
-            if unknown:
-                return {"ok": False, "code": PX4_LOG_DOWNLOAD_REFUSED,
-                        "error": f"no flight {', '.join(unknown)} on this host"}
+            wanted = []
+            for flight_id in dict.fromkeys(flights or []):
+                if flight_id in known:
+                    wanted.append(flight_id)
+                else:
+                    skipped.append(self._unservable_flight(flight_id))
+        if open_id in wanted and not all_flights:
+            skipped.append({"flight_id": open_id, "reason": "open",
+                            "detail": "it is the open flight; its PX4 log is pulled once it has closed"})
         from .px4_logs import flight_px4_logs, waiting_logs
+
+        last_listed = self._last_listed_at(downloader)
 
         def wants(span: Any) -> bool:
             if waiting_logs(span.path):
                 return True
             # Cut moments ago: the disarm closed a PX4 log the listing has not
-            # noted yet; the download lists PX4 first and takes it.
-            return span.end_reason == "cut" and not flight_px4_logs(span.path)
+            # noted yet; the download lists PX4 first and takes it. A flight
+            # that ended before the last listing has no log to wait for.
+            if span.end_reason != "cut" or flight_px4_logs(span.path):
+                return False
+            return last_listed is None or span.ended_at is None or span.ended_at >= last_listed
 
-        open_id = self._record.id if self._record is not None else None
         chosen = [flight_id for flight_id in wanted if flight_id != open_id and wants(known[flight_id])]
         if selectors:
-            return downloader.request_download(chosen, px4_logs=selectors)
-        if not chosen:
-            return {"ok": True, "request": None, "detail": "no PX4 log of these flights is still on PX4"}
-        return downloader.request_download(chosen)
+            reply = downloader.request_download(chosen, px4_logs=selectors)
+        elif not chosen:
+            reply = {"ok": True, "request": None, "detail": (
+                "no PX4 log of these flights is still on PX4" if not skipped else
+                "no PX4 log of the flights this host can serve is still on PX4")}
+        else:
+            reply = downloader.request_download(chosen)
+        if skipped and isinstance(reply, dict):
+            reply = {**reply, "skipped": skipped}
+            if reply.get("ok"):
+                print("[flight_data] PX4 log download: skipped "
+                      + "; ".join(f"{item['flight_id']} ({item['detail']})" for item in skipped), flush=True)
+        return reply
+
+    def _unservable_flight(self, flight_id: str) -> dict:
+        """Why this daemon cannot download a flight's PX4 logs: another profile's, or no such flight."""
+        try:
+            others = sorted(entry for entry in self.root.iterdir()
+                            if entry.is_dir() and not entry.name.startswith(".") and entry.name != self._profile)
+        except OSError:
+            others = []
+        for other in others:
+            if layout.find_flight(other, flight_id) is not None:
+                return {"flight_id": flight_id, "reason": "other_profile", "profile": other.name,
+                        "detail": f"a flight of the {other.name} profile; this host runs {self._profile} and "
+                                  f"downloads only {self._profile} flights' PX4 logs"}
+        return {"flight_id": flight_id, "reason": "unknown",
+                "detail": f"no flight {flight_id} on this host"}
+
+    @staticmethod
+    def _last_listed_at(downloader: Any) -> datetime | None:
+        """When the downloader last listed PX4's logs (None: not since the daemon started)."""
+        try:
+            value = (downloader.status() or {}).get("last_listed_at")
+            if not value:
+                return None
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except Exception:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
     def _flights(self) -> list[Any]:
         """The profile's flights for the downloader; a cut-off flight ends at its last event."""

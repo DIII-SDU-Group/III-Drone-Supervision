@@ -11,9 +11,12 @@ PX4 logs (``{"kind": "latest" | "latest_flown"}``, ``{"kind": "id", "id": n}``,
 flight, downloaded into ``<profile>/px4-only``; ``"list": true`` only lists
 PX4's logs into the request (``iii flight-data px4-logs``). It answers at
 once, refused unless the aircraft is disarmed and landed (downloads also
-unless III's PX4 arming check answers PX4, i.e. III is booted and started)::
+unless III's PX4 arming check answers PX4, i.e. III is booted and started).
+A flight it cannot serve (another profile's, no such flight, the open one) is
+skipped with its reason (``skipped``) and the rest is downloaded::
 
     {"ok": true, "result": {"request": {"id": ..., "state": "queued", ...}}}
+    {"ok": true, "result": {"request": {...}, "skipped": [{"flight_id": ..., "reason": "other_profile", "detail": ...}]}}
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
     {"ok": false, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "III's PX4 arming check has not ..."}
 
@@ -167,7 +170,7 @@ def _px4_download(flight_data, request: dict) -> dict:
     except Exception as exc:  # never fail the daemon
         return {"ok": False, "error": f"the PX4 log download request failed: {exc}"}
     if not reply.get("ok"):
-        return {key: value for key, value in reply.items() if key in ("ok", "code", "error", "request")}
+        return {key: value for key, value in reply.items() if key in ("ok", "code", "error", "request", "skipped")}
     return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
 
 

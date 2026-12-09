@@ -506,14 +506,102 @@ def test_a_download_request_names_the_closed_flights_with_logs_on_px4(tmp_path):
     first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "pulled")
     reply = harness.controller.request_px4_download([first.id])
     assert reply["ok"] is True and reply["request"] is None
-    refused = harness.controller.request_px4_download(["2020-01-01_00-00-00Z"])
-    assert refused["ok"] is False and "no flight" in refused["error"]
+    # A flight this host does not have is skipped with its reason, not refused.
+    skipped = harness.controller.request_px4_download(["2020-01-01_00-00-00Z"])
+    assert skipped["ok"] is True and skipped["request"] is None
+    assert skipped["skipped"] == [{"flight_id": "2020-01-01_00-00-00Z", "reason": "unknown",
+                                   "detail": "no flight 2020-01-01_00-00-00Z on this host"}]
 
     # The daemon command answers at once.
     from iii_drone_supervision.system_daemon import _px4_download
     first_record.set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4")
     response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "flights": [first.id]})
     assert response["ok"] is True and response["result"]["request"]["flights"] == [first.id]
+
+
+def _flight_of_another_profile(harness, profile, flight_id):
+    path = harness.root / profile / flight_id[:10] / flight_id
+    path.mkdir(parents=True)
+    (path / layout.FLIGHT_FILE).write_text(yaml.safe_dump({
+        "id": flight_id, "profile": profile, "started_at": f"{flight_id[:10]}T15:27:25Z",
+        "ended_at": f"{flight_id[:10]}T15:28:30Z", "end_reason": "cut",
+        "px4_logs": [{"file": "2026-12-07_15-27-46Z.ulg", "size": 100, "state": "on_px4"}]}))
+    return path
+
+
+def test_a_download_request_skips_flights_of_other_profiles_and_unknown_ids_and_downloads_the_rest(tmp_path):
+    # The Pi provisioned for real still holds the OptiTrack lab's flights (opti_track/):
+    # the real daemon serves only real flights; one other flight never refuses the rest.
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    FlightRecord.attach(first.path).set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4")
+    other = _flight_of_another_profile(harness, "opti_track", "2026-12-07_15-27-25Z")
+
+    reply = harness.controller.request_px4_download([other.name, first.id, "2026-12-07_16-07-55Z"])
+
+    assert reply["ok"] is True and reply["request"]["flights"] == [first.id]
+    assert harness.downloader.calls[-1] == ("request_download", [first.id])
+    assert reply["skipped"] == [
+        {"flight_id": other.name, "reason": "other_profile", "profile": "opti_track",
+         "detail": "a flight of the opti_track profile; this host runs real and downloads only real flights' "
+                   "PX4 logs"},
+        {"flight_id": "2026-12-07_16-07-55Z", "reason": "unknown",
+         "detail": "no flight 2026-12-07_16-07-55Z on this host"},
+    ]
+    # The open flight is skipped with its reason too.
+    reply = harness.controller.request_px4_download([harness.record().id, first.id])
+    assert reply["request"]["flights"] == [first.id]
+    assert [(item["flight_id"], item["reason"]) for item in reply["skipped"]] == [(harness.record().id, "open")]
+    # Only flights it cannot serve: nothing to download, said with the reasons.
+    reply = harness.controller.request_px4_download([other.name])
+    assert reply["ok"] is True and reply["request"] is None and reply["skipped"][0]["reason"] == "other_profile"
+
+    # The daemon command passes the reasons on.
+    from iii_drone_supervision.system_daemon import _px4_download
+    response = _px4_download(harness.controller, {"command": "flight_data_px4_download",
+                                                  "flights": [other.name, first.id]})
+    assert response["ok"] is True and response["result"]["request"]["flights"] == [first.id]
+    assert response["result"]["skipped"][0]["profile"] == "opti_track"
+
+
+def test_a_request_level_refusal_still_refuses_everything_with_its_own_reason(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    FlightRecord.attach(first.path).set_px4_log("2026-12-02_14-02-12Z.ulg", 100, "on_px4")
+    other = _flight_of_another_profile(harness, "opti_track", "2026-12-07_15-27-25Z")
+    downloader = harness.downloader
+
+    def refuse(flight_ids, px4_logs=None, *, list_logs=False):
+        downloader.calls.append(("request_download", list(flight_ids)))
+        return {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is not landed (in air)"}
+
+    downloader.request_download = refuse
+    reply = harness.controller.request_px4_download([other.name, first.id])
+
+    assert reply["ok"] is False and reply["code"] == "PX4_LOG_DOWNLOAD_REFUSED"
+    assert reply["error"] == "the aircraft is not landed (in air)"
+    assert [item["reason"] for item in reply["skipped"]] == ["other_profile"]
+    from iii_drone_supervision.system_daemon import _px4_download
+    response = _px4_download(harness.controller, {"command": "flight_data_px4_download", "flights": [first.id]})
+    assert response == {"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is not landed (in air)"}
+
+
+def test_a_flight_cut_before_the_last_listing_has_no_log_to_wait_for(tmp_path):
+    harness = booted(tmp_path)
+    first = harness.record()
+    harness.step(armed=True)
+    harness.step(armed=False)
+    # Listed after the cut and no PX4 log noted: none to wait for (a cut long ago).
+    harness.downloader.state["last_listed_at"] = "2099-01-01T00:00:00Z"
+    reply = harness.controller.request_px4_download([first.id])
+    assert reply["ok"] is True and reply["request"] is None
+    # Last listed before the cut: the log the disarm closed is not noted yet.
+    harness.downloader.state["last_listed_at"] = "2000-01-01T00:00:00Z"
+    assert harness.controller.request_px4_download([first.id])["request"]["flights"] == [first.id]
 
 
 def test_a_download_request_may_name_px4_logs_of_no_flight_or_only_list(tmp_path):
