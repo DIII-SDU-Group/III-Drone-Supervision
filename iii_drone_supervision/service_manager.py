@@ -36,6 +36,13 @@ class ServiceRuntimeSnapshot:
     current_log_path: str | None
     last_returncode: int | None
     ready_reason: str
+    # ready | starting (alive, within ready_timeout_sec of its start) |
+    # not_ready (alive past that deadline, or its heartbeat is missing) |
+    # stopped (not started in this boot, or stopped on purpose) | exited (its
+    # process ended on its own; an automatic restart may follow). Only
+    # not_ready and exited are failures (iii_drone_contracts.lifecycle_text).
+    state: str = "stopped"
+    state_detail: str | None = None
 
 
 class TopicReadinessMonitor:
@@ -465,6 +472,9 @@ class ServiceProcess:
         self._next_restart_in: float | None = None
         self._unhealthy_since: float | None = None
         self._health_thread: Thread | None = None
+        # Why the process is down on purpose for a moment (a restart after a
+        # missing heartbeat), for the state.
+        self._restarting_reason: str | None = None
         self._write_prepared_log()
 
     def _event(self, name: str, **fields) -> None:
@@ -698,10 +708,14 @@ class ServiceProcess:
             with self._lock:
                 self._quick_exits += 1
                 delay = self.restart_delay()
+                self._restarting_reason = (
+                    f"heartbeat missing for {now - since:.0f} s ({reason}); restarting in {delay:.1f} s"
+                )
             self.stop()
             time.sleep(delay)
             with self._lock:
                 self._stop_requested = False
+                self._restarting_reason = None
             result = self.start()
             if result.get("success"):
                 with self._lock:
@@ -804,12 +818,39 @@ class ServiceProcess:
             command = self._command
             current_log_path = self._log_path
             last_returncode = self._last_returncode
+            started_at = self._started_at
+            stop_requested = self._stop_requested
+            next_restart_in = self._next_restart_in
+            restarting_reason = self._restarting_reason
 
+        state_detail: str | None = None
         if alive:
             ready, reason = self._monitor.readiness()
+            if ready:
+                state = "ready"
+            else:
+                age = time.monotonic() - (started_at if started_at is not None else time.monotonic())
+                deadline = float(self.spec.ready_timeout_sec)
+                if age < deadline:
+                    state = "starting"
+                    state_detail = f"{reason} ({age:.0f} s of {deadline:g} s)"
+                else:
+                    state = "not_ready"
+                    state_detail = f"not ready {age:.0f} s after its start (deadline {deadline:g} s): {reason}"
         else:
             ready = False
             reason = "service process is not running"
+            if restarting_reason is not None:
+                state, state_detail = "not_ready", restarting_reason
+            elif start_count == 0:
+                state, state_detail = "stopped", "not started yet"
+            elif stop_requested:
+                state, state_detail = "stopped", "stopped"
+            else:
+                state = "exited"
+                state_detail = f"exited with return code {last_returncode}"
+                if next_restart_in is not None:
+                    state_detail += f"; restarting in {next_restart_in:.1f} s"
 
         return ServiceRuntimeSnapshot(
             service_id=self.spec.service_id,
@@ -823,6 +864,8 @@ class ServiceProcess:
             current_log_path=current_log_path,
             last_returncode=last_returncode,
             ready_reason=reason,
+            state=state,
+            state_detail=state_detail,
         )
 
     @property

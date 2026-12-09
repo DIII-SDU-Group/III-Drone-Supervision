@@ -103,6 +103,12 @@ class Supervisor:
         # periodic sweep; the system manager sets them.
         self.state_change_callback = None
         self.state_sweep_callback = None
+        # Called as transition_observer(key, operation, transition, phase,
+        # detail) for every node transition an operation makes: phase is
+        # begin, done, already or failed; operation bringup, bringdown or
+        # shutdown; transition config, active or shutdown. The system
+        # manager reports it as the operation's progress.
+        self.transition_observer = None
         
         self._init_managed_node_clients()
         
@@ -240,6 +246,16 @@ class Supervisor:
             callback(key, previous, new, source)
         except Exception as exc:  # pragma: no cover - reporting must not break state tracking
             self._log_warn(f"State change callback failed for {key}: {type(exc).__name__}: {exc}")
+
+    def _notify_transition(self, key: str, operation: str, transition: str, phase: str,
+                           detail: str | None = None) -> None:
+        observer = getattr(self, "transition_observer", None)
+        if observer is None:
+            return
+        try:
+            observer(key, operation, transition, phase, detail)
+        except Exception as exc:  # pragma: no cover - reporting must not break an operation
+            self._log_warn(f"Transition observer failed for {key}: {type(exc).__name__}: {exc}")
 
     def lifecycle_observations(self) -> dict:
         """{key: (state, source, age_s)}: the cached state of every node, where it came from and its age."""
@@ -443,16 +459,22 @@ class Supervisor:
             
             message = f"Shutting down:\t{key}..."
             self._log_info(message, message_callback)
+            self._notify_transition(key, 'shutdown', 'shutdown', 'begin')
 
             if not managed_node_client.request_shutdown():
                 error_nodes.append(key)
                 
                 message = f"Shutdown:\t{key} failed."
                 self._log_error(message, message_callback)
+                self._notify_transition(
+                    key, 'shutdown', 'shutdown', 'failed',
+                    f"shutdown failed in state {getattr(managed_node_client.state, 'label', '') or 'unknown'}",
+                )
                 
             else:
                 message = f"Shutted down:\t{key}."
                 self._log_info(message, message_callback)
+                self._notify_transition(key, 'shutdown', 'shutdown', 'done', "finalized")
                     
         return len(error_nodes) == 0, error_nodes
     
@@ -534,9 +556,11 @@ class Supervisor:
         node_keys: list[str] | None = None,
         timeout_sec: float = 15.0,
         poll_sec: float = 0.2,
+        on_wait=None,
     ) -> tuple[bool, list[str]]:
         """
             Wait until managed lifecycle services are discoverable and state can be read.
+            on_wait(missing_keys) is called after every round that found some missing.
         """
 
         selected_keys = node_keys or list(self._managed_node_clients.keys())
@@ -554,6 +578,11 @@ class Supervisor:
 
             if not missing_keys:
                 return True, []
+            if on_wait is not None:
+                try:
+                    on_wait(list(missing_keys))
+                except Exception as exc:  # pragma: no cover - reporting must not break the wait
+                    self._log_warn(f"Wait observer failed: {type(exc).__name__}: {exc}")
 
             sleep(min(poll_sec, max(0.0, deadline - monotonic())))
 
@@ -1065,6 +1094,7 @@ class Supervisor:
                 f"{verbs[operation][transition]}:\t{node_key}...",
                 message_callback
             )
+            self._notify_transition(node_key, operation, transition, 'begin')
             
             # Get the node client
             managed_node_client: ManagedNodeClient = self._managed_node_clients[node_key]
@@ -1136,16 +1166,22 @@ class Supervisor:
                         f"{verb_past[operation][transition]}:\t{node_key} already {verb_past[operation][transition].lower()}.",
                         message_callback
                     )
+                    self._notify_transition(node_key, operation, transition, 'already')
 
                 else:
                     self._log_info(
                         f"{verb_past[operation][transition]}:\t{node_key}.",
                         message_callback
                     )
+                    self._notify_transition(node_key, operation, transition, 'done')
             else:
                 self._log_error(
                     f"{verbs[operation][transition]}:\t{node_key} failed.",
                     message_callback
+                )
+                self._notify_transition(
+                    node_key, operation, transition, 'failed',
+                    self._transition_failure_reason(managed_node_client, operation, transition),
                 )
                 
         failed = False

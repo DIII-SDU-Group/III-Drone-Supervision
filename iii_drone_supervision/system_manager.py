@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 import os
 import signal
@@ -21,6 +22,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from lifecycle_msgs.msg import State
 
+from .lifecycle_progress import NULL_REPORTER
 from .service_manager import ServiceProcess
 from .supervisor import Supervisor
 from .system_spec import DISABLE_ROS_FILE_LOGGING, get_system_profile, resolve_ros_params_file
@@ -34,6 +36,39 @@ except Exception:  # pragma: no cover - allows host-side unit tests before inter
 
 
 SYSTEM_HEALTH_TOPIC = "/supervision/system_health"
+
+# How long a boot waits for its node processes to start and its boot-level
+# entities to be ready before it returns. One not ready by then is reported
+# as still coming up (``waiting``), not as failed: ``iii system start`` waits
+# for it up to its own readiness deadline. A process that exits is failed.
+BOOT_SETTLE_ENV = "III_SYSTEM_BOOT_SETTLE_SEC"
+DEFAULT_BOOT_SETTLE_SEC = 20.0
+
+SERVICE_LABELS = {
+    "configuration_server": "Configuration server",
+    "micro_ros_agent": "DDS agent (micro_ros_agent)",
+    "arming_authority": "Arming authority",
+}
+
+# (operation, transition) -> (doing, done) words of a node's step.
+TRANSITION_WORDS = {
+    ("bringup", "config"): ("configuring", "configured"),
+    ("bringup", "active"): ("activating", "active"),
+    ("bringdown", "active"): ("deactivating", "inactive"),
+    ("bringdown", "config"): ("cleaning up", "unconfigured"),
+    ("shutdown", "shutdown"): ("shutting down", "finalized"),
+}
+
+
+def service_label(service_id: str) -> str:
+    return SERVICE_LABELS.get(service_id, service_id)
+
+
+def boot_settle_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get(BOOT_SETTLE_ENV, DEFAULT_BOOT_SETTLE_SEC)))
+    except ValueError:
+        return DEFAULT_BOOT_SETTLE_SEC
 
 
 def system_health_qos() -> QoSProfile:
@@ -147,14 +182,105 @@ class SystemManager:
     def booted(self) -> bool:
         return self._booted
 
+    # -- lifecycle progress --------------------------------------------------------
+
+    @property
+    def _progress(self):
+        """The running lifecycle operation's reporter (the daemon sets ``progress``), else a no-op."""
+        return getattr(self, "progress", None) or NULL_REPORTER
+
+    def _declare_node_steps(self, node_keys) -> None:
+        progress = self._progress
+        if not progress:
+            return
+        for key in node_keys:
+            progress.step(key, key, None, entity=key)
+
+    def _on_transition(self, key: str, operation: str, transition: str, phase: str, detail: str | None) -> None:
+        """A node transition of a supervisor operation: the node's step."""
+        progress = self._progress
+        if not progress:
+            return
+        meta = progress.phase_meta()
+        doing, done = TRANSITION_WORDS.get((operation, transition), (transition, transition))
+        if phase == "begin":
+            progress.step(key, key, "running", doing, entity=key)
+        elif phase in ("done", "already"):
+            final = meta.get("operation") == operation and meta.get("final_transition") == transition
+            text = done if phase == "done" else f"already {done}"
+            progress.step(key, key, "done" if final else "running", text, entity=key)
+        elif phase == "failed":
+            if operation == "shutdown":
+                # Its process is stopped with the launch right after; the
+                # process cleanup step says whether that worked.
+                progress.step(key, key, "skipped", f"{detail or 'shutdown failed'}; its process is stopped with the launch",
+                              entity=key)
+            else:
+                progress.step(key, key, "failed", detail or f"{doing} failed", entity=key)
+
+    def _report_service(self, service_id: str, service, *, final: bool, still_coming_up: str = "failed") -> str:
+        """A service's step from its snapshot; returns its state.
+
+        ``final``: the wait for it ended. A service still starting then is
+        ``still_coming_up`` (``waiting`` after a boot, ``failed`` after a start's
+        deadline).
+        """
+        progress = self._progress
+        try:
+            snapshot = service.snapshot()
+        except Exception as exc:  # pragma: no cover - reporting must not fail an operation
+            if progress:
+                progress.step(f"service:{service_id}", service_label(service_id), "failed" if final else "running",
+                              f"its state could not be read: {exc}", entity=service_id)
+            return "unknown"
+        state = getattr(snapshot, "state", None)
+        if state is None:
+            state = "ready" if snapshot.ready else "starting" if snapshot.alive else "stopped"
+        detail = getattr(snapshot, "state_detail", None) or getattr(snapshot, "ready_reason", None)
+        if not progress:
+            return state
+        label = service_label(service_id)
+        key = f"service:{service_id}"
+        if state == "ready":
+            progress.step(key, label, "done", "ready", entity=service_id)
+        elif state == "starting":
+            progress.step(key, label, still_coming_up if final else "running", detail, entity=service_id)
+        elif state in ("not_ready", "exited"):
+            progress.step(key, label, "failed" if final else "running", detail, entity=service_id)
+        else:
+            progress.step(key, label, "failed" if final else "running", detail or "not running", entity=service_id)
+        return state
+
+    @contextmanager
+    def _watching_service(self, service_id: str, service):
+        """While a blocking wait for a service runs, keep its step's detail current."""
+        progress = self._progress
+        if not progress:
+            yield
+            return
+        self._report_service(service_id, service, final=False)
+        stop = Event()
+
+        def refresh() -> None:
+            while not stop.wait(1.0):
+                self._report_service(service_id, service, final=False)
+
+        thread = Thread(target=refresh, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
+
     def _build_launch_description(self, profile_name: str, generation: int) -> LaunchDescription:
         profile = get_system_profile(profile_name)
         entities = []
-        self._entity_states = {}
+        entity_states = {}
         active_parameter_file = resolve_ros_params_file(profile_name)
 
         for entity in profile.entities:
-            self._entity_states[entity.entity_id] = EntityRuntimeState(entity_id=entity.entity_id)
+            entity_states[entity.entity_id] = EntityRuntimeState(entity_id=entity.entity_id)
 
             target_action = entity.launch_factory(profile_name)
             action = GroupAction(
@@ -194,6 +320,13 @@ class SystemManager:
                 )
             )
 
+        # Swapped in whole: status readers never see a half-built map.
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            self._entity_states = entity_states
+        else:
+            with lock:
+                self._entity_states = entity_states
         return LaunchDescription(entities)
 
     def _build_services(self, profile_name: str) -> None:
@@ -203,9 +336,10 @@ class SystemManager:
         # in a new boot, where every node process reads the active set anew,
         # from an automatic restart within the boot.
         self._boot_id = uuid.uuid4().hex
+        services = dict(getattr(self, "_service_runtimes", {}) or {})
         for service in profile.services:
             service_id = service.service_id
-            self._service_runtimes[service_id] = ServiceProcess(
+            services[service_id] = ServiceProcess(
                 service,
                 profile_name,
                 self._node,
@@ -213,6 +347,8 @@ class SystemManager:
                 environment={BOOT_ID_ENV: self._boot_id},
                 on_event=self._service_event,
             )
+        # Swapped in whole: status readers never iterate a growing map.
+        self._service_runtimes = services
 
     def _service_event(self, name: str, fields: dict) -> None:
         """A service's exit or automatic restart: the open flight's timeline."""
@@ -237,23 +373,43 @@ class SystemManager:
     def _start_boot_services(self, *, reason: str) -> dict:
         """Start the boot-level entities that do not run (never waits for readiness)."""
         results = {}
+        progress = self._progress
         for service_id in sorted(self._boot_service_ids()):
             service = self._service_runtimes[service_id]
+            progress.step(f"service:{service_id}", service_label(service_id), "running", "starting its process",
+                          entity=service_id)
             result = service.start()
             results[service_id] = result
             if result.get("success") and not result.get("already_running"):
                 self._flight_event("node_started", node=service_id, reason=reason)
-            elif not result.get("success"):
+                progress.step(f"service:{service_id}", None, "running", f"process started (pid {result.get('pid')})")
+            elif result.get("success"):
+                progress.step(f"service:{service_id}", None, "running", f"already running (pid {result.get('pid')})")
+            else:
                 print(f"[system_manager] boot entity {service_id} did not start: {result.get('error')}", flush=True)
+                progress.step(f"service:{service_id}", None, "failed",
+                              f"its process did not start: {result.get('error')}")
         return results
 
     def _act_on_boot_services(self, service_ids: list[str], action: str, *, reason: str) -> dict:
         """Start, stop or restart boot-level entities named in --select-nodes."""
         results = {}
+        progress = self._progress
+        words = {"start": ("starting", "started"), "stop": ("stopping", "stopped"), "restart": ("restarting", "restarted")}
         for service_id in service_ids:
             service = self._service_runtimes[service_id]
+            doing, done = words.get(action, (action, action))
+            progress.step(f"service:{service_id}", service_label(service_id), "running", doing, entity=service_id)
             result = getattr(service, action)()
             results[service_id] = result
+            if not result.get("success"):
+                progress.step(f"service:{service_id}", None, "failed", f"{action} failed: {result.get('error')}")
+            elif action == "stop":
+                progress.step(f"service:{service_id}", None, "done",
+                              "already stopped" if result.get("already_stopped") else done)
+            else:
+                progress.step(f"service:{service_id}", None, "done",
+                              f"{'already running' if result.get('already_running') else done} (pid {result.get('pid')})")
             if action in ("stop", "restart") and result.get("success") and not result.get("already_stopped"):
                 self._flight_event("node_stopped", node=service_id, reason=reason)
             if action in ("start", "restart") and result.get("success") and not result.get("already_running"):
@@ -487,6 +643,8 @@ class SystemManager:
                 state.exit_count += 1
                 booted = getattr(self, "_booted", False)
             self._invalidate_lifecycle_state(entity_id)
+            # Within an operation that brings it up, the node failed.
+            self._progress.entity_exited(entity_id, f"its process exited (return code {event.returncode})")
             if booted:
                 self._flight_event(
                     "node_stopped", node=entity_id, reason=f"process exited (return code {event.returncode})"
@@ -496,13 +654,24 @@ class SystemManager:
 
         return callback
 
-    def boot(self, profile_name: str, *, reason: str | None = None) -> dict:
+    async def boot(self, profile_name: str, *, reason: str | None = None) -> dict:
         """Launch the profile's entities; flight data opens a flight (III boot).
+
+        Runs on the daemon's event loop (the launch service runs there) and
+        never blocks it or holds the state lock across slow work: opening the
+        flight, building the launch graph and the supervisor run in a worker
+        thread, so ``runtime_status`` and the launch's own process callbacks
+        are answered throughout (2026-12-08: ``runtime_status`` timed out
+        after 2 s during every boot because this held the lock). The boot then
+        waits up to ``III_SYSTEM_BOOT_SETTLE_SEC`` for the node processes to
+        start and the boot-level entities to be ready and reports each.
 
         ``reason`` is kept for callers; flights record their own start reason.
         """
         del reason
         self._ensure_ros_runtime()
+        progress = self._progress
+        progress.phase("Boot")
         with self._lock:
             if self._booted:
                 if self._profile_name != profile_name:
@@ -510,52 +679,64 @@ class SystemManager:
                         f"System is already booted with profile {self._profile_name}; "
                         f"shut it down before booting profile {profile_name}."
                     )
-                return {
-                    "booted": True,
-                    "profile": self._profile_name,
-                    "tmux": self.tmux_session_spec(),
-                    **self._log_location(),
-                }
+                already = True
+            else:
+                already = False
+                profile = get_system_profile(profile_name)
+                previous_profile = self._profile_name
+                self._profile_name = profile.name
+                self._launch_generation += 1
+                generation = self._launch_generation
+        if already:
+            progress.step("booted", "III", "done", f"already booted with profile {profile_name}")
+            progress.result(f"III was already booted ({profile_name}).")
+            return {
+                "booted": True,
+                "profile": self._profile_name,
+                "tmux": self.tmux_session_spec(),
+                **self._log_location(),
+            }
 
-            profile = get_system_profile(profile_name)
-            previous_profile = self._profile_name
-            self._profile_name = profile.name
-            self._launch_generation += 1
-            generation = self._launch_generation
-            # The flight opens before anything is launched, so every node's
-            # output lands in it.
-            self._flight_call("on_boot", profile.name)
-            # Everything that can fail comes before the launch runs, so a
-            # failed boot leaves nothing behind and can be tried again (the
-            # daemon's auto-boot retries).
-            supervisor = None
-            try:
-                launch_service = LaunchService()
-                launch_description = self._build_launch_description(profile.name, generation)
-                self._build_services(profile.name)
-                supervisor = Supervisor(
-                    profile.build_supervision_config(),
-                    monitor_node_states=False,
-                    node=self._node,
-                )
-                launch_service.include_launch_description(launch_description)
-                loop = asyncio.get_running_loop()
-            except BaseException:
+        # The flight opens before anything is launched, so every node's
+        # output lands in it.
+        progress.step("flight", "Open the flight record", "running")
+        await asyncio.to_thread(self._flight_call, "on_boot", profile.name)
+        flight = self._flight_call("open_flight")
+        progress.step("flight", None, "done", f"flight {flight[0]}" if flight else "no flight data in this daemon")
+        # Everything that can fail comes before the launch runs, so a failed
+        # boot leaves nothing behind and can be tried again (the daemon's
+        # auto-boot retries).
+        progress.step("prepare", "Prepare the launch graph and the supervisor", "running")
+        supervisor = None
+        try:
+            launch_description, supervisor = await asyncio.to_thread(
+                self._prepare_boot, profile.name, generation
+            )
+            launch_service = LaunchService()
+            launch_service.include_launch_description(launch_description)
+            loop = asyncio.get_running_loop()
+        except BaseException as exc:
+            with self._lock:
                 self._discard_partial_boot(supervisor, previous_profile)
-                raise
+            progress.step("prepare", None, "failed", f"{type(exc).__name__}: {exc}")
+            raise
+        with self._lock:
             self._launch_service = launch_service
             self._launch_task = loop.create_task(launch_service.run_async())
             self._supervisor = supervisor
             self._supervisor.state_change_callback = self._on_lifecycle_state_observed
             self._supervisor.state_sweep_callback = self._report_lifecycle_drift
+            self._supervisor.transition_observer = self._on_transition
             self._reported_drift = set()
             self._booted = True
+            entity_ids = sorted(self._entity_states)
+        progress.step("prepare", None, "done",
+                      f"{len(entity_ids)} node processes, {len(self._service_runtimes)} services")
 
         # Boot-level entities (the DDS agent, the arming authority) run from
         # now until the shutdown; start, stop and restart leave them alone.
-        boot_services = self._start_boot_services(reason="system boot")
-
-        time.sleep(1.0)
+        boot_services = await asyncio.to_thread(self._start_boot_services, reason="system boot")
+        await self._settle_boot(entity_ids, generation)
 
         return self._return_with_health({
             "booted": True,
@@ -564,6 +745,75 @@ class SystemManager:
             "boot_entities": boot_services,
             **self._log_location(),
         })
+
+    def _prepare_boot(self, profile_name: str, generation: int):
+        """The launch graph, the services and the supervisor of a boot (a worker thread)."""
+        launch_description = self._build_launch_description(profile_name, generation)
+        self._build_services(profile_name)
+        supervisor = Supervisor(
+            get_system_profile(profile_name).build_supervision_config(),
+            monitor_node_states=False,
+            node=self._node,
+        )
+        return launch_description, supervisor
+
+    async def _settle_boot(self, entity_ids: list[str], generation: int) -> None:
+        """Wait (bounded) for the node processes and the boot-level entities; report each.
+
+        Never fails the boot: a process that has not started or a boot-level
+        entity that is not ready yet is ``waiting`` (``iii system start`` waits
+        for them); one that exited is ``failed``.
+        """
+        progress = self._progress
+        deadline = time.monotonic() + boot_settle_seconds()
+        boot_ids = sorted(self._boot_service_ids())
+        total = len(entity_ids)
+        if total:
+            progress.step("processes", "Start the node processes", "running", f"0 of {total} started")
+        last_started = -1
+        while True:
+            with self._lock:
+                states = {key: self._entity_states.get(key) for key in entity_ids}
+            started = [key for key, state in states.items() if state is not None and state.start_count > 0
+                       and state.generation == generation]
+            exited = [key for key, state in states.items() if state is not None and state.exit_count > 0
+                      and not state.alive]
+            if total and len(started) != last_started and not exited:
+                last_started = len(started)
+                progress.step("processes", None, "running", f"{len(started)} of {total} started")
+            service_states = {
+                service_id: self._report_service(service_id, self._service_runtimes[service_id], final=False)
+                for service_id in boot_ids
+                if service_id in getattr(self, "_service_runtimes", {})
+            }
+            processes_settled = len(started) == total
+            # An exited one is restarted automatically: wait for it until the deadline.
+            services_settled = all(state in ("ready", "stopped") for state in service_states.values())
+            now = time.monotonic()
+            if (processes_settled and services_settled) or now >= deadline:
+                break
+            await asyncio.sleep(0.25)
+        if total:
+            if exited:
+                progress.step("processes", None, "failed",
+                              f"{len(started)} of {total} started; exited: {', '.join(sorted(exited))}")
+            elif len(started) == total:
+                progress.step("processes", None, "done", f"all {total} started")
+            else:
+                missing = sorted(set(entity_ids) - set(started))
+                progress.step("processes", None, "waiting",
+                              f"{len(started)} of {total} started; still starting: {', '.join(missing)}")
+        for service_id in boot_ids:
+            service = getattr(self, "_service_runtimes", {}).get(service_id)
+            if service is not None:
+                self._report_service(service_id, service, final=True, still_coming_up="waiting")
+        waiting = [step for step in progress.steps().values() if step.get("state") == "waiting"]
+        if waiting:
+            progress.warn(
+                "Still coming up after the boot: "
+                + "; ".join(f"{step['label']} ({step.get('detail') or 'starting'})" for step in waiting)
+                + ". iii system start waits for them."
+            )
 
     def _discard_partial_boot(self, supervisor, previous_profile: str | None) -> None:
         """Undo what a failed boot built before its launch ran (lock held)."""
@@ -584,6 +834,14 @@ class SystemManager:
         if not self._booted or self._supervisor is None:
             raise RuntimeError("System is not booted.")
 
+    @staticmethod
+    def _state_fields(snapshot) -> dict:
+        """A service snapshot's honest state (``state``, ``state_detail``) for a reply."""
+        state = getattr(snapshot, "state", None)
+        if state is None:
+            return {}
+        return {"state": state, "state_detail": getattr(snapshot, "state_detail", None)}
+
     def _service_statuses(self) -> dict[str, dict]:
         statuses = {}
         for service_id, service in getattr(self, "_service_runtimes", {}).items():
@@ -597,6 +855,10 @@ class SystemManager:
                 "generation": snapshot.generation,
                 "last_returncode": snapshot.last_returncode,
                 "reason": snapshot.ready_reason,
+                # ready | starting | not_ready | stopped | exited: only the last two are failures.
+                "state": getattr(snapshot, "state", None)
+                or ("ready" if snapshot.ready else "starting" if snapshot.alive else "stopped"),
+                "state_detail": getattr(snapshot, "state_detail", None),
                 "command": snapshot.command,
                 "scope": getattr(getattr(service, "spec", None), "scope", "start"),
                 **(service.restart_state() if hasattr(service, "restart_state") else {}),
@@ -628,25 +890,40 @@ class SystemManager:
             for service_id in sorted(required_service_ids & boot_service_ids):
                 service = self._service_runtimes.get(service_id)
                 if service is not None and hasattr(service, "wait_while_starting"):
-                    service.wait_while_starting()
+                    with self._watching_service(service_id, service):
+                        service.wait_while_starting()
+                    self._report_service(service_id, service, final=True)
         required_service_ids -= boot_service_ids
 
         started = {}
+        progress = self._progress
         for service_id in sorted(required_service_ids):
             service = self._service_runtimes.get(service_id)
             if service is None:
                 started[service_id] = {"success": False, "error": f"Unknown service: {service_id}"}
+                progress.step(f"service:{service_id}", service_id, "failed", "unknown service", entity=service_id)
                 continue
 
+            progress.step(f"service:{service_id}", service_label(service_id), "running", "starting its process",
+                          entity=service_id)
             start_result = service.start()
-            if wait_ready:
-                service.wait_ready(service.spec.ready_timeout_sec)
+            if not start_result.get("success", True):
+                progress.step(f"service:{service_id}", None, "failed",
+                              f"its process did not start: {start_result.get('error')}")
+            elif wait_ready:
+                with self._watching_service(service_id, service):
+                    service.wait_ready(service.spec.ready_timeout_sec)
+                self._report_service(service_id, service, final=True)
+            else:
+                # Waited for later (_wait_for_service_blocks) with the nodes it blocks.
+                self._report_service(service_id, service, final=False)
             snapshot = service.snapshot()
             started[service_id] = {
                 **start_result,
                 "alive": snapshot.alive,
                 "ready": snapshot.ready,
                 "reason": snapshot.ready_reason,
+                **self._state_fields(snapshot),
             }
 
         return started
@@ -658,33 +935,44 @@ class SystemManager:
             for service_id in service_errors
             if service_id in getattr(self, "_service_runtimes", {})
         }
+        progress = self._progress
         for service_id in sorted(service_ids):
             service = self._service_runtimes[service_id]
             boot_level = service_id in self._boot_service_ids()
             if boot_level and not service.snapshot().alive:
                 # Stopped by hand ('iii system service stop'): nothing to wait for.
                 existing = service_results.get(service_id, {})
+                reason = (f"boot entity {service_id} is not running; start it with "
+                          f"'iii system service start {service_id}'")
                 service_results[service_id] = {
                     **existing,
                     "alive": False,
                     "ready": False,
-                    "reason": f"boot entity {service_id} is not running; start it with "
-                    f"'iii system service start {service_id}'",
+                    "reason": reason,
                 }
+                progress.step(f"service:{service_id}", service_label(service_id), "failed", reason,
+                              entity=service_id)
                 continue
-            service.wait_ready(service.spec.ready_timeout_sec)
+            with self._watching_service(service_id, service):
+                service.wait_ready(service.spec.ready_timeout_sec)
             snapshot = service.snapshot()
             if snapshot.alive and not snapshot.ready and not boot_level:
+                progress.step(f"service:{service_id}", service_label(service_id), "running",
+                              f"not ready within {service.spec.ready_timeout_sec:.0f} s "
+                              f"({snapshot.ready_reason}); restarting it once", entity=service_id)
                 restart_result = service.restart()
-                service.wait_ready(service.spec.ready_timeout_sec)
+                with self._watching_service(service_id, service):
+                    service.wait_ready(service.spec.ready_timeout_sec)
                 snapshot = service.snapshot()
                 service_results.setdefault(service_id, {})["readiness_restart"] = restart_result
+            self._report_service(service_id, service, final=True)
             existing = service_results.get(service_id, {})
             service_results[service_id] = {
                 **existing,
                 "alive": snapshot.alive,
                 "ready": snapshot.ready,
                 "reason": snapshot.ready_reason,
+                **self._state_fields(snapshot),
             }
         return service_results
 
@@ -726,8 +1014,16 @@ class SystemManager:
             parts.append(f"{node_id} blocked by {service_text}")
         return "; ".join(parts)
 
-    def _wait_for_lifecycle_nodes(self, node_keys: list[str], timeout_sec: float = 15.0) -> tuple[bool, list[str]]:
+    def _wait_for_lifecycle_nodes(self, node_keys: list[str], timeout_sec: float = 15.0,
+                                  on_wait=None) -> tuple[bool, list[str]]:
         assert self._supervisor is not None
+        if on_wait is not None:
+            try:
+                return self._supervisor.wait_for_managed_nodes(
+                    node_keys=node_keys, timeout_sec=timeout_sec, on_wait=on_wait
+                )
+            except TypeError:
+                pass
         try:
             return self._supervisor.wait_for_managed_nodes(node_keys=node_keys, timeout_sec=timeout_sec)
         except TypeError:
@@ -840,14 +1136,42 @@ class SystemManager:
         return {entity.entity_id for entity in profile.managed_entities() if entity.optional}
 
     def _wait_for_required_lifecycle_nodes(
-        self, node_keys: list[str], timeout_sec: float
+        self, node_keys: list[str], timeout_sec: float, *, early: bool = False
     ) -> tuple[bool, list[str]]:
         """Like _wait_for_lifecycle_nodes, but an optional entity that never
         offers its lifecycle services does not fail the wait: the bringup
         records it as degraded."""
-        ready, missing = self._wait_for_lifecycle_nodes(node_keys, timeout_sec=timeout_sec)
+        progress = self._progress
+        count = (len(node_keys) if node_keys else len(self.managed_node_ids())) if progress else 0
+        # ``early``: the nodes no service blocks, started while the services
+        # come up; not answering yet is retried after them, no failure.
+        step_key = "lifecycle_services_early" if early else "lifecycle_services"
+        label = "Node lifecycle services (nodes needing no service)" if early else "Node lifecycle services"
+        progress.step(step_key, label, "running", f"waiting for {count} nodes to answer")
+        reported = {"missing": None}
+
+        def on_wait(missing: list[str]) -> None:
+            if missing != reported["missing"]:
+                reported["missing"] = list(missing)
+                progress.step(step_key, None, "running",
+                              f"{count - len(missing)} of {count} answer; waiting for: {', '.join(sorted(missing))}")
+
+        ready, missing = self._wait_for_lifecycle_nodes(
+            node_keys, timeout_sec=timeout_sec, on_wait=on_wait if progress else None
+        )
         if not ready and missing and set(missing) <= self._optional_node_ids():
+            progress.step(step_key, None, "done",
+                          f"all required nodes answer; optional nodes without an answer: {', '.join(sorted(missing))}")
             return True, []
+        if ready:
+            progress.step(step_key, None, "done", f"all {count} answer")
+        elif early:
+            progress.step(step_key, None, "skipped",
+                          f"not all answer yet ({', '.join(sorted(missing))}); started with the rest once the "
+                          "services are ready")
+        else:
+            progress.step(step_key, None, "failed",
+                          f"no answer after {timeout_sec:.0f} s from: {', '.join(sorted(missing))}")
         return ready, missing
 
     def degraded_entities(self) -> dict[str, dict[str, str]]:
@@ -881,15 +1205,23 @@ class SystemManager:
                 degraded[key] = {"capability": capabilities.get(key) or "", "reason": details["reason"]}
         return degraded
 
-    def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
-        """Start the stack; boot-level entities only when named in ``select_nodes``."""
+    def start(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool,
+              phase: str = "Start") -> dict:
+        """Start the stack; boot-level entities only when named in ``select_nodes``.
+
+        ``phase`` names this start's steps in the lifecycle progress.
+        """
         self._ensure_ros_runtime()
         self._require_booted()
+        self._progress.phase(phase, operation="bringup", final_transition="active" if activate else "config")
         named_boot, rest = self._split_selection(select_nodes)
         if not named_boot:
-            return self._start_stack(
+            self._declare_start_nodes(select_nodes, include_dependencies)
+            result = self._start_stack(
                 activate=activate, select_nodes=select_nodes, include_dependencies=include_dependencies
             )
+            self._verify_started(result, activate=activate)
+            return result
         boot_results = self._act_on_boot_services(named_boot, "start", reason="system start (named)")
         boot_ok = all(item.get("success") for item in boot_results.values())
         if not rest:
@@ -900,10 +1232,83 @@ class SystemManager:
                 "blocked_nodes": {},
                 **({} if boot_ok else {"error": "A named boot entity did not start (see its log)."}),
             })
+        self._declare_start_nodes(rest, include_dependencies)
         result = self._start_stack(activate=activate, select_nodes=rest, include_dependencies=include_dependencies)
+        self._verify_started(result, activate=activate)
         result["services"] = {**(result.get("services") or {}), **boot_results}
         result["success"] = bool(result.get("success")) and boot_ok
         return result
+
+    def _declare_start_nodes(self, select_nodes: list[str], include_dependencies: bool) -> None:
+        """The nodes a start acts on, as pending steps (more appear as the supervisor reaches them)."""
+        if not self._progress:
+            return
+        keys = list(select_nodes) or self.managed_node_ids()
+        closure = getattr(getattr(self, "_supervisor", None), "_dependency_closure", None)
+        if select_nodes and include_dependencies and closure is not None:
+            try:
+                keys = closure(list(select_nodes))
+            except Exception:  # pragma: no cover - only the declaration
+                pass
+        self._declare_node_steps(keys)
+
+    def _verify_started(self, result: dict, *, activate: bool) -> None:
+        """After a start: every node step says what the node really is.
+
+        A node whose process exited, or that is not ACTIVE although its
+        transitions succeeded, is failed; a degraded optional node is failed
+        with its reason (the operation warns); a node a service blocked is
+        failed with the service's reason.
+        """
+        progress = self._progress
+        if not progress:
+            return
+        for key, services in sorted((result.get("blocked_nodes") or {}).items()):
+            reasons = ", ".join(f"{service_id}: {reason}" for service_id, reason in sorted(services.items()))
+            progress.step(key, key, "failed", f"blocked by {reasons}", entity=key)
+        try:
+            degraded = self.degraded_entities()
+        except Exception:  # pragma: no cover - status must not fail
+            degraded = {}
+        for key, entry in sorted(degraded.items()):
+            capability = entry.get("capability") or "its capability"
+            progress.step(key, key, "failed", f"degraded (optional): {entry.get('reason')}", entity=key)
+            progress.warn(f"{key} is degraded: missions needing {capability} are refused ({entry.get('reason')})")
+        with self._lock:
+            alive = {key: state.alive for key, state in self._entity_states.items()}
+        cached = {}
+        supervisor = getattr(self, "_supervisor", None)
+        if activate and supervisor is not None and hasattr(supervisor, "cached_node_states"):
+            try:
+                cached = supervisor.cached_node_states()
+            except Exception:  # pragma: no cover - status must not fail
+                cached = {}
+        steps = progress.steps()
+        node_steps = {key: step for key, step in steps.items() if step.get("entity") == key and key in alive}
+        for key, step in node_steps.items():
+            if step.get("state") != "done":
+                continue
+            if not alive.get(key, True):
+                progress.step(key, None, "failed", "its process is not running (it exited)")
+                continue
+            state = cached.get(key)
+            if activate and state is not None and getattr(state, "id", None) not in (
+                State.PRIMARY_STATE_ACTIVE, State.PRIMARY_STATE_UNKNOWN
+            ):
+                label = getattr(state, "label", "") or f"id={getattr(state, 'id', '?')}"
+                progress.step(key, None, "failed", f"{label}, not active")
+        steps = progress.steps()
+        node_steps = {key: step for key, step in steps.items() if step.get("entity") == key and key in alive}
+        if node_steps:
+            done = sum(1 for step in node_steps.values() if step.get("state") == "done")
+            failed = sorted(key for key, step in node_steps.items() if step.get("state") == "failed")
+            target = "active" if activate else "configured"
+            text = f"{done} of {len(node_steps)} nodes {target}"
+            if failed:
+                text += f"; failed: {', '.join(failed)}"
+            # Only degraded optional nodes failed: the start succeeded with a warning.
+            required_failed = [key for key in failed if key not in degraded]
+            progress.step("verify", "Verify the nodes", "failed" if required_failed else "done", text)
 
     def _start_stack(self, *, activate: bool, select_nodes: list[str], include_dependencies: bool) -> dict:
         assert self._supervisor is not None
@@ -931,7 +1336,9 @@ class SystemManager:
             unblocked_nodes = [node_id for node_id in all_nodes if node_id not in initial_blocked_nodes]
             forced_dependency_expansion = True
             if unblocked_nodes:
-                ready, missing_nodes = self._wait_for_required_lifecycle_nodes(unblocked_nodes, timeout_sec=45.0)
+                ready, missing_nodes = self._wait_for_required_lifecycle_nodes(
+                    unblocked_nodes, timeout_sec=45.0, early=True
+                )
                 if not ready:
                     prestart_failed = True
                     prestart_error = (
@@ -1055,13 +1462,16 @@ class SystemManager:
         select_nodes: list[str],
         include_dependencies: bool,
         reason: str | None = None,
+        phase: str = "Stop",
     ) -> dict:
         """Stop managed nodes (and, for the whole system, its services).
 
-        ``reason`` goes into the open flight's ``node_stopped`` events.
+        ``reason`` goes into the open flight's ``node_stopped`` events;
+        ``phase`` names this stop's steps in the lifecycle progress.
         """
         self._ensure_ros_runtime()
         self._require_booted()
+        self._progress.phase(phase, operation="bringdown", final_transition="config" if cleanup else "active")
         named_boot, rest = self._split_selection(select_nodes)
         if not named_boot:
             return self._stop_stack(
@@ -1086,6 +1496,7 @@ class SystemManager:
     ) -> dict:
         assert self._supervisor is not None
         desired_nodes = select_nodes or self.managed_node_ids()
+        self._declare_node_steps(desired_nodes)
         self._set_desired_active(desired_nodes, False)
         self._supervisor._get_node_states()
         success, managed = self._supervisor.stop(
@@ -1102,12 +1513,18 @@ class SystemManager:
         elif not select_nodes:
             service_results = {}
             boot = self._boot_service_ids()
+            progress = self._progress
             for service_id, service in sorted(getattr(self, "_service_runtimes", {}).items()):
                 if service_id in boot:
                     continue  # boot-level: stopped only by the shutdown or by name
+                progress.step(f"service:{service_id}", service_label(service_id), "running", "stopping",
+                              entity=service_id)
                 service_results[service_id] = service.stop()
-                if isinstance(service_results[service_id], dict) and not service_results[service_id].get("already_stopped"):
+                already = isinstance(service_results[service_id], dict) and service_results[service_id].get(
+                    "already_stopped")
+                if isinstance(service_results[service_id], dict) and not already:
                     self._flight_event("node_stopped", node=service_id, reason=stop_reason)
+                progress.step(f"service:{service_id}", None, "done", "was not running" if already else "stopped")
             result["services"] = service_results
         return self._return_with_health(result)
 
@@ -1126,7 +1543,7 @@ class SystemManager:
                 shutdown_result.setdefault("error", "System shutdown failed during cold full restart.")
                 return shutdown_result
 
-            boot_result = self.boot(profile_name, reason="system restart")
+            boot_result = await self.boot(profile_name, reason="system restart")
             if not boot_result.get("booted"):
                 return {
                     "success": False,
@@ -1135,19 +1552,21 @@ class SystemManager:
                     "error": "System boot failed during cold full restart.",
                 }
 
-            await asyncio.sleep(1.0)
             loop = asyncio.get_running_loop()
             start_timeout_sec = float(os.environ.get("III_SYSTEM_FULL_RESTART_START_TIMEOUT_SEC", "240"))
             start_deadline = time.monotonic() + start_timeout_sec
             start_attempts: list[dict] = []
             start_result: dict = {}
             while True:
+                attempt = len(start_attempts) + 1
+                start_phase = "Start" if attempt == 1 else f"Start (attempt {attempt})"
                 start_result = await loop.run_in_executor(
                     None,
                     lambda: self.start(
                         activate=True,
                         select_nodes=[],
                         include_dependencies=include_dependencies,
+                        phase=start_phase,
                     ),
                 )
                 start_attempts.append({
@@ -1166,7 +1585,14 @@ class SystemManager:
                     and "blocked by" not in error_text
                 ):
                     break
-                time.sleep(2.0)
+                # Still coming up (a service or a lifecycle service is late):
+                # the next attempt follows; this one is no failure of the restart.
+                self._progress.warn(
+                    f"start attempt {attempt} did not complete ({error_text}); trying again "
+                    f"until {start_timeout_sec:.0f} s after the boot"
+                )
+                # Never time.sleep here: the launch's callbacks run on this loop.
+                await asyncio.sleep(2.0)
 
             start_result["shutdown"] = shutdown_result
             start_result["boot"] = boot_result
@@ -1179,7 +1605,9 @@ class SystemManager:
                 )
             return start_result
 
-        stop_result = self.stop(
+        # In worker threads: the launch's process callbacks run on this loop.
+        stop_result = await asyncio.to_thread(
+            self.stop,
             cleanup=cold,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
@@ -1189,6 +1617,7 @@ class SystemManager:
             return stop_result
         process_restart_result = {}
         if cold and select_nodes:
+            self._progress.phase("Restart processes", expects_exits=True)
             process_restart_result = await self._restart_launch_processes(select_nodes)
             if not process_restart_result.get("success", True):
                 return {
@@ -1197,11 +1626,13 @@ class SystemManager:
                     "process_restart": process_restart_result,
                     "error": process_restart_result.get("error", "Failed to restart selected launch processes."),
                 }
-        return self.start(
+        started = await asyncio.to_thread(
+            self.start,
             activate=True,
             select_nodes=select_nodes,
             include_dependencies=include_dependencies,
-        ) | ({"process_restart": process_restart_result} if process_restart_result else {})
+        )
+        return started | ({"process_restart": process_restart_result} if process_restart_result else {})
 
     async def _restart_launch_processes(self, entity_ids: list[str], timeout_sec: float = 20.0) -> dict:
         """Force launch-owned process replacement for selected cold restarts.
@@ -1217,6 +1648,7 @@ class SystemManager:
         restarted: dict[str, dict] = {}
         deadline = time.monotonic() + timeout_sec
         pending: dict[str, int] = {}
+        progress = self._progress
 
         for entity_id in entity_ids:
             with self._lock:
@@ -1230,9 +1662,12 @@ class SystemManager:
                     "skipped": True,
                     "reason": "launch process was not alive",
                 }
+                progress.step(entity_id, entity_id, "skipped", "its process was not running", entity=entity_id)
                 continue
 
             pending[entity_id] = old_pid
+            progress.step(entity_id, entity_id, "running", f"process {old_pid} killed; waiting for the respawn",
+                          entity=entity_id)
             try:
                 os.kill(old_pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -1252,6 +1687,7 @@ class SystemManager:
                         "new_pid": current_pid,
                     }
                     completed.append(entity_id)
+                    progress.step(entity_id, None, "done", f"process {old_pid} replaced by {current_pid}")
             for entity_id in completed:
                 pending.pop(entity_id)
             if pending:
@@ -1266,6 +1702,7 @@ class SystemManager:
                 "new_pid": None,
                 "error": f"Timed out waiting for launch process respawn for {entity_id}",
             }
+            progress.step(entity_id, None, "failed", f"no new process within {timeout_sec:.0f} s")
 
         success = all(item.get("success", False) for item in restarted.values())
         result = {"success": success, "entities": restarted}
@@ -1349,13 +1786,21 @@ class SystemManager:
         end_flight: bool = True,
     ) -> dict:
         """Shut the launched runtime down; III's shutdown closes the open
-        flight (``end_flight``; a restart keeps it)."""
+        flight (``end_flight``; a restart keeps it).
+
+        Its slow parts (the nodes' lifecycle shutdown, stopping the boot-level
+        entities, closing the flight) run in worker threads: the launch's
+        process callbacks run on this loop.
+        """
         del reason
         self._ensure_ros_runtime()
+        progress = self._progress
+        progress.phase("Shut down", operation="shutdown", final_transition="shutdown", expects_exits=True)
         if not self._booted:
             if end_flight:
                 # A flight a daemon start opened ends here too.
                 self._flight_call("on_shutdown")
+            progress.step("booted", "III", "done", "was not booted")
             return self._return_with_health({"success": True, "message": "System runtime is not booted."})
 
         assert self._supervisor is not None
@@ -1365,11 +1810,15 @@ class SystemManager:
                 for entity_id, state in self._entity_states.items()
                 if state.generation == self._launch_generation and state.alive and state.pid is not None
             }
+        self._declare_node_steps(select_nodes or self.managed_node_ids())
         self._set_desired_active(self.managed_node_ids(), False)
-        self._supervisor.shutdown(
+        await asyncio.to_thread(
+            self._supervisor.shutdown,
             select_nodes=select_nodes,
             ignore_dependencies=not include_dependencies,
         )
+        progress.step("launch", "Stop the node processes", "running",
+                      f"stopping {len(launch_entity_pids)} processes")
         if self._launch_service is not None:
             shutdown_coroutine = self._launch_service.shutdown()
             if shutdown_coroutine is not None:
@@ -1381,10 +1830,23 @@ class SystemManager:
                 self._launch_task.cancel()
                 await asyncio.gather(self._launch_task, return_exceptions=True)
         process_cleanup = await self._reap_launch_entity_processes(launch_entity_pids)
+        if process_cleanup["success"]:
+            forced = process_cleanup.get("forced_termination") or []
+            progress.step("launch", None, "done",
+                          f"all {len(launch_entity_pids)} ended"
+                          + (f" (terminated: {', '.join(forced)})" if forced else ""))
+        else:
+            progress.step("launch", None, "failed",
+                          "still running after SIGKILL: " + ", ".join(sorted(process_cleanup.get("survivors") or {})))
         if self._supervisor is not None:
             self._supervisor.destroy()
-        for service in self._service_runtimes.values():
-            service.destroy()
+        services = dict(self._service_runtimes)
+        for service_id in sorted(services):
+            progress.step(f"service:{service_id}", service_label(service_id), "running", "stopping",
+                          entity=service_id)
+        for service_id, service in sorted(services.items()):
+            await asyncio.to_thread(service.destroy)
+            progress.step(f"service:{service_id}", None, "done", "stopped")
         with self._lock:
             self._booted = False
             self._launch_service = None
@@ -1395,7 +1857,9 @@ class SystemManager:
                 state.alive = False
                 state.pid = None
         if end_flight:
-            self._flight_call("on_shutdown")
+            progress.step("flight", "Close the flight record", "running")
+            await asyncio.to_thread(self._flight_call, "on_shutdown")
+            progress.step("flight", None, "done")
         result = {
             "success": bool(process_cleanup["success"]),
             "process_cleanup": process_cleanup,
@@ -1489,7 +1953,9 @@ class SystemManager:
     def status(self) -> dict:
         self._ensure_ros_runtime()
         managed_nodes: dict[str, str] = {}
-        if self._booted and self._supervisor is not None:
+        # Read once: a shutdown may drop it meanwhile (status is answered beside it).
+        supervisor = self._supervisor
+        if self._booted and supervisor is not None:
             # Lifecycle operations verify and cache every resulting state.
             # Status is an operator polling path and must not synchronously
             # round-trip to every ROS lifecycle service. Process liveness and
@@ -1497,7 +1963,7 @@ class SystemManager:
             # Transition events and the supervisor's periodic non-blocking
             # get_state sweep keep the cache current (a node that leaves a
             # state on its own is seen), without a round trip here.
-            states = self._supervisor.cached_node_states()
+            states = supervisor.cached_node_states()
             for key, state in states.items():
                 managed_nodes[key] = state.label
         return {
@@ -1519,7 +1985,7 @@ class SystemManager:
                     "desired_active": state.desired_active,
                     "recovery_in_progress": state.recovery_in_progress,
                 }
-                for key, state in self._entity_states.items()
+                for key, state in list(self._entity_states.items())
             },
         }
 
@@ -1714,25 +2180,45 @@ class SystemManager:
         self._require_booted()
         if service_id not in self._service_runtimes:
             raise KeyError(f"Unknown service: {service_id}")
+        progress = self._progress
+        progress.phase(f"Start {service_label(service_id)}")
+        progress.step(f"service:{service_id}", service_label(service_id), "running", "starting its process",
+                      entity=service_id)
         result = self._service_runtimes[service_id].start()
         if result.get("success") and not result.get("already_running"):
             self._flight_event("node_started", node=service_id, reason="service start")
         snapshot = self._service_runtimes[service_id].snapshot()
+        if not result.get("success"):
+            progress.step(f"service:{service_id}", None, "failed", f"did not start: {result.get('error')}")
+        else:
+            # Its readiness follows (it was never waited for here).
+            progress.step(f"service:{service_id}", None, "done",
+                          f"{'already running' if result.get('already_running') else 'started'} "
+                          f"(pid {result.get('pid')}); "
+                          + (getattr(snapshot, "state_detail", None) or snapshot.ready_reason or "")
+                          if not snapshot.ready else "ready")
         return self._return_with_health({
             **result,
             "service": service_id,
             "alive": snapshot.alive,
             "ready": snapshot.ready,
             "reason": snapshot.ready_reason,
+            **self._state_fields(snapshot),
         })
 
     def service_stop(self, service_id: str) -> dict:
         self._require_booted()
         if service_id not in self._service_runtimes:
             raise KeyError(f"Unknown service: {service_id}")
+        progress = self._progress
+        progress.phase(f"Stop {service_label(service_id)}")
+        progress.step(f"service:{service_id}", service_label(service_id), "running", "stopping", entity=service_id)
         result = self._service_runtimes[service_id].stop()
         if result.get("success") and not result.get("already_stopped"):
             self._flight_event("node_stopped", node=service_id, reason="service stop")
+        progress.step(f"service:{service_id}", None, "done" if result.get("success") else "failed",
+                      "was not running" if result.get("already_stopped") else
+                      "stopped" if result.get("success") else f"stop failed: {result.get('error')}")
         snapshot = self._service_runtimes[service_id].snapshot()
         return self._return_with_health({
             **result,
@@ -1740,6 +2226,7 @@ class SystemManager:
             "alive": snapshot.alive,
             "ready": snapshot.ready,
             "reason": snapshot.ready_reason,
+            **self._state_fields(snapshot),
         })
 
     def service_restart(self, service_id: str) -> dict:
@@ -1758,8 +2245,12 @@ class SystemManager:
             and states[node_id].id == State.PRIMARY_STATE_ACTIVE
         )
 
+        progress = self._progress
+        label = service_label(service_id)
         dependent_stop: dict = {"success": True, "managed_nodes": []}
         if active_dependents:
+            progress.phase(f"Deactivate the nodes needing {label}", operation="bringdown", final_transition="active")
+            self._declare_node_steps(active_dependents)
             success, managed = self._supervisor.stop(
                 cleanup=False,
                 select_nodes=active_dependents,
@@ -1776,12 +2267,24 @@ class SystemManager:
                 })
 
         service = self._service_runtimes[service_id]
+        progress.phase(f"Restart {label}")
+        progress.step(f"service:{service_id}", label, "running", "restarting its process", entity=service_id)
         result = service.restart()
-        service.wait_ready(service.spec.ready_timeout_sec)
+        if not result.get("success"):
+            progress.step(f"service:{service_id}", None, "failed", f"restart failed: {result.get('error')}")
+        else:
+            with self._watching_service(service_id, service):
+                service.wait_ready(service.spec.ready_timeout_sec)
+            self._report_service(service_id, service, final=True)
         snapshot = service.snapshot()
         dependent_start: dict = {"success": True, "managed_nodes": []}
         if result.get("success") and snapshot.ready and active_dependents:
+            progress.phase(f"Activate the nodes needing {label}", operation="bringup", final_transition="active")
+            self._declare_node_steps(active_dependents)
             ready, missing_nodes = self._wait_for_lifecycle_nodes(active_dependents, timeout_sec=60.0)
+            if not ready:
+                for key in missing_nodes:
+                    progress.step(key, key, "failed", "its lifecycle services did not answer within 60 s", entity=key)
             if ready:
                 success, managed = self._supervisor.start(
                     activate=True,
@@ -1804,6 +2307,7 @@ class SystemManager:
             "alive": snapshot.alive,
             "ready": snapshot.ready,
             "reason": snapshot.ready_reason,
+            **self._state_fields(snapshot),
             "dependent_nodes": active_dependents,
             "dependent_stop": dependent_stop,
             "dependent_start": dependent_start,

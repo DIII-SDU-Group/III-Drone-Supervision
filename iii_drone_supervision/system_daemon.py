@@ -58,6 +58,26 @@ docs/live-visualization.md): ``{"command": "viz_start", "profile": <name>}``,
 ``{"command": "viz_stop"}`` and ``{"command": "viz_status"}``, answered at
 once, and ``visualization`` in the ``status`` reply.
 
+Every lifecycle command (``boot``, ``start``, ``stop``, ``restart``,
+``shutdown``, ``service_start``, ``service_stop``, ``service_restart``, and
+an auto-boot attempt) is an operation of steps (``lifecycle_progress``,
+``iii.lifecycle-operation/v1``): queued when its request arrives, then running
+step by step (shutting entities down, opening the flight, each boot-level
+entity starting and becoming ready, each node's lifecycle transitions, waiting
+for the lifecycle services, verifying the result), then succeeded or failed.
+A request may carry its own ``operation_id``, a ``title`` and a ``source``;
+the reply's result carries ``operation_id``. ``{"command":
+"lifecycle_progress", "operation_id": <id or omitted for the running or
+latest one>, "since": <seq>, "wait_sec": <s>}`` answers at once, beside a
+running command (a long poll of up to 30 s for the next event)::
+
+    {"ok": true, "result": {"operation": {...}, "events": [{"seq", "type", "step", ...}], "seq": 42}}
+
+``{"command": "lifecycle_progress_update", "operation_id", "steps": [{"key",
+"label", "state", "detail", "phase"}], "finish": {"ok", "error", "result"}}``
+adds a client's own steps to an operation it asked for with ``"hold_open":
+true`` and ends it (the Runtime API's "Apply pending constants").
+
 Auto-boot (``autoboot``): when the daemon starts on a host with a provisioned
 aircraft profile it boots III (never starts the stack), retrying a failed boot
 a bounded number of times. An explicit ``shutdown`` holds III down through
@@ -91,6 +111,7 @@ import traceback
 
 from . import autoboot as autoboot_policy
 from .arming_holds import ArmingHolds
+from .lifecycle_progress import LifecycleProgress, response_outcome
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
 from .flight_data.controller import FlightDataController
@@ -218,6 +239,7 @@ def _gate(flight_data, command: str) -> dict | None:
 
 
 VIZ_COMMANDS = ("viz_start", "viz_stop", "viz_status")
+PROGRESS_COMMANDS = ("lifecycle_progress", "lifecycle_progress_update")
 # Commands that change the running system: a flight controller reboot waits
 # for them (queued or running).
 LIFECYCLE_COMMANDS = (
@@ -267,6 +289,63 @@ def _px4_reboot_status(flight_data) -> dict:
         return {"ok": False, "error": f"the PX4 reboot status failed: {exc}"}
 
 
+def _progress_command(progress: LifecycleProgress | None, request: dict) -> dict:
+    """``lifecycle_progress`` (follow an operation) and ``lifecycle_progress_update``."""
+    if progress is None:
+        return {"ok": False, "error": "lifecycle progress is not running in this daemon"}
+    command = request.get("command")
+    operation_id = request.get("operation_id") or None
+    try:
+        if command == "lifecycle_progress":
+            return {"ok": True, "result": progress.follow(
+                str(operation_id) if operation_id else None,
+                since=int(request.get("since") or 0),
+                wait_sec=float(request.get("wait_sec") or 0.0),
+            )}
+        if not operation_id:
+            return {"ok": False, "error": "operation_id is required"}
+        steps = request.get("steps") or []
+        finish = request.get("finish")
+        if not isinstance(steps, list) or (finish is not None and not isinstance(finish, dict)):
+            return {"ok": False, "error": "steps must be a list and finish an object"}
+        return {"ok": True, "result": {"operation": progress.update(str(operation_id), steps=steps, finish=finish)}}
+    except KeyError as exc:
+        return {"ok": False, "code": "LIFECYCLE_OPERATION_UNKNOWN", "error": str(exc.args[0] if exc.args else exc)}
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"invalid lifecycle progress request: {exc}"}
+
+
+def _status_reply(manager, flight_data=None, *, visualization=None, arming_holds=None, autoboot=None,
+                  progress: LifecycleProgress | None = None) -> dict:
+    """``status``: the system, flight data, visualization, arming, software, auto-boot and
+    the running (else the latest) lifecycle operation."""
+    try:
+        status = manager.status()
+    except Exception as exc:  # pragma: no cover - exercised in integration tests
+        traceback.print_exc()
+        return {"ok": False, "error": str(exc)}
+    status["flight_data"] = _flight_data_status(flight_data)
+    status["visualization"] = _visualization_status(visualization)
+    status["arming"] = _arming_status(arming_holds)
+    status["software"] = _software_status(flight_data)
+    if autoboot is not None:
+        status["autoboot"] = _autoboot_status(autoboot)
+    if progress is not None:
+        status["lifecycle_operation"] = progress.snapshot()
+    return {"ok": True, "result": status}
+
+
+def _with_operation(response: dict | None, operation_id: str) -> dict:
+    """The operation's id in a lifecycle command's reply."""
+    if not isinstance(response, dict):
+        return response
+    response["operation_id"] = operation_id
+    result = response.get("result")
+    if isinstance(result, dict):
+        result.setdefault("operation_id", operation_id)
+    return response
+
+
 def _autoboot_status(autoboot) -> dict:
     if autoboot is None:
         return {"available": False, "detail": "auto-boot is not running in this daemon"}
@@ -306,6 +385,15 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = {"ok": True, "result": {"booted": self.server.manager.booted}}  # type: ignore[attr-defined]
             if autoboot is not None:
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
+        elif command == "status":
+            # Answered at once, beside a running lifecycle command (it waited
+            # behind a whole restart before), with that command's progress.
+            response = _status_reply(
+                self.server.manager, self.server.flight_data,  # type: ignore[attr-defined]
+                visualization=getattr(self.server, "visualization", None),
+                arming_holds=getattr(runtime, "arming_holds", None), autoboot=autoboot,
+                progress=getattr(runtime, "progress", None),
+            )
         elif command == "runtime_status":
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
             if autoboot is not None:
@@ -333,6 +421,9 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
                     )
         elif command == "px4_reboot_status":
             response = _px4_reboot_status(self.server.flight_data)  # type: ignore[attr-defined]
+        elif command in PROGRESS_COMMANDS:
+            # Answered at once (a bounded long poll), beside a running lifecycle command.
+            response = _progress_command(getattr(runtime, "progress", None), request)
         elif command in VIZ_COMMANDS:
             # Answered at once, not behind a running lifecycle command.
             response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
@@ -376,6 +467,8 @@ class _DaemonRuntime:
         # Lifecycle commands queued or running, for the PX4 reboot's refusal.
         self.lifecycle_lock = Lock()
         self._lifecycle: list[str] = []
+        # Every lifecycle operation's steps (``lifecycle_progress``).
+        self.progress = LifecycleProgress()
 
     def lifecycle_commands(self) -> list[str]:
         return list(self._lifecycle)
@@ -384,6 +477,9 @@ class _DaemonRuntime:
         queued = _QueuedRequest(request=request, done=Event())
         if request.get("command") in LIFECYCLE_COMMANDS:
             with self.lifecycle_lock:
+                behind = self._lifecycle[-1] if self._lifecycle else None
+                # Followable from now on, also while it waits in the queue.
+                request["operation_id"] = self.progress.queue(request, queued_behind=behind)
                 self._lifecycle.append(str(request.get("command")))
         self._requests.put(queued)
         timeout_sec = float(
@@ -409,6 +505,7 @@ class _DaemonRuntime:
 
                 command = queued.request.get("command")
                 holding = self._hold_for(command)
+                reporter = self._begin_operation(queued.request) if command in LIFECYCLE_COMMANDS else None
                 try:
                     queued.response = await _handle_request(
                         self.manager, queued.request, self.flight_data, visualization=self.visualization,
@@ -416,6 +513,9 @@ class _DaemonRuntime:
                     )
                     self._record_boot_intent(command, queued.request, queued.response)
                 finally:
+                    if reporter is not None:
+                        self._end_operation(reporter, queued.response)
+                        queued.response = _with_operation(queued.response, reporter.operation_id)
                     if holding:
                         self._release_hold()
                     if command in LIFECYCLE_COMMANDS:
@@ -431,6 +531,24 @@ class _DaemonRuntime:
 
             if not processed:
                 await asyncio.sleep(0.05)
+
+    def _begin_operation(self, request: dict):
+        """The lifecycle operation of ``request`` runs: the manager reports into it."""
+        reporter = self.progress.begin(request)
+        self.manager.progress = reporter
+        return reporter
+
+    def _end_operation(self, reporter, response: dict | None) -> None:
+        self.manager.progress = None
+        ok, error = response_outcome(response)
+        result = (response or {}).get("result") if isinstance(response, dict) else None
+        summary = None
+        if ok and isinstance(result, dict) and result.get("booted") and result.get("profile"):
+            summary = f"III is booted ({result['profile']})."
+        try:
+            reporter.finish(ok=ok, error=error, result=summary)
+        except Exception as exc:  # pragma: no cover - progress never fails a command
+            print(f"[system_daemon] finishing the lifecycle progress failed: {exc}", flush=True)
 
     def _record_boot_intent(self, command, request: dict, response: dict | None) -> None:
         """An explicit shutdown holds III down through later daemon starts; an explicit boot lifts that."""
@@ -467,13 +585,19 @@ class _DaemonRuntime:
         autoboot = self.autoboot
         profile = autoboot.begin()
         print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+        request = {
+            "command": "boot", "profile": profile, "reason": "auto-boot at daemon start",
+            "title": f"Auto-boot ({profile}, attempt {autoboot.attempts})", "source": "auto-boot",
+        }
         with self.lifecycle_lock:
             self._lifecycle.append("boot")
         holding = self._hold_for("boot")
+        reporter = self._begin_operation(request)
+        response = None
         try:
             response = await _handle_request(
                 self.manager,
-                {"command": "boot", "profile": profile, "reason": "auto-boot at daemon start"},
+                request,
                 self.flight_data,
                 visualization=self.visualization,
                 arming_holds=self.arming_holds,
@@ -481,6 +605,7 @@ class _DaemonRuntime:
         except Exception as exc:  # pragma: no cover - _handle_request answers errors itself
             response = {"ok": False, "error": str(exc)}
         finally:
+            self._end_operation(reporter, response)
             if holding:
                 self._release_hold()
             with self.lifecycle_lock:
@@ -568,7 +693,7 @@ async def _handle_request(
         if command == "boot":
             return {
                 "ok": True,
-                "result": manager.boot(request["profile"], reason=_reason(request)),
+                "result": await _maybe_await(manager.boot(request["profile"], reason=_reason(request))),
             }
         if command == "start":
             return {
@@ -614,14 +739,10 @@ async def _handle_request(
                 ),
             }
         if command == "status":
-            status = await asyncio.to_thread(manager.status)
-            status["flight_data"] = _flight_data_status(flight_data)
-            status["visualization"] = _visualization_status(visualization)
-            status["arming"] = _arming_status(arming_holds)
-            status["software"] = _software_status(flight_data)
-            if autoboot is not None:
-                status["autoboot"] = _autoboot_status(autoboot)
-            return {"ok": True, "result": status}
+            return await asyncio.to_thread(
+                _status_reply, manager, flight_data, visualization=visualization, arming_holds=arming_holds,
+                autoboot=autoboot,
+            )
         if command == "flight_data_status":
             return {"ok": True, "result": {"flight_data": _flight_data_status(flight_data)}}
         if command == "kill_session":

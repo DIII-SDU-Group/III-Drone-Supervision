@@ -573,9 +573,15 @@ class FlightDataController:
         self._guard("switching the resource telemetry", self._resources.switch, None)
 
     def _note_software(self, record: FlightRecord) -> None:
-        """flight.yaml ``software`` (and ``source``, its summary), read anew for each flight."""
-        self._software = None
-        software = self.software()
+        """flight.yaml ``software`` (and ``source``, its summary), read anew for each flight.
+
+        Read first, then swapped in: status readers keep the previous one
+        meanwhile and never read it themselves (a git workspace's read takes
+        seconds; ``runtime_status`` timed out behind it during a boot).
+        """
+        software = self._guard("reading the software version", self._software_fn) or {
+            "source": "none", "summary": "unknown"}
+        self._software = software
         self._guard("noting the software", record.update, source=software.get("summary") or "", software=software)
 
     def _write_definitions(self, record: FlightRecord) -> None:
@@ -1949,7 +1955,13 @@ class FlightDataController:
         return self._software_status()
 
     def _software_status(self) -> dict:
-        software = self.software()
+        """For status replies: never reads the software itself (it can take seconds)."""
+        software = self._software
+        if software is None:
+            if not getattr(self, "_software_read_queued", False):
+                self._software_read_queued = True
+                self._jobs.put(self.software)
+            return {"source": "pending", "summary": "being read"}
         return {key: software.get(key) for key in ("source", "summary", "deployed_at", "deployed_from")} | (
             {"build": (software.get("build") or {}).get("summary")} if software.get("build") else {})
 

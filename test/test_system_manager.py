@@ -401,7 +401,7 @@ def test_boot_rejects_silent_profile_change_when_already_booted():
         RuntimeError,
         match="already booted with profile real.*before booting profile opti_track",
     ):
-        manager.boot("opti_track")
+        asyncio.run(manager.boot("opti_track"))
 
 
 def test_shutdown_runtime_reaps_launch_entity_that_survives_launch_shutdown():
@@ -1425,9 +1425,9 @@ def test_a_failed_boot_leaves_nothing_behind_and_can_be_tried_again(monkeypatch)
 
     async def exercise():
         with pytest.raises(RuntimeError, match="supervisor could not be created"):
-            manager.boot("hil")
+            await manager.boot("hil")
         failed_state = (manager._booted, manager._service_runtimes, manager._launch_task, manager._profile_name)
-        result = manager.boot("hil")
+        result = await manager.boot("hil")
         await asyncio.sleep(0)
         return failed_state, result
 
