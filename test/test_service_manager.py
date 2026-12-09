@@ -460,7 +460,11 @@ def test_an_exit_and_an_automatic_restart_are_timeline_events(tmp_path, monkeypa
             time.sleep(0.02)
         state = service.restart_state()
         assert state["restarts"] >= 2 and state["quick_exits"] >= 2
-        assert ("node_stopped", {"node": "arming_authority", "reason": "process exited (return code 3)"}) in events
+        assert any(
+            name == "node_stopped" and fields["node"] == "arming_authority"
+            and fields["reason"] == "process exited (return code 3)" and "restart_in_s" in fields
+            for name, fields in events
+        )
         assert any(name == "node_started" and "restarted automatically" in fields["reason"] for name, fields in events)
         log = (tmp_path / "output.log").read_text()
         assert "exited unexpectedly (return code 3); restarting in" in log
@@ -469,6 +473,91 @@ def test_an_exit_and_an_automatic_restart_are_timeline_events(tmp_path, monkeypa
     count = service.restart_state()["restarts"]
     time.sleep(0.3)
     assert service.restart_state()["restarts"] == count  # a stop is final
+
+
+def test_a_stack_service_gives_up_after_its_restarts_in_a_row(tmp_path, monkeypatch):
+    events = []
+    spec = SystemServiceSpec(
+        service_id="relay",
+        command_factory=lambda profile: "exit 4",
+        restart_delay_sec=0.02,
+        restart_backoff_max_sec=0.05,
+        restart_max_attempts=3,
+    )
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert service.start()["success"] is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not service.restart_state()["gave_up"]:
+            time.sleep(0.02)
+        state = service.restart_state()
+        assert state["gave_up"] is True
+        assert state["restarts"] == 3 and state["consecutive_restarts"] == 3
+        time.sleep(0.2)
+        assert service.restart_state()["restarts"] == 3  # no more restarts
+        snapshot = service.snapshot()
+        assert snapshot.state == "exited"
+        assert "gave up after 3 automatic restarts in a row" in snapshot.state_detail
+        assert "iii system service start relay" in snapshot.state_detail
+        failed = [fields for name, fields in events if name == "recovery_failed"]
+        assert len(failed) == 1 and failed[0]["gave_up"] is True
+        assert failed[0]["reason"] == "exited with return code 4"
+        # The operator's start begins again from zero.
+        service.reset_restarts()
+        assert service.restart_state()["gave_up"] is False
+    finally:
+        service.stop()
+
+
+def test_a_service_ready_again_after_an_automatic_restart_is_recovered(tmp_path, monkeypatch):
+    events = []
+    marker = tmp_path / "crashed-once"
+    spec = SystemServiceSpec(
+        service_id="relay",
+        command_factory=lambda profile: f"test -f {marker} || {{ touch {marker}; exit 1; }}; exec sleep 30",
+        restart_delay_sec=0.02,
+        restart_backoff_max_sec=0.05,
+    )
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert service.start()["success"] is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not any(name == "node_recovered" for name, _f in events):
+            time.sleep(0.02)
+        recovered = [fields for name, fields in events if name == "node_recovered"]
+        assert recovered == [{"node": "relay", "reason": "exited with return code 1", "attempt": 1}]
+        assert service.snapshot().ready is True
+    finally:
+        service.stop()
+
+
+def test_a_boot_level_entity_never_gives_up_but_escalates(tmp_path, monkeypatch):
+    events = []
+    spec = SystemServiceSpec(
+        service_id="arming_authority",
+        command_factory=lambda profile: "exit 5",
+        restart_delay_sec=0.02,
+        restart_backoff_max_sec=0.05,
+        restart_max_attempts=2,
+        scope="boot",
+    )
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert service.start()["success"] is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and service.restart_state()["restarts"] < 5:
+            time.sleep(0.02)
+        state = service.restart_state()
+        assert state["restarts"] >= 5
+        assert state["gave_up"] is False and state["escalated"] is True
+        failed = [fields for name, fields in events if name == "recovery_failed"]
+        # Reported once, when it passed its restarts in a row.
+        assert len(failed) == 1 and failed[0]["gave_up"] is False
+    finally:
+        service.stop()
 
 
 def test_a_running_process_without_its_heartbeat_is_restarted(tmp_path, monkeypatch):
@@ -523,7 +612,11 @@ def test_the_configuration_server_is_restarted_with_a_backoff_after_an_exit(tmp_
         while time.monotonic() < deadline and service.restart_state()["restarts"] < 2:
             time.sleep(0.02)
         assert service.restart_state()["restarts"] >= 2
-        assert ("node_stopped", {"node": "configuration_server", "reason": "process exited (return code 1)"}) in events
+        assert any(
+            name == "node_stopped" and fields["node"] == "configuration_server"
+            and fields["reason"] == "process exited (return code 1)"
+            for name, fields in events
+        )
     finally:
         service.stop()
     # The production backoff: 2 s doubling to 30 s for quick exits in a row.

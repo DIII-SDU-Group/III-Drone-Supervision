@@ -17,12 +17,28 @@ from launch.actions import GroupAction, SetEnvironmentVariable
 from launch.event_handlers import OnProcessExit, OnProcessIO, OnProcessStart
 from launch.actions import RegisterEventHandler
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from lifecycle_msgs.msg import State
 
 from .lifecycle_progress import NULL_REPORTER
+from .managed_process import ManagedProcess
+from .recovery import (
+    DEFAULT_RESTART_POLICY,
+    DOWN_STATES,
+    FAULT_DRIFT,
+    FAULT_HEALTH,
+    FAULT_PROCESS,
+    PROCESS_HEALTH_TOPIC,
+    STATE_FAILED,
+    STATE_PENDING,
+    STATE_RECOVERING,
+    RecoveryTracker,
+    daemon_log,
+    process_health_qos,
+)
 from .service_manager import ServiceProcess
 from .supervisor import Supervisor
 from .system_spec import DISABLE_ROS_FILE_LOGGING, get_system_profile, resolve_ros_params_file
@@ -34,8 +50,19 @@ except Exception:  # pragma: no cover - allows host-side unit tests before inter
     SubsystemHealthStatus = None
     SystemHealthStatus = None
 
+try:
+    from diagnostic_msgs.msg import DiagnosticStatus
+except Exception:  # pragma: no cover - host-side unit tests without diagnostic_msgs
+    DiagnosticStatus = None
+
 
 SYSTEM_HEALTH_TOPIC = "/supervision/system_health"
+# The health is republished this often (and on every change), so a reader
+# never holds an old state for long (2026-12-08: published only on change).
+HEALTH_PERIOD_S = 1.0
+# How long a recovery attempt waits for the entity's respawned process.
+RECOVERY_PROCESS_WAIT_S = 20.0
+RECOVERY_LIFECYCLE_WAIT_S = 30.0
 
 # How long a boot waits for its node processes to start and its boot-level
 # entities to be ready before it returns. One not ready by then is reported
@@ -115,6 +142,15 @@ class SystemManager:
         # The flight data module (flight_data.controller): the open flight's
         # node logs and timeline. None runs without flight data.
         self._flight_data = None
+        # Entities that went down on their own and their recovery (recovery.py).
+        self._recovery = RecoveryTracker()
+        # entity id -> its launch action (the respawn delay follows the backoff).
+        self._launch_actions: dict = {}
+        self._restart_policies: dict = {}
+        # entity id -> the last process health its wrapper reported.
+        self._process_health: dict[str, dict] = {}
+        # "/namespace/node" of every managed node -> entity id.
+        self._node_entities: dict[str, str] = {}
 
         self._ensure_ros_runtime()
 
@@ -157,13 +193,55 @@ class SystemManager:
         self._executor_thread.start()
 
     def _setup_health_publisher(self) -> None:
-        if SystemHealthStatus is None or self._node is None:
+        if self._node is None:
+            return
+        group = MutuallyExclusiveCallbackGroup()
+        self._health_group = group
+        if DiagnosticStatus is not None:
+            self._process_health_subscription = self._node.create_subscription(
+                DiagnosticStatus,
+                PROCESS_HEALTH_TOPIC,
+                self._on_process_health,
+                process_health_qos(),
+                callback_group=group,
+            )
+        if SystemHealthStatus is None:
             return
         self._health_publisher = self._node.create_publisher(
             SystemHealthStatus,
             SYSTEM_HEALTH_TOPIC,
             system_health_qos(),
         )
+
+    def _start_health_timer(self) -> None:
+        """While III is booted the health is republished every second (unbooted, only on change)."""
+        node = getattr(self, "_node", None)
+        if node is None or getattr(self, "_health_publisher", None) is None:
+            return
+        if getattr(self, "_health_timer", None) is None:
+            self._health_timer = node.create_timer(
+                HEALTH_PERIOD_S, self._health_tick, callback_group=getattr(self, "_health_group", None)
+            )
+
+    def _stop_health_timer(self) -> None:
+        timer = getattr(self, "_health_timer", None)
+        self._health_timer = None
+        if timer is None:
+            return
+        try:
+            timer.cancel()
+            if self._node is not None:
+                self._node.destroy_timer(timer)
+        except Exception:  # pragma: no cover - defensive runtime path
+            pass
+
+    def _health_tick(self) -> None:
+        """Every second: the respawn delays follow the recovery backoff, and the health is republished."""
+        try:
+            self._update_respawn_delays()
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            print(f"[system_manager] updating the respawn delays failed: {exc}", flush=True)
+        self.publish_health_status()
 
     def publish_health_status(self) -> None:
         publisher = getattr(self, "_health_publisher", None)
@@ -277,12 +355,19 @@ class SystemManager:
         profile = get_system_profile(profile_name)
         entities = []
         entity_states = {}
+        launch_actions = {}
+        node_entities = {}
         active_parameter_file = resolve_ros_params_file(profile_name)
 
         for entity in profile.entities:
             entity_states[entity.entity_id] = EntityRuntimeState(entity_id=entity.entity_id)
+            managed_node = getattr(entity, "managed_node", None)
+            if managed_node is not None:
+                namespace = "/" + managed_node.node_namespace.strip("/")
+                node_entities[f"{namespace.rstrip('/')}/{managed_node.node_name}"] = entity.entity_id
 
             target_action = entity.launch_factory(profile_name)
+            launch_actions[entity.entity_id] = target_action
             action = GroupAction(
                 [
                     SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
@@ -321,6 +406,13 @@ class SystemManager:
             )
 
         # Swapped in whole: status readers never see a half-built map.
+        self._launch_actions = launch_actions
+        self._restart_policies = {
+            entity.entity_id: getattr(entity, "restart_policy", DEFAULT_RESTART_POLICY) for entity in profile.entities
+        }
+        self._node_entities = node_entities
+        self._process_health = {}
+        self.recovery.reset()
         lock = getattr(self, "_lock", None)
         if lock is None:
             self._entity_states = entity_states
@@ -351,8 +443,20 @@ class SystemManager:
         self._service_runtimes = services
 
     def _service_event(self, name: str, fields: dict) -> None:
-        """A service's exit or automatic restart: the open flight's timeline."""
+        """A service's exit, automatic restart, recovery or giving up: the open
+        flight's timeline and the daemon's journal."""
         self._flight_event(name, **fields)
+        service_id = fields.get("node", "")
+        if name == "node_stopped":
+            daemon_log("warn", f"service {service_id} went down: {fields.get('reason')}"
+                       + (f"; restarting in {fields['restart_in_s']} s" if fields.get("restart_in_s") is not None else ""))
+        elif name == "node_started":
+            daemon_log("warn", f"service {service_id} {fields.get('reason')} (pid {fields.get('pid')}, automatic "
+                       f"restart {fields.get('attempt')} of {fields.get('max_attempts')} in a row)")
+        elif name == "node_recovered":
+            daemon_log("info", f"service {service_id} recovered: ready again after {fields.get('reason')}")
+        elif name == "recovery_failed":
+            daemon_log("error", f"service {service_id}: {fields.get('detail')} ({fields.get('reason')})")
         self.publish_health_status()
 
     def _boot_service_ids(self) -> set[str]:
@@ -513,7 +617,6 @@ class SystemManager:
                 state.pid = event.pid
                 state.alive = True
                 state.start_count += 1
-                state.recovery_in_progress = recover_after_respawn
             self._write_entity_log(entity_id, header)
             if respawned:
                 self._flight_event("node_started", node=entity_id, reason="process respawned", pid=event.pid)
@@ -524,79 +627,262 @@ class SystemManager:
             # A new process starts unconfigured, whatever its predecessor was.
             self._invalidate_lifecycle_state(entity_id)
             if recover_after_respawn:
-                Thread(
-                    target=self._recover_respawned_entity,
-                    args=(entity_id, generation, event.pid),
-                    daemon=True,
-                ).start()
+                # Wanted active: the daemon configures and activates the new
+                # process now (its exit already scheduled the attempt).
+                self._fault(entity_id, f"process respawned (pid {event.pid})", FAULT_PROCESS, due_now=True)
             self.publish_health_status()
             return None
 
         return callback
+
+    # -- automatic recovery (recovery.py) -------------------------------------------
+
+    @property
+    def recovery(self) -> RecoveryTracker:
+        tracker = getattr(self, "_recovery", None)
+        if tracker is None:
+            tracker = self._recovery = RecoveryTracker()
+        return tracker
+
+    def _restart_policy(self, entity_id: str):
+        return (getattr(self, "_restart_policies", None) or {}).get(entity_id, DEFAULT_RESTART_POLICY)
+
+    def _report_recovery(self, event: dict | None) -> None:
+        """A recovery event: the open flight's timeline, the entity's log and the daemon's journal."""
+        if not event:
+            return
+        fields = dict(event)
+        name = fields.pop("event")
+        entity_id = fields.get("node", "")
+        level = "info"
+        if name == "recovery_scheduled":
+            level = "warn"
+            text = (f"{entity_id} is down ({fields.get('reason')}); automatic recovery attempt "
+                    f"{fields.get('attempt')} of {fields.get('max_attempts')} in {fields.get('delay_s')} s")
+            if fields.get("previous_error"):
+                text += f" (the previous attempt failed: {fields['previous_error']})"
+        elif name == "recovery_attempt":
+            level = "warn"
+            text = (f"{entity_id}: automatic recovery attempt {fields.get('attempt')} of "
+                    f"{fields.get('max_attempts')} ({fields.get('reason')})")
+        elif name == "node_recovered":
+            text = (f"{entity_id} recovered by automatic attempt {fields.get('attempt')} after "
+                    f"{fields.get('down_s')} s down ({fields.get('reason')})")
+        else:
+            level = "error"
+            text = (f"{entity_id} stays down: automatic recovery gave up after {fields.get('attempts')} "
+                    f"attempts ({fields.get('reason')}; {fields.get('last_result')}); restart it with "
+                    f"`iii system restart --select-nodes {entity_id}`")
+        daemon_log(level, text)
+        self._write_entity_log(entity_id, f"[system_manager] {level.upper()}: {text}\n")
+        self._flight_event(name, **fields)
+
+    def _fault(self, entity_id: str, reason: str, specificity: int, *, due_now: bool = False) -> None:
+        """An entity wanted active went down on its own."""
+        event = self.recovery.fault(
+            entity_id, reason, specificity=specificity, policy=self._restart_policy(entity_id), due_now=due_now
+        )
+        self._report_recovery(event)
+
+    def _reset_recovery(self, entity_ids=None) -> None:
+        """The operator acted on these entities (all when None): no automatic recovery is left for them."""
+        self.recovery.reset(list(entity_ids) if entity_ids else None)
+        self._update_respawn_delays()
+
+    def _set_respawn_delay(self, entity_id: str, delay: float) -> None:
+        """Launch's delay before the next respawn of the entity's process (Jazzy keeps it private)."""
+        action = (getattr(self, "_launch_actions", None) or {}).get(entity_id)
+        attribute = "_ExecuteLocal__respawn_delay"
+        if action is None or not hasattr(action, attribute):
+            return
+        if getattr(action, attribute) != delay:
+            setattr(action, attribute, float(delay))
+
+    def _update_respawn_delays(self) -> None:
+        tracker = self.recovery
+        for entity_id in list((getattr(self, "_launch_actions", None) or {})):
+            self._set_respawn_delay(entity_id, tracker.respawn_delay(entity_id, self._restart_policy(entity_id)))
+
+    def recovery_due(self) -> list[str]:
+        """Entities whose next recovery attempt is due (the daemon runs them when idle)."""
+        if not getattr(self, "_booted", False) or getattr(self, "_supervisor", None) is None:
+            return []
+        return self.recovery.due()
+
+    def recovery_status(self) -> dict:
+        """``{entity: {state, reason, detail, attempt, max_attempts, ...}}`` (``status`` and ``runtime_snapshot``)."""
+        if not getattr(self, "_booted", False):
+            return {}
+        return self.recovery.snapshot()
+
+    def next_recovery_attempt(self, entity_id: str) -> tuple[int, int, str]:
+        """(attempt, max attempts, reason) of the entity's pending attempt, for the operation's title."""
+        entry = self.recovery.snapshot().get(entity_id) or {}
+        return (
+            int(entry.get("next_attempt") or entry.get("attempt", 0) + 1),
+            int(entry.get("max_attempts") or self._restart_policy(entity_id).max_attempts),
+            str(entry.get("reason") or ""),
+        )
+
+    def _on_process_health(self, message) -> None:
+        """A wrapper's process health (``/supervision/process_health``): why it deactivated itself."""
+        entity_id = (getattr(self, "_node_entities", None) or {}).get(str(getattr(message, "name", "")))
+        if entity_id is None:
+            return
+        values = {str(item.key): str(item.value) for item in getattr(message, "values", [])}
+        level = getattr(message, "level", None)
+        ok = level == getattr(DiagnosticStatus, "OK", 0)
+        stopped = level == getattr(DiagnosticStatus, "STALE", 3)
+        reason = str(getattr(message, "message", "") or "")
+        with self._lock:
+            state = self._entity_states.get(entity_id)
+            booted = getattr(self, "_booted", False)
+            wanted = bool(booted and state is not None and state.desired_active and state.alive)
+            wrapper_pid = values.get("wrapper_pid")
+            # A sample of an earlier wrapper process (transient local) is history.
+            current = state is not None and (not wrapper_pid or str(state.pid) == wrapper_pid)
+        if not current:
+            return
+        self.__dict__.setdefault("_process_health", {})[entity_id] = {
+            "ok": ok, "reason": reason, "kind": values.get("kind", ""), "at": time.time(),
+            # The wrapped process group while it runs (start_new_session: pgid == pid).
+            "process_pid": (values.get("process_pid") or None) if ok else None,
+        }
+        if ok or stopped or not wanted:
+            self.publish_health_status()
+            return
+        self._write_entity_log(entity_id, f"[system_manager] its wrapper deactivated it: {reason}\n")
+        self._fault(entity_id, reason, FAULT_HEALTH)
+        self.publish_health_status()
+
+    def _kill_orphaned_process_group(self, entity_id: str) -> None:
+        """A wrapper that died (SIGKILL, crash) leaves its wrapped process group
+        running; its respawn would start a second one. Kill the group it last
+        reported running."""
+        health = (getattr(self, "_process_health", None) or {}).get(entity_id) or {}
+        pgid = health.get("process_pid")
+        if not health.get("ok") or not pgid:
+            return
+        health["process_pid"] = None
+        try:
+            os.killpg(int(pgid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, ValueError):
+            return
+        message = f"its wrapper exited; killed the process group {pgid} it left running"
+        daemon_log("warn", f"{entity_id}: {message}")
+        self._write_entity_log(entity_id, f"[system_manager] {message}\n")
+
+    def run_recovery_attempt(self, entity_id: str) -> dict:
+        """One automatic recovery attempt (the daemon runs it as a ``recover`` operation).
+
+        Waits for the entity's process (launch respawns it) and its lifecycle
+        services, brings it up with its dependencies without bringing down
+        the nodes depending on it (they kept running), then verifies it is
+        ACTIVE and its process alive.
+        """
+        progress = self._progress
+        tracker = self.recovery
+        begun = tracker.begin_attempt(entity_id)
+        if begun is None:
+            return {"success": True, "entity": entity_id, "skipped": "no recovery attempt is pending"}
+        self._report_recovery(begun)
+        attempt = begun["attempt"]
+        progress.phase(f"Recover {entity_id}", operation="bringup", final_transition="active")
+        progress.step("fault", "Why it went down", "done", begun["reason"], entity=entity_id)
+        error = None
+        try:
+            with self._lock:
+                state = self._entity_states.get(entity_id)
+                wanted = bool(self._booted and state is not None and state.desired_active)
+            if not wanted:
+                tracker.reset([entity_id])
+                progress.step("fault", None, "skipped", "no longer wanted active (stopped meanwhile)")
+                return {"success": True, "entity": entity_id, "skipped": "no longer wanted active"}
+            error = self._recover_entity(entity_id)
+        except Exception as exc:  # pragma: no cover - defensive runtime path
+            traceback.print_exc()
+            error = f"{type(exc).__name__}: {exc}"
+        if error is None:
+            event = tracker.attempt_succeeded(entity_id)
+            self._report_recovery(event)
+            progress.step("verify", "Verify the node", "done", f"{entity_id} is ACTIVE again")
+            result = {"success": True, "entity": entity_id, "attempt": attempt}
+        else:
+            event = tracker.attempt_failed(entity_id, error)
+            self._report_recovery(event)
+            progress.step("verify", "Verify the node", "failed", error)
+            if event and event.get("event") == "recovery_failed":
+                progress.warn(f"{entity_id}: automatic recovery gave up after {event.get('attempts')} attempts")
+            result = {"success": False, "entity": entity_id, "attempt": attempt, "error": error}
+        self._update_respawn_delays()
+        return self._return_with_health(result)
+
+    def _recover_entity(self, entity_id: str) -> str | None:
+        """Bring the entity back; None when it is ACTIVE with a live process, else why not."""
+        progress = self._progress
+        progress.step("process", "Its process", "running", "waiting for its process", entity=entity_id)
+        deadline = time.monotonic() + self._restart_policy(entity_id).max_delay_sec + RECOVERY_PROCESS_WAIT_S
+        while True:
+            with self._lock:
+                state = self._entity_states.get(entity_id)
+                alive, pid = bool(state and state.alive), (state.pid if state else None)
+                wanted = bool(state and state.desired_active)
+            if alive or not wanted or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if not wanted:
+            progress.step("process", None, "skipped", "no longer wanted active")
+            return "stopped by the operator meanwhile"
+        if not alive:
+            progress.step("process", None, "failed", "its process did not come back")
+            return "its process did not come back"
+        progress.step("process", None, "done", f"pid {pid}")
+        ready, missing = self._wait_for_lifecycle_nodes([entity_id], timeout_sec=RECOVERY_LIFECYCLE_WAIT_S)
+        if not ready:
+            return f"its lifecycle services did not answer within {RECOVERY_LIFECYCLE_WAIT_S:.0f} s"
+        self._declare_node_steps([entity_id])
+        assert self._supervisor is not None
+        activation_started = time.time()
+        # Its dependents kept running while it was down; bringing them down
+        # for its bringup (as at boot) left them down: a crashed perception
+        # node took mission_executor and maneuver_controller with it (HIL
+        # 2026-10-05).
+        success, _managed = self._supervisor.start(
+            activate=True,
+            select_nodes=[entity_id],
+            ignore_dependencies=False,
+            keep_dependents_active=True,
+        )
+        degraded = self.degraded_entities().get(entity_id)
+        if degraded:
+            return f"activation failed: {degraded.get('reason')}"
+        if not success:
+            return "its activation failed (its log has the cause)"
+        with self._lock:
+            state = self._entity_states.get(entity_id)
+            alive_now = bool(state and state.alive)
+        if not alive_now:
+            return "its process exited during the activation"
+        cached = {}
+        cached_states = getattr(self._supervisor, "cached_node_states", None)
+        if cached_states is not None:
+            cached = cached_states()
+        node_state = cached.get(entity_id)
+        if node_state is not None and getattr(node_state, "id", None) not in (
+            State.PRIMARY_STATE_ACTIVE, State.PRIMARY_STATE_UNKNOWN
+        ):
+            return f"{getattr(node_state, 'label', '') or 'not active'} after its activation"
+        health = (getattr(self, "_process_health", None) or {}).get(entity_id)
+        # Its wrapper went down again already (a report newer than this activation).
+        if health is not None and not health.get("ok") and health.get("at", 0) > activation_started:
+            return f"its wrapper reports: {health.get('reason')}"
+        return None
 
     def _invalidate_lifecycle_state(self, entity_id: str) -> None:
         supervisor = getattr(self, "_supervisor", None)
         invalidate = getattr(supervisor, "invalidate_node_state", None)
         if invalidate is not None:
             invalidate(entity_id)
-
-    def _recover_respawned_entity(self, entity_id: str, generation: int, pid: int) -> None:
-        """Restore an unexpectedly respawned lifecycle node to its desired Active state."""
-        deadline = time.monotonic() + 45.0
-        result_message = ""
-
-        try:
-            while time.monotonic() < deadline:
-                with self._lock:
-                    state = self._entity_states.get(entity_id)
-                    still_current = bool(
-                        state
-                        and state.alive
-                        and state.generation == generation
-                        and state.pid == pid
-                        and state.desired_active
-                    )
-                if not still_current:
-                    result_message = "automatic lifecycle recovery cancelled because the respawned process is no longer desired"
-                    return
-
-                ready, _ = self._wait_for_lifecycle_nodes([entity_id], timeout_sec=2.0)
-                if ready:
-                    assert self._supervisor is not None
-                    # Its dependents kept running while it was down; bringing
-                    # them down for its bringup (as at boot) left them down:
-                    # a crashed perception node took mission_executor and
-                    # maneuver_controller with it (HIL 2026-10-05).
-                    success, managed = self._supervisor.start(
-                        activate=True,
-                        select_nodes=[entity_id],
-                        ignore_dependencies=False,
-                        keep_dependents_active=True,
-                    )
-                    result_message = (
-                        f"automatic lifecycle recovery {'succeeded' if success else 'failed'} "
-                        f"for respawned entity {entity_id}: {managed}"
-                    )
-                    return
-
-                time.sleep(0.5)
-
-            result_message = f"automatic lifecycle recovery timed out for respawned entity {entity_id}"
-        except Exception as exc:  # pragma: no cover - defensive runtime path
-            result_message = (
-                f"automatic lifecycle recovery raised {type(exc).__name__} "
-                f"for respawned entity {entity_id}: {exc}"
-            )
-        finally:
-            with self._lock:
-                state = self._entity_states.get(entity_id)
-                if state is not None and state.generation == generation and state.pid == pid:
-                    state.recovery_in_progress = False
-            if result_message:
-                line = f"[system_manager] {result_message}"
-                self._write_entity_log(entity_id, line + "\n")
-                print(line, flush=True)
-            self.publish_health_status()
 
     def _set_desired_active(self, entity_ids: list[str], desired_active: bool) -> None:
         states = getattr(self, "_entity_states", {})
@@ -642,12 +928,20 @@ class SystemManager:
                 state.pid = None
                 state.exit_count += 1
                 booted = getattr(self, "_booted", False)
+                wanted = booted and state.desired_active
             self._invalidate_lifecycle_state(entity_id)
+            self._kill_orphaned_process_group(entity_id)
             # Within an operation that brings it up, the node failed.
             self._progress.entity_exited(entity_id, f"its process exited (return code {event.returncode})")
             if booted:
                 self._flight_event(
                     "node_stopped", node=entity_id, reason=f"process exited (return code {event.returncode})"
+                )
+            if wanted:
+                # Launch respawns it; the attempt activates the new process.
+                self._fault(entity_id, f"process {ManagedProcess.exit_text(event.returncode)}", FAULT_PROCESS)
+                self._set_respawn_delay(
+                    entity_id, self.recovery.respawn_delay(entity_id, self._restart_policy(entity_id))
                 )
             self.publish_health_status()
             return None
@@ -732,6 +1026,7 @@ class SystemManager:
             entity_ids = sorted(self._entity_states)
         progress.step("prepare", None, "done",
                       f"{len(entity_ids)} node processes, {len(self._service_runtimes)} services")
+        self._start_health_timer()
 
         # Boot-level entities (the DDS agent, the arming authority) run from
         # now until the shutdown; start, stop and restart leave them alone.
@@ -1059,13 +1354,14 @@ class SystemManager:
             details = drift[entity_id]
             message = (
                 f"[system_manager] {entity_id} is not ACTIVE although nothing stopped it: {details['reason']}; "
-                f"`iii system restart --select-nodes {entity_id}` brings it back"
+                "the daemon recovers it automatically"
             )
             self._write_entity_log(entity_id, message + "\n")
             print(message, flush=True)
             self._flight_event(
                 "node_not_active", node=entity_id, state=details["state"], source=details["source"]
             )
+            self._fault(entity_id, f"lifecycle state {details['reason']}", FAULT_DRIFT)
         observations = {}
         if cleared:
             observe = getattr(getattr(self, "_supervisor", None), "lifecycle_observations", None)
@@ -1104,10 +1400,12 @@ class SystemManager:
             observed = observations()
         except Exception:  # pragma: no cover - status must not fail
             return {}
+        down = self.recovery.down()
         with self._lock:
+            # An entity in automatic recovery is reported with its recovery.
             wanted = {
                 key for key, state in self._entity_states.items()
-                if state.alive and state.desired_active and not state.recovery_in_progress
+                if state.alive and state.desired_active and not state.recovery_in_progress and key not in down
             }
         # An optional entity the last start could not bring up is already
         # degraded with that start's reason.
@@ -1186,10 +1484,13 @@ class SystemManager:
             return {}
 
     def _degraded_and_drifted_entities(self) -> dict[str, dict[str, str]]:
-        """degraded_entities() plus the optional entities that left ACTIVE since."""
+        """degraded_entities() plus the optional entities that left ACTIVE since
+        (in automatic recovery or not); the recovery's reason comes first."""
         degraded = self.degraded_entities()
         drift = self.lifecycle_drift()
-        if not drift:
+        down = self.recovery_status()
+        down = {key: entry for key, entry in down.items() if entry.get("state") in DOWN_STATES}
+        if not drift and not down:
             return degraded
         optional = self._optional_node_ids()
         capabilities = {}
@@ -1200,6 +1501,10 @@ class SystemManager:
                 for entity in get_system_profile(profile_name).managed_entities()
                 if entity.optional
             }
+        for key, entry in down.items():
+            if key in optional:
+                degraded[key] = {"capability": capabilities.get(key) or "", "reason": entry["detail"],
+                                 "recovery": entry["state"]}
         for key, details in drift.items():
             if key in optional and key not in degraded:
                 degraded[key] = {"capability": capabilities.get(key) or "", "reason": details["reason"]}
@@ -1213,6 +1518,8 @@ class SystemManager:
         """
         self._ensure_ros_runtime()
         self._require_booted()
+        # The operator's start takes over from any automatic recovery.
+        self._reset_recovery(select_nodes)
         self._progress.phase(phase, operation="bringup", final_transition="active" if activate else "config")
         named_boot, rest = self._split_selection(select_nodes)
         if not named_boot:
@@ -1471,6 +1778,8 @@ class SystemManager:
         """
         self._ensure_ros_runtime()
         self._require_booted()
+        # Stopped on purpose: nothing is recovered.
+        self._reset_recovery(select_nodes)
         self._progress.phase(phase, operation="bringdown", final_transition="config" if cleanup else "active")
         named_boot, rest = self._split_selection(select_nodes)
         if not named_boot:
@@ -1812,6 +2121,7 @@ class SystemManager:
             }
         self._declare_node_steps(select_nodes or self.managed_node_ids())
         self._set_desired_active(self.managed_node_ids(), False)
+        self._reset_recovery()
         await asyncio.to_thread(
             self._supervisor.shutdown,
             select_nodes=select_nodes,
@@ -1847,6 +2157,7 @@ class SystemManager:
         for service_id, service in sorted(services.items()):
             await asyncio.to_thread(service.destroy)
             progress.step(f"service:{service_id}", None, "done", "stopped")
+        self._stop_health_timer()
         with self._lock:
             self._booted = False
             self._launch_service = None
@@ -1966,6 +2277,10 @@ class SystemManager:
             states = supervisor.cached_node_states()
             for key, state in states.items():
                 managed_nodes[key] = state.label
+        recovery = self.recovery_status()
+        recovering = {
+            key for key, entry in recovery.items() if entry.get("state") in (STATE_PENDING, STATE_RECOVERING)
+        }
         return {
             "booted": self._booted,
             "profile": self._profile_name,
@@ -1976,6 +2291,9 @@ class SystemManager:
             # reason; the missions that need their capability are refused,
             # everything else runs.
             "degraded_entities": self._degraded_and_drifted_entities() if self._booted else {},
+            # Entities that went down on their own: their automatic recovery
+            # (pending, recovering, failed; recovered ones until they held).
+            "recovery": recovery,
             "services": self._service_statuses(),
             "processes": {
                 key: {
@@ -1983,11 +2301,21 @@ class SystemManager:
                     "start_count": state.start_count,
                     "exit_count": state.exit_count,
                     "desired_active": state.desired_active,
-                    "recovery_in_progress": state.recovery_in_progress,
+                    "recovery_in_progress": state.recovery_in_progress or key in recovering,
+                    **self._process_health_fields(key),
                 }
                 for key, state in list(self._entity_states.items())
             },
         }
+
+    def _process_health_fields(self, entity_id: str) -> dict:
+        health = (getattr(self, "_process_health", None) or {}).get(entity_id)
+        if not health:
+            return {}
+        return {"process_health": {
+            "ok": health.get("ok"), "reason": health.get("reason"), "kind": health.get("kind"),
+            "age_s": round(time.time() - float(health.get("at") or time.time()), 1),
+        }}
 
     def runtime_snapshot(self) -> dict:
         """Return non-blocking readiness state for command gating and health."""
@@ -2010,6 +2338,8 @@ class SystemManager:
         # A required node wanted active that is not (it left ACTIVE on its
         # own) is inactive, whatever its process does.
         drifted = self.lifecycle_drift() if booted else {}
+        recovery = self.recovery_status() if booted else {}
+        down = {key for key, entry in recovery.items() if entry.get("state") in DOWN_STATES}
         managed_nodes = {
             key: (
                 "degraded"
@@ -2019,6 +2349,7 @@ class SystemManager:
                 and state["desired_active"]
                 and not state["recovery_in_progress"]
                 and key not in drifted
+                and key not in down
                 else "inactive"
             )
             for key, state in process_states.items()
@@ -2038,6 +2369,7 @@ class SystemManager:
             "managed_nodes": managed_nodes,
             "degraded_entities": degraded,
             "lifecycle_drift": drifted,
+            "recovery": recovery,
             "services": services,
             "processes": process_states,
         }
@@ -2052,8 +2384,15 @@ class SystemManager:
         managed_nodes = status.get("managed_nodes", {})
         degraded_entities = status.get("degraded_entities", {}) or {}
         lifecycle_drift = status.get("lifecycle_drift", {}) or {}
+        recovery = status.get("recovery", {}) or {}
         subsystems = []
-        degraded_reasons = []
+        # In this order: entities in automatic recovery (the most actionable),
+        # failing services, degraded entities, then lifecycle drift.
+        recovery_reasons = []
+        service_reasons = []
+        entity_reasons = []
+        drift_reasons = []
+        error = False
 
         for service_id, service_status in sorted(services.items()):
             subsystem = SubsystemHealthStatus()
@@ -2067,9 +2406,20 @@ class SystemManager:
                 else SubsystemHealthStatus.STATUS_DEGRADED
             )
             subsystem.reason = service_status.get("reason") or ""
+            if service_status.get("gave_up") or service_status.get("escalated"):
+                # It gave up restarting itself, or (boot-level) keeps failing.
+                error = True
+                subsystem.status = SubsystemHealthStatus.STATUS_ERROR
+                subsystem.degraded = True
+                subsystem.ready = subsystem.ready and not service_status.get("gave_up")
+                subsystem.reason = (
+                    f"{service_status.get('state_detail') or subsystem.reason}; "
+                    f"{service_status.get('consecutive_restarts')} automatic restarts in a row "
+                    f"(last: {service_status.get('last_failure')})"
+                )
             if subsystem.reason and subsystem.degraded:
                 subsystem.degraded_reasons = [subsystem.reason]
-                degraded_reasons.append(f"{service_id}: {subsystem.reason}")
+                service_reasons.append(f"{service_id}: {subsystem.reason}")
             subsystem.owner = "supervision"
             subsystems.append(subsystem)
 
@@ -2085,24 +2435,37 @@ class SystemManager:
                 else SubsystemHealthStatus.STATUS_UNAVAILABLE
             )
             subsystem.reason = "" if subsystem.ready else "process is not alive"
+            in_recovery = recovery.get(entity_id) or {}
             degraded_entity = degraded_entities.get(entity_id)
-            if degraded_entity:
+            if in_recovery.get("state") in DOWN_STATES:
+                failed = in_recovery["state"] == STATE_FAILED
+                error = error or failed
+                subsystem.ready = False
+                subsystem.degraded = True
+                subsystem.status = (
+                    SubsystemHealthStatus.STATUS_ERROR if failed else SubsystemHealthStatus.STATUS_DEGRADED
+                )
+                subsystem.reason = f"{'failed' if failed else 'recovering'}: {in_recovery.get('detail', '')}"
+                recovery_reasons.append(f"{entity_id}: {subsystem.reason}")
+            elif degraded_entity:
                 capability = degraded_entity.get("capability") or "optional"
                 subsystem.ready = False
                 subsystem.degraded = True
                 subsystem.status = SubsystemHealthStatus.STATUS_DEGRADED
                 subsystem.reason = f"{capability} unavailable: {degraded_entity.get('reason', '')}"
-                degraded_reasons.append(f"{entity_id}: {subsystem.reason}")
+                entity_reasons.append(f"{entity_id}: {subsystem.reason}")
             elif entity_id in lifecycle_drift:
                 subsystem.ready = False
                 subsystem.degraded = True
                 subsystem.status = SubsystemHealthStatus.STATUS_DEGRADED
                 subsystem.reason = f"lifecycle state {lifecycle_drift[entity_id].get('reason', '')}"
-                degraded_reasons.append(f"{entity_id}: {subsystem.reason}")
+                drift_reasons.append(f"{entity_id}: {subsystem.reason}")
             if subsystem.reason:
                 subsystem.degraded_reasons = [subsystem.reason]
             subsystem.owner = "supervision"
             subsystems.append(subsystem)
+
+        degraded_reasons = recovery_reasons + service_reasons + entity_reasons + drift_reasons
 
         msg = SystemHealthStatus()
         if self._node is not None:
@@ -2127,11 +2490,14 @@ class SystemManager:
         if inactive_count:
             degraded_reasons.append("one or more managed nodes are not active")
 
+        # Never ready while an entity is down, whatever else is fine.
         msg.ready = msg.runtime_booted and not degraded_reasons
         msg.degraded = bool(degraded_reasons)
         msg.degraded_reasons = degraded_reasons
         if not msg.runtime_booted:
             msg.system_state = SystemHealthStatus.SYSTEM_STATE_STOPPED
+        elif error:
+            msg.system_state = SystemHealthStatus.SYSTEM_STATE_ERROR
         elif msg.ready:
             msg.system_state = SystemHealthStatus.SYSTEM_STATE_READY
         elif msg.degraded:
@@ -2184,6 +2550,9 @@ class SystemManager:
         progress.phase(f"Start {service_label(service_id)}")
         progress.step(f"service:{service_id}", service_label(service_id), "running", "starting its process",
                       entity=service_id)
+        reset = getattr(self._service_runtimes[service_id], "reset_restarts", None)
+        if reset is not None:
+            reset()
         result = self._service_runtimes[service_id].start()
         if result.get("success") and not result.get("already_running"):
             self._flight_event("node_started", node=service_id, reason="service start")
@@ -2267,6 +2636,8 @@ class SystemManager:
                 })
 
         service = self._service_runtimes[service_id]
+        if hasattr(service, "reset_restarts"):
+            service.reset_restarts()
         progress.phase(f"Restart {label}")
         progress.step(f"service:{service_id}", label, "running", "restarting its process", entity=service_id)
         result = service.restart()
@@ -2315,6 +2686,7 @@ class SystemManager:
         })
 
     def close(self) -> None:
+        self._stop_health_timer()
         if self._booted:
             if self._launch_service is not None:
                 self._launch_service.shutdown(force_sync=True)

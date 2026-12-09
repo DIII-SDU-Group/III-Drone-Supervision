@@ -15,6 +15,8 @@ from launch.actions import GroupAction, SetEnvironmentVariable
 from launch_ros.actions import Node
 from iii_drone_configuration.schema_utils import resolve_active_parameter_file, seed_runtime_configuration
 
+from .recovery import DEFAULT_RESTART_POLICY, RestartPolicy
+
 
 
 LaunchFactory = Callable[..., Node]
@@ -120,6 +122,12 @@ class SystemServiceSpec:
     restart_delay_sec: float = 2.0
     # Quick exits in a row double the restart delay up to this.
     restart_backoff_max_sec: float = 30.0
+    # Automatic restarts in a row (none ran ``restart_stable_after_sec``)
+    # before a stack service gives up (``failed``). A boot-level entity never
+    # gives up: it keeps restarting at the longest delay and its health is
+    # an error from then on.
+    restart_max_attempts: int = 5
+    restart_stable_after_sec: float = 60.0
     # Restart a running process whose readiness heartbeat stays away this
     # long (None: never; the agent is unready whenever PX4 is absent).
     health_restart_after_sec: float | None = None
@@ -159,6 +167,10 @@ class SystemEntitySpec:
     # managed parameters (the Configurator). Only these are served by the
     # configuration server (``managed_parameter_nodes``).
     parameter_nodes: tuple[str, ...] = ()
+    # How the system manager brings it back when it goes down on its own
+    # (recovery.py): launch's respawn delay of its process and the lifecycle
+    # recovery attempts back off by it.
+    restart_policy: RestartPolicy = DEFAULT_RESTART_POLICY
 
     @property
     def optional(self) -> bool:
@@ -384,7 +396,9 @@ def _node_entity(
             ],
             output=output or captured_output(),
             respawn=respawn,
-            respawn_delay=2.0,
+            # The system manager sets the delay of each further respawn
+            # to the entity's recovery backoff (recovery.RestartPolicy).
+            respawn_delay=DEFAULT_RESTART_POLICY.initial_delay_sec,
             prefix=line_buffered_prefix() or None,
         )
 
@@ -437,7 +451,9 @@ def _managed_wrapper_entity(
             parameters=[],
             output=output or captured_output(),
             respawn=respawn,
-            respawn_delay=2.0,
+            # The system manager sets the delay of each further respawn
+            # to the entity's recovery backoff (recovery.RestartPolicy).
+            respawn_delay=DEFAULT_RESTART_POLICY.initial_delay_sec,
             prefix=line_buffered_prefix() or None,
         )
 
@@ -983,6 +999,7 @@ def get_system_profile(profile_name: str) -> SystemProfileSpec:
                     ),
                     service_depend=dict(entity.service_depend),
                     parameter_nodes=entity.parameter_nodes,
+                    restart_policy=entity.restart_policy,
                 )
             )
         else:

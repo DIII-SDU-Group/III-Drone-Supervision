@@ -122,17 +122,6 @@ def test_process_callbacks_update_entity_runtime_state(tmp_path):
 
 
 def test_respawned_desired_active_process_schedules_lifecycle_recovery(tmp_path, monkeypatch):
-    recovered = []
-
-    class _ImmediateThread:
-        def __init__(self, *, target, args, daemon):
-            assert daemon is True
-            self._target = target
-            self._args = args
-
-        def start(self):
-            self._target(*self._args)
-
     manager = SystemManager.__new__(SystemManager)
     manager._entity_states = {
         "mission_executor": EntityRuntimeState(
@@ -151,30 +140,24 @@ def test_respawned_desired_active_process_schedules_lifecycle_recovery(tmp_path,
             return False
 
     manager._lock = _NullLock()
-    manager._recover_respawned_entity = lambda *args: recovered.append(args)
-    monkeypatch.setattr(system_manager_module, "Thread", _ImmediateThread)
-
+    manager._booted = True
+    manager._supervisor = object()
     manager._flight_data = _FlightData()
     callback = SystemManager._make_process_started_callback(manager, "mission_executor", 3)
     callback(_ProcessEvent(), None)
 
-    assert recovered == [("mission_executor", 3, 42)]
+    # No thread of its own any more: the daemon runs the attempt as an
+    # operation, at once (launch already waited its respawn delay).
+    assert manager.recovery_due() == ["mission_executor"]
     assert manager._flight_data.events == [
-        ("node_started", {"node": "mission_executor", "reason": "process respawned", "pid": 42})
+        ("node_started", {"node": "mission_executor", "reason": "process respawned", "pid": 42}),
+        ("recovery_scheduled", {"node": "mission_executor", "reason": "process respawned (pid 42)",
+                                "attempt": 1, "max_attempts": 5, "delay_s": 0.0}),
     ]
-    assert manager._entity_states["mission_executor"].recovery_in_progress is True
+    assert manager.recovery_status()["mission_executor"]["state"] == "pending"
 
 
 def test_first_process_start_does_not_schedule_lifecycle_recovery(tmp_path, monkeypatch):
-    started_threads = []
-
-    class _Thread:
-        def __init__(self, **kwargs):
-            started_threads.append(kwargs)
-
-        def start(self):
-            raise AssertionError("initial process start must not schedule recovery")
-
     manager = SystemManager.__new__(SystemManager)
     manager._entity_states = {
         "mission_executor": EntityRuntimeState(
@@ -191,12 +174,13 @@ def test_first_process_start_does_not_schedule_lifecycle_recovery(tmp_path, monk
             return False
 
     manager._lock = _NullLock()
-    monkeypatch.setattr(system_manager_module, "Thread", _Thread)
+    manager._booted = True
+    manager._supervisor = object()
 
     callback = SystemManager._make_process_started_callback(manager, "mission_executor", 3)
     callback(_ProcessEvent(), None)
 
-    assert started_threads == []
+    assert manager.recovery_due() == []
 
 
 def test_health_status_message_aggregates_services_and_processes(monkeypatch):
@@ -1037,6 +1021,7 @@ def test_process_start_and_exit_invalidate_cached_lifecycle_state(tmp_path, monk
 
 def test_respawn_recovery_keeps_the_dependents_of_the_respawned_node_active(tmp_path):
     manager = SystemManager.__new__(SystemManager)
+    manager._booted = True
     manager._entity_states = {
         "hough_transformer": EntityRuntimeState(
             entity_id="hough_transformer",
@@ -1048,13 +1033,6 @@ def test_respawn_recovery_keeps_the_dependents_of_the_respawned_node_active(tmp_
         ),
     }
 
-    class _NullLock:
-        def __enter__(self):
-            return None
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
     class _Supervisor:
         def __init__(self):
             self.calls = []
@@ -1063,19 +1041,31 @@ def test_respawn_recovery_keeps_the_dependents_of_the_respawned_node_active(tmp_
             self.calls.append(kwargs)
             return True, [{"key": "hough_transformer", "transition": "active"}]
 
-    manager._lock = _NullLock()
+        def degraded_nodes(self):
+            return {}
+
+        def cached_node_states(self):
+            state = State()
+            state.id = State.PRIMARY_STATE_ACTIVE
+            state.label = "active"
+            return {"hough_transformer": state}
+
+    manager._lock = Lock()
     manager._supervisor = _Supervisor()
     manager._wait_for_lifecycle_nodes = lambda keys, timeout_sec: (True, [])
     manager.publish_health_status = lambda: None
+    manager._fault("hough_transformer", "process respawned (pid 42)", 2, due_now=True)
 
-    manager._recover_respawned_entity("hough_transformer", 4, 42)
+    result = manager.run_recovery_attempt("hough_transformer")
 
+    assert result["success"] is True
     assert manager._supervisor.calls == [{
         "activate": True,
         "select_nodes": ["hough_transformer"],
         "ignore_dependencies": False,
         "keep_dependents_active": True,
     }]
+    assert manager.recovery_status()["hough_transformer"]["state"] == "ok"
 
 
 
@@ -1219,7 +1209,12 @@ def test_a_node_leaving_active_on_its_own_is_recorded_in_the_open_flight_once():
 
     assert manager._flight_data.events == [
         ("node_not_active", {"node": "cable_camera", "state": "inactive", "source": "event"}),
-        ("node_active", {"node": "cable_camera", "source": "query"}),
+        # Nothing reported a more specific reason: the daemon recovers it.
+        ("recovery_scheduled", {"node": "cable_camera",
+                                "reason": "lifecycle state inactive (per event 0 s ago), not active as wanted",
+                                "attempt": 1, "max_attempts": 5, "delay_s": 2.0}),
+        # In automatic recovery from here on: its return is node_recovered
+        # (test_recovery.py), not node_active.
     ]
     assert "is not ACTIVE although nothing stopped it: inactive (per event 0 s ago)" in manager._flight_data.logs["cable_camera"]
     assert published == [True, True]
@@ -1234,7 +1229,7 @@ def test_a_node_stopped_by_the_operator_is_not_reported_as_back():
     manager._entity_states["cable_camera"].desired_active = False
     manager._report_lifecycle_drift()
 
-    assert [name for name, _fields in manager._flight_data.events] == ["node_not_active"]
+    assert [name for name, _fields in manager._flight_data.events] == ["node_not_active", "recovery_scheduled"]
 
 
 class _BootService(_FakeService):

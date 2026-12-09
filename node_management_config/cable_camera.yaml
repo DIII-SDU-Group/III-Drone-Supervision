@@ -22,7 +22,9 @@ process_monitor_command:
     message_type: "sensor_msgs/msg/Image"
     timeout_sec: 2
 
-process_monitor_period_sec: 10
+# Checked every second: a stalled image stream (2026-12-08: usb_cam alive,
+# no image for 18 min) is seen within about 3 s and recovered by the daemon.
+process_monitor_period_sec: 1
 # Below the supervisor's 30 s lifecycle request timeout: without a camera the
 # wrapper itself fails the activation (with the monitor reason in its log)
 # instead of racing the supervisor's timeout. The camera is optional

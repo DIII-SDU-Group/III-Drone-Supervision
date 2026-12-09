@@ -26,6 +26,13 @@ from rclpy.lifecycle import Node, State, TransitionCallbackReturn
 
 from iii_drone_supervision.process_management_configuration import ProcessManagementConfiguration
 from iii_drone_supervision.managed_process import ManagedProcess
+from iii_drone_supervision.recovery import PROCESS_HEALTH_TOPIC, process_health_qos
+
+try:
+    from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
+except Exception:  # pragma: no cover - host-side unit tests without diagnostic_msgs
+    DiagnosticStatus = None
+    KeyValue = None
 
 #########################################################################
 # Debugging:
@@ -56,6 +63,17 @@ def _start_debug_listener(node_name: str) -> None:
         print(f"Listening for debugger on port {debug_port}")
     except RuntimeError as exc:
         print(f"Skipping debugger listener on port {debug_port}: {exc}")
+
+def process_health_kind(reason: str) -> str:
+    """``exited``, ``killed``, ``stalled`` or ``check_failed`` from a ManagedProcess.health() reason."""
+    if reason.startswith("exited"):
+        return "exited"
+    if reason.startswith("killed"):
+        return "killed"
+    if "check_field" in reason:
+        return "check_failed"
+    return "stalled"
+
 
 #########################################################################
 # Class:
@@ -95,6 +113,14 @@ class ManagedNodeWrapper(Node):
         
         self.process_monitor_timer: Optional[Timer] = None
         self._process_monitor_active = False
+
+        # Why the wrapper deactivated itself (and OK while its process runs),
+        # for the system daemon's automatic recovery and health.
+        self._process_health_publisher = None
+        if DiagnosticStatus is not None:
+            self._process_health_publisher = self.create_publisher(
+                DiagnosticStatus, PROCESS_HEALTH_TOPIC, process_health_qos()
+            )
         
         self.get_logger().info(
             f"Managed node wrapper '{self.process_management_configuration.node_name}' initialized "
@@ -235,6 +261,7 @@ class ManagedNodeWrapper(Node):
 
             success = self.managed_process.start()
             if success:
+                self._publish_process_health(True, self._health_reason())
                 self._process_monitor_active = True
                 self.process_monitor_timer = self.create_timer(
                     self.process_management_configuration.process_monitor_period.total_seconds(),
@@ -260,6 +287,7 @@ class ManagedNodeWrapper(Node):
             Callback for the deactivate transition.
         """
         
+        monitor_failure = self._error
         if self._error:
             self._error = False
             self.get_logger().error("Deactivating after process monitor failure.")
@@ -283,6 +311,10 @@ class ManagedNodeWrapper(Node):
         
         if success:
             self.get_logger().debug("Deactivate succeeded.")
+            if not monitor_failure:
+                # Stopped on purpose: its process group is gone (the ERROR
+                # sample of a monitor failure keeps its reason instead).
+                self._publish_process_health(None, "stopped")
             return TransitionCallbackReturn.SUCCESS
         
         self.get_logger().error("Deactivate failed.")
@@ -393,14 +425,57 @@ class ManagedNodeWrapper(Node):
         self.get_logger().error("Error failed.")
         return TransitionCallbackReturn.FAILURE
 
+    def _health_reason(self) -> str:
+        health = getattr(self.managed_process, "health", None)
+        if health is None:
+            return "running" if self.managed_process.is_running() else "not running"
+        try:
+            return health()[1]
+        except Exception as exc:  # pragma: no cover - reporting must not fail a transition
+            return f"health unavailable: {exc}"
+
+    def _publish_process_health(self, ok: bool | None, reason: str) -> None:
+        """``/supervision/process_health``: OK with the running process, ERROR with
+        the reason it went down, STALE once it was stopped on purpose."""
+        publisher = getattr(self, "_process_health_publisher", None)
+        if publisher is None or DiagnosticStatus is None:
+            return
+        configuration = self.process_management_configuration
+        namespace = "/" + str(getattr(configuration, "node_namespace", "") or "").strip("/")
+        name = f"{namespace.rstrip('/')}/{getattr(configuration, 'node_name', '')}"
+        status = DiagnosticStatus()
+        status.level = (
+            DiagnosticStatus.STALE if ok is None else DiagnosticStatus.OK if ok else DiagnosticStatus.ERROR
+        )
+        status.name = name
+        status.message = reason
+        status.hardware_id = str(getattr(configuration, "path", "") or "")
+        pid = getattr(self.managed_process, "pid", None)
+        values = {
+            "wrapper_pid": str(os.getpid()),
+            "process_pid": str(pid() if callable(pid) else ""),
+            "kind": "stopped" if ok is None else "running" if ok else process_health_kind(reason),
+        }
+        status.values = [KeyValue(key=key, value=value) for key, value in values.items()]
+        try:
+            publisher.publish(status)
+        except Exception as exc:  # pragma: no cover - reporting must not fail a transition
+            self.get_logger().warn(f"Publishing the process health failed: {exc}")
+
     def process_monitor_callback(
         self
     ) -> None:
         """
             Callback for the process monitor timer.
         """
-        
-        if not self.managed_process.is_running():
+
+        health = getattr(self.managed_process, "health", None)
+        if health is not None:
+            ok, reason = health()
+        else:
+            ok, reason = self.managed_process.is_running(), "process is not running"
+
+        if not ok:
             # A cancelled timer callback can already be queued when an operator
             # lifecycle transition stops the managed process.  In that case the
             # wrapper has left Active and a second deactivate request is invalid
@@ -412,7 +487,12 @@ class ManagedNodeWrapper(Node):
                 self._destroy_process_monitor_timer()
                 self._error = False
                 return
-            self.get_logger().error("Process is not running.")
+            self.get_logger().error(
+                f"Process health check failed: {reason}; deactivating (the system daemon recovers it)"
+            )
+            # Before the transition: the daemon takes this reason over the
+            # bare "not ACTIVE" its transition event gives.
+            self._publish_process_health(False, reason)
             self._error = True
             self._destroy_process_monitor_timer()
             try:
