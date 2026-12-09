@@ -16,8 +16,13 @@ docs/supervision-and-process-management.md ("Auto-boot") has the operator view.
   deployment never resets it. It takes effect at the next daemon start;
   switching it off also cancels a pending retry.
 - **Operator shutdown.** An explicit ``shutdown`` command is recorded in the
-  same file and holds III down through every later daemon start, power-on
-  included, until the next explicit ``boot``.
+  same file with the OS boot identity (``/proc/sys/kernel/random/boot_id``)
+  and holds III down through every later daemon start of the same OS boot
+  (daemon restarts, deployments, provisioning) until the next explicit
+  ``boot``. A power cycle (an OS reboot) clears it: a daemon start that finds
+  a hold from a different boot id, or one recorded without a boot id (older
+  daemons), clears it, says so in the status and proceeds. When the current
+  boot id cannot be read the hold is kept.
 - **Failure.** A failed boot is retried after ``RETRY_DELAYS_S`` (three
   attempts in all), then auto-boot stays ``failed`` with the reason until the
   next daemon start. An explicit boot or shutdown meanwhile cancels the
@@ -39,6 +44,8 @@ RUNTIME_ENV = Path("/etc/iii/runtime.env")
 RUNTIME_ENV_ENVIRONMENT = "III_PROVISIONED_RUNTIME_ENV"
 STATE_DIR_ENVIRONMENT = "III_SYSTEM_STATE_DIR"
 STATE_FILE_NAME = "boot.json"
+# The kernel's identity of this OS boot: a new random UUID at every boot.
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 # Waits before the second and the third attempt: three attempts in all.
 RETRY_DELAYS_S = (10.0, 30.0)
 
@@ -57,6 +64,15 @@ SETTLED = (OFF, NOT_PROVISIONED, HELD, BOOTED, FAILED, CANCELLED)
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def current_boot_id(path: Path | None = None) -> str | None:
+    """This OS boot's identity, or None when it cannot be read."""
+    try:
+        value = (path or BOOT_ID_PATH).read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return None
+    return value or None
 
 
 def runtime_env_path() -> Path:
@@ -88,10 +104,15 @@ def state_dir() -> Path:
 
 
 class BootPolicy:
-    """The persisted switch and operator shutdown: ``{"autoboot": bool, "shutdown": {...} | null}``."""
+    """The persisted switch and operator shutdown: ``{"autoboot": bool, "shutdown": {...} | null}``.
 
-    def __init__(self, path: Path):
+    ``shutdown`` is ``{"at", "reason", "boot_id"}``: ``boot_id`` is the OS boot
+    the operator shut III down in (``boot_id`` defaults to this one's).
+    """
+
+    def __init__(self, path: Path, *, boot_id: str | None = None):
         self.path = Path(path)
+        self.boot_id = boot_id if boot_id is not None else current_boot_id()
         self._lock = Lock()
         # A file that cannot be read or parsed: auto-boot stays on (the
         # default) and the status says why.
@@ -141,10 +162,28 @@ class BootPolicy:
         return self._update(autoboot=bool(enabled), autoboot_changed_at=_utc_now())
 
     def record_shutdown(self, reason: str | None = None) -> dict[str, Any]:
-        return self._update(shutdown={"at": _utc_now(), "reason": reason or "iii system shutdown"})
+        return self._update(shutdown={
+            "at": _utc_now(), "reason": reason or "iii system shutdown", "boot_id": self.boot_id,
+        })
+
+    def hold_from_earlier_boot(self, shutdown: dict[str, Any] | None) -> bool:
+        """A recorded shutdown from before a power cycle: another boot id, or none (older daemons).
+
+        Unknown when this boot's id cannot be read: the hold is kept then.
+        """
+        if not shutdown or self.boot_id is None:
+            return False
+        return shutdown.get("boot_id") != self.boot_id
 
     def clear_shutdown(self) -> dict[str, Any]:
         return self._update(shutdown=None)
+
+    def forget_shutdown(self) -> None:
+        """Drop the hold for this daemon only, when clearing it in the file failed."""
+        with self._lock:
+            if self._cached is None:
+                self._cached = self._load()
+            self._cached = {**self._cached, "shutdown": None}
 
 
 class AutoBoot:
@@ -170,7 +209,12 @@ class AutoBoot:
         self.detail = ""
         self.booted_at: str | None = None
         self.boot_entity_problems: dict[str, str] = {}
+        # A shutdown hold from an earlier power cycle that this daemon start cleared.
+        self.cleared_shutdown: dict[str, Any] | None = None
         document = policy.load()
+        if policy.hold_from_earlier_boot(document["shutdown"]):
+            self.cleared_shutdown = self._clear_earlier_hold(document["shutdown"])
+            document = policy.load()
         if not document["autoboot"]:
             self.state = OFF
             self.detail = "auto-boot is off (iii system autoboot on); boot with iii system boot"
@@ -185,12 +229,48 @@ class AutoBoot:
             self.state = HELD
             self.detail = (
                 f"III was shut down by the operator at {shutdown.get('at')} "
-                f"({shutdown.get('reason')}); it stays down until iii system boot"
+                f"({shutdown.get('reason')}); it stays down until iii system boot or a power cycle"
             )
+            if policy.boot_id is None:
+                self.detail += f" ({BOOT_ID_PATH} could not be read, so a power cycle is not recognized)"
         else:
             self.state = PENDING
             self.next_attempt_at = self._clock()
             self.detail = f"booting profile {profile} at daemon start"
+
+    def _clear_earlier_hold(self, shutdown: dict[str, Any]) -> dict[str, Any]:
+        """Clear a hold from an earlier power cycle; the record of what was cleared."""
+        cleared = {
+            "at": shutdown.get("at"),
+            "reason": shutdown.get("reason"),
+            "boot_id": shutdown.get("boot_id"),
+            "cleared_at": _utc_now(),
+            "current_boot_id": self.policy.boot_id,
+        }
+        try:
+            self.policy.clear_shutdown()
+        except OSError as exc:
+            # Cleared for this daemon start; the next one finds and clears it again.
+            cleared["error"] = f"{self.policy.path} could not be written ({exc})"
+            self.policy.forget_shutdown()
+        return cleared
+
+    @property
+    def cleared_shutdown_note(self) -> str | None:
+        """The status's words on a hold this daemon start cleared, or None."""
+        cleared = self.cleared_shutdown
+        if not cleared:
+            return None
+        note = (
+            f"shutdown hold from an earlier power cycle cleared (shut down at {cleared.get('at')}, "
+            f"{cleared.get('reason')}"
+        )
+        if not cleared.get("boot_id"):
+            note += "; recorded without a boot id"
+        note += ")"
+        if cleared.get("error"):
+            note += f"; {cleared['error']}"
+        return note
 
     # -- the daemon's loop ---------------------------------------------------------
 
@@ -288,8 +368,13 @@ class AutoBoot:
                 "booted_at": self.booted_at,
                 "boot_entity_problems": dict(self.boot_entity_problems),
                 "operator_shutdown": document["shutdown"],
+                "cleared_shutdown": dict(self.cleared_shutdown) if self.cleared_shutdown else None,
+                "boot_id": self.policy.boot_id,
                 "state_file": str(self.policy.path),
             }
+            note = self.cleared_shutdown_note
+            if note:
+                snapshot["detail"] = f"{snapshot['detail']}; {note}" if snapshot["detail"] else note
         if self.policy.error:
             snapshot["state_file_error"] = self.policy.error
         return snapshot

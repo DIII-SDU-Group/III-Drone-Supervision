@@ -59,7 +59,7 @@ restarted by `iii deploy dev --restart`. When the daemon starts on a
 provisioned Pi it boots III by itself (auto-boot: the DDS agent and the arming
 authority run, the stack stays stopped; `iii system autoboot off` disables it,
 and an explicit `iii system shutdown` holds III down until the next `iii system
-boot`). Start the stack with `iii system start` on the Pi, or with **Start
+boot` or a power cycle of the Pi). Start the stack with `iii system start` on the Pi, or with **Start
 aircraft system** in the GUI. See the workspace's
 `docs/supervision-and-process-management.md`, section 8.
 

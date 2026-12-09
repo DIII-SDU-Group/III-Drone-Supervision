@@ -61,7 +61,9 @@ once, and ``visualization`` in the ``status`` reply.
 Auto-boot (``autoboot``): when the daemon starts on a host with a provisioned
 aircraft profile it boots III (never starts the stack), retrying a failed boot
 a bounded number of times. An explicit ``shutdown`` holds III down through
-later daemon starts until the next explicit ``boot``. ``{"command":
+later daemon starts of the same OS boot until the next explicit ``boot``; a
+power cycle clears it (``shutdown_hold_cleared`` in the timeline of the next
+flight the daemon opens). ``{"command":
 "autoboot"}`` reports it and ``{"command": "autoboot", "enabled": false}``
 switches it (persisted), answered at once; ``autoboot`` is also in the
 ``ping``, ``status`` and ``runtime_status`` replies::
@@ -354,6 +356,9 @@ class _DaemonRuntime:
         self.flight_data = flight_data
         self.arming_holds = arming_holds
         self.autoboot = autoboot
+        # The timeline event of a hold cleared at this daemon start: written
+        # into the first flight a boot opens (none is open while III is held).
+        self._cleared_hold_pending = autoboot is not None and bool(autoboot.cleared_shutdown)
         self.visualization = None
         self._requests: Queue[_QueuedRequest] = Queue()
         self._stopped = Event()
@@ -425,12 +430,26 @@ class _DaemonRuntime:
         try:
             if command == "shutdown":
                 self.autoboot.policy.record_shutdown(_reason(request))
-                print("[system_daemon] operator shutdown recorded: III stays down until iii system boot",
-                      flush=True)
+                print("[system_daemon] operator shutdown recorded: III stays down until iii system boot "
+                      "or a power cycle", flush=True)
             elif self.manager.booted:
+                self._report_cleared_hold()
                 self.autoboot.policy.clear_shutdown()
         except Exception as exc:  # never fail the command
             print(f"[system_daemon] recording the {command} for auto-boot failed: {exc}", flush=True)
+
+    def _report_cleared_hold(self) -> None:
+        """Once: the hold this daemon start cleared after a power cycle, in the open flight's timeline."""
+        if not self._cleared_hold_pending:
+            return
+        self._cleared_hold_pending = False
+        cleared = self.autoboot.cleared_shutdown or {}
+        self._flight_event(
+            "shutdown_hold_cleared", cause="power_cycle",
+            shut_down_at=cleared.get("at"), reason=cleared.get("reason"),
+            held_boot_id=cleared.get("boot_id"), boot_id=cleared.get("current_boot_id"),
+            cleared_at=cleared.get("cleared_at"),
+        )
 
     async def _autoboot_attempt(self) -> None:
         """One auto-boot attempt, serialized with the operator's commands like one of them."""
@@ -459,6 +478,7 @@ class _DaemonRuntime:
         if response.get("ok") and getattr(self.manager, "booted", False):
             autoboot.succeeded(response.get("result"))
             print(f"[system_daemon] auto-boot: {autoboot.detail}", flush=True)
+            self._report_cleared_hold()
             self._flight_event("auto_boot", profile=profile, attempt=autoboot.attempts, outcome="booted")
             return
         error = str(response.get("error") or "the boot did not leave III booted")
@@ -660,6 +680,8 @@ def serve(socket_path: Path) -> None:
         try:
             # Decided once, at this daemon start (docs: "Auto-boot").
             autoboot = autoboot_policy.at_daemon_start()
+            if autoboot.cleared_shutdown_note:
+                print(f"[system_daemon] auto-boot: {autoboot.cleared_shutdown_note}", flush=True)
             print(f"[system_daemon] auto-boot: {autoboot.state}: {autoboot.detail}", flush=True)
         except Exception:  # auto-boot never keeps the daemon from serving
             traceback.print_exc()

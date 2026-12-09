@@ -181,8 +181,9 @@ def test_an_explicit_shutdown_persists_across_a_daemon_restart_until_an_explicit
     assert asyncio.run(shut_down())["ok"]
     recorded = json.loads((tmp_path / "state" / "boot.json").read_text())["shutdown"]
     assert recorded["reason"] == "bench work" and recorded["at"]
+    assert recorded["boot_id"] == autoboot_policy.current_boot_id()
 
-    # The daemon restarts (a deployment, power-on): III stays down.
+    # The daemon restarts in the same OS boot (a deployment, provisioning): III stays down.
     restarted_manager = _Manager()
     restarted = _autoboot(tmp_path, "opti_track")
     assert restarted.state == "held"
@@ -204,6 +205,173 @@ def test_an_explicit_shutdown_persists_across_a_daemon_restart_until_an_explicit
     assert asyncio.run(boot())["ok"]
     assert json.loads((tmp_path / "state" / "boot.json").read_text())["shutdown"] is None
     assert _autoboot(tmp_path, "opti_track").state == "pending"
+
+
+# -- a power cycle clears the hold -----------------------------------------------------------
+
+BOOT_A = "6f1c1f4e-0000-4000-8000-00000000000a"
+BOOT_B = "6f1c1f4e-0000-4000-8000-00000000000b"
+
+
+def _policy(tmp_path, boot_id):
+    return BootPolicy(tmp_path / "state" / "boot.json", boot_id=boot_id)
+
+
+def _state_file(tmp_path):
+    return json.loads((tmp_path / "state" / "boot.json").read_text())
+
+
+def test_the_current_boot_id_is_read_from_the_kernel(tmp_path):
+    path = tmp_path / "boot_id"
+    path.write_text(BOOT_A + "\n", encoding="ascii")
+    assert autoboot_policy.current_boot_id(path) == BOOT_A
+    assert autoboot_policy.current_boot_id(tmp_path / "missing") is None
+
+
+def test_a_hold_is_kept_across_daemon_restarts_in_the_same_os_boot(tmp_path):
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+    assert _state_file(tmp_path)["shutdown"]["boot_id"] == BOOT_A
+
+    for _ in range(2):  # a daemon restart, then a deployment's
+        restarted = _autoboot(tmp_path, "real", policy=_policy(tmp_path, BOOT_A))
+        assert restarted.state == "held" and restarted.cleared_shutdown is None
+        assert "until iii system boot or a power cycle" in restarted.detail
+        manager = _Manager()
+        asyncio.run(_run_until(_DaemonRuntime(manager, autoboot=restarted), lambda: False, timeout=0.2))
+        assert manager.boots == [] and manager.events == []
+    assert _state_file(tmp_path)["shutdown"]["reason"] == "bench work"
+
+
+def test_a_power_cycle_clears_the_hold_and_auto_boot_proceeds(tmp_path):
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+
+    # The next OS boot: another boot id.
+    autoboot = _autoboot(tmp_path, "hil", policy=_policy(tmp_path, BOOT_B))
+
+    assert autoboot.state == "pending"
+    assert _state_file(tmp_path)["shutdown"] is None
+    cleared = autoboot.cleared_shutdown
+    assert cleared["reason"] == "bench work" and cleared["boot_id"] == BOOT_A
+    assert cleared["current_boot_id"] == BOOT_B and cleared["cleared_at"]
+    manager = _Manager()
+    asyncio.run(_run_until(_DaemonRuntime(manager, autoboot=autoboot), lambda: autoboot.state == "booted"))
+    assert manager.boots == [("hil", "auto-boot at daemon start")]
+    # In the timeline of the flight the boot opened, once, before the boot's own event.
+    names = [name for name, _ in manager.events]
+    assert names == ["shutdown_hold_cleared", "auto_boot"]
+    fields = manager.events[0][1]
+    assert fields["cause"] == "power_cycle" and fields["reason"] == "bench work"
+    assert fields["held_boot_id"] == BOOT_A and fields["boot_id"] == BOOT_B
+    # The daemon after that, in the same OS boot, has nothing left to clear.
+    assert _autoboot(tmp_path, "hil", policy=_policy(tmp_path, BOOT_B)).cleared_shutdown is None
+
+
+def test_a_legacy_hold_without_a_boot_id_counts_as_an_earlier_power_cycle(tmp_path):
+    path = tmp_path / "state" / "boot.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "autoboot": True, "shutdown": {"at": "2026-12-08T10:00:00Z", "reason": "iii system shutdown"},
+    }), encoding="utf-8")
+
+    autoboot = _autoboot(tmp_path, "opti_track", policy=_policy(tmp_path, BOOT_A))
+
+    assert autoboot.state == "pending"
+    assert _state_file(tmp_path)["shutdown"] is None
+    assert autoboot.cleared_shutdown["boot_id"] is None
+    assert "recorded without a boot id" in autoboot.snapshot()["detail"]
+
+
+def test_a_hold_that_cannot_be_cleared_in_the_file_is_cleared_for_this_daemon_start(tmp_path):
+    import os
+
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+    state = tmp_path / "state"
+    state.chmod(0o500)
+    try:
+        if os.access(state, os.W_OK):
+            pytest.skip("the state directory stays writable (running as root)")
+        autoboot = _autoboot(tmp_path, "hil", policy=_policy(tmp_path, BOOT_B))
+        assert autoboot.state == "pending"
+        assert "could not be written" in autoboot.snapshot()["detail"]
+        assert autoboot.snapshot()["operator_shutdown"] is None
+    finally:
+        state.chmod(0o700)
+    assert _state_file(tmp_path)["shutdown"]["boot_id"] == BOOT_A
+
+
+def test_a_hold_is_kept_when_the_boot_id_cannot_be_read(tmp_path, monkeypatch):
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+    monkeypatch.setattr(autoboot_policy, "BOOT_ID_PATH", tmp_path / "missing")
+
+    autoboot = _autoboot(tmp_path, "real", policy=BootPolicy(tmp_path / "state" / "boot.json"))
+
+    assert autoboot.policy.boot_id is None
+    assert autoboot.state == "held" and "could not be read" in autoboot.detail
+    assert _state_file(tmp_path)["shutdown"]["reason"] == "bench work"
+
+
+def test_an_explicit_boot_lifts_the_hold_in_the_same_os_boot(tmp_path):
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+    autoboot = _autoboot(tmp_path, "real", policy=_policy(tmp_path, BOOT_A))
+    assert autoboot.state == "held"
+    manager = _Manager()
+    runtime = _DaemonRuntime(manager, autoboot=autoboot)
+
+    async def boot():
+        task = asyncio.create_task(runtime.run())
+        response = await asyncio.to_thread(runtime.dispatch, {"command": "boot", "profile": "real"})
+        runtime.stop()
+        await task
+        return response
+
+    assert asyncio.run(boot())["ok"]
+    assert _state_file(tmp_path)["shutdown"] is None
+    # Nothing was cleared by a power cycle, so no such event.
+    assert [name for name, _ in manager.events] == []
+    assert _autoboot(tmp_path, "real", policy=_policy(tmp_path, BOOT_A)).state == "pending"
+
+
+def test_with_auto_boot_off_a_power_cycle_still_clears_the_hold_and_the_next_boot_records_it(tmp_path):
+    policy = _policy(tmp_path, BOOT_A)
+    policy.set_autoboot(False)
+    policy.record_shutdown("bench work")
+
+    autoboot = _autoboot(tmp_path, "real", policy=_policy(tmp_path, BOOT_B))
+
+    assert autoboot.state == "off"
+    assert _state_file(tmp_path)["shutdown"] is None and _state_file(tmp_path)["autoboot"] is False
+    detail = autoboot.snapshot()["detail"]
+    assert detail.startswith("auto-boot is off") and "shutdown hold from an earlier power cycle cleared" in detail
+    manager = _Manager()
+    runtime = _DaemonRuntime(manager, autoboot=autoboot)
+
+    async def boot():
+        task = asyncio.create_task(runtime.run())
+        response = await asyncio.to_thread(runtime.dispatch, {"command": "boot", "profile": "real"})
+        runtime.stop()
+        await task
+        return response
+
+    assert asyncio.run(boot())["ok"]
+    assert [name for name, _ in manager.events] == ["shutdown_hold_cleared"]
+
+
+def test_status_shows_a_hold_cleared_by_a_power_cycle(tmp_path):
+    _policy(tmp_path, BOOT_A).record_shutdown("bench work")
+    autoboot = _autoboot(tmp_path, "hil", policy=_policy(tmp_path, BOOT_B))
+
+    status = asyncio.run(_handle_request(_Manager(), {"command": "status"}, autoboot=autoboot))["result"]["autoboot"]
+
+    assert status["state"] == "pending" and status["operator_shutdown"] is None
+    assert status["cleared_shutdown"]["reason"] == "bench work"
+    assert status["boot_id"] == BOOT_B
+    assert "shutdown hold from an earlier power cycle cleared" in status["detail"]
+    assert "bench work" in status["detail"]
+    # It stays in the status after the boot: what this daemon start did.
+    autoboot.begin()
+    autoboot.succeeded({})
+    detail = autoboot.snapshot()["detail"]
+    assert detail.startswith("booted profile hil") and "earlier power cycle cleared" in detail
 
 
 def test_an_explicit_shutdown_cancels_pending_retries(tmp_path):
