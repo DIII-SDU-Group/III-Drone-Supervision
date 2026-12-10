@@ -25,6 +25,29 @@ PACKAGE = TEST_DIR.parent
 PROFILE_DIR = PACKAGE / "config" / "visualization"
 
 
+@pytest.fixture
+def domains():
+    """Two ROS domains of the test's own, held through domain_coordinator while it runs.
+
+    The stand-in stack, the bridge and the laptop subscriber used fixed picks
+    (60 + pid % 20 and that + 20), which nothing coordinated: with the suites in
+    parallel, a coordinated test elsewhere could take the same domain and share
+    this test's graph (a charger/gripper simulation test failed to see its node
+    come up in the bundle2b acceptance, 2026-12-10)."""
+    import contextlib
+
+    import domain_coordinator
+
+    reserved = {42, 74}
+    inherited = os.environ.get("ROS_DOMAIN_ID", "").strip()
+    if inherited.isdigit():
+        reserved.add(int(inherited))
+    candidates = iter([d for d in range(1, 101) if d not in reserved] * 2)
+    with contextlib.ExitStack() as held:
+        yield tuple(int(held.enter_context(domain_coordinator.domain_id(lambda: next(candidates))))
+                    for _ in range(2))
+
+
 def _environment(domain: int, viz_domain: int, tmp_path: Path) -> dict:
     env = dict(os.environ)
     env.update(
@@ -50,7 +73,7 @@ def _stop(process: subprocess.Popen) -> int:
     return process.returncode
 
 
-def test_bridge_forwards_only_the_profile_topics_rate_limited(tmp_path):
+def test_bridge_forwards_only_the_profile_topics_rate_limited(tmp_path, domains):
     try:
         executables(load_profile("perception", PROFILE_DIR))
     except BridgeUnavailable as exc:
@@ -62,8 +85,7 @@ def test_bridge_forwards_only_the_profile_topics_rate_limited(tmp_path):
     from std_msgs.msg import Float32
     from tf2_msgs.msg import TFMessage
 
-    stack = 60 + os.getpid() % 20
-    viz_domain = stack + 20
+    stack, viz_domain = domains
     env = _environment(stack, viz_domain, tmp_path)
     publisher = subprocess.Popen([sys.executable, str(TEST_DIR / "viz_stand_in_publisher.py")], env=env)
     bridge_log = tmp_path / "bridge.log"
@@ -132,7 +154,7 @@ def test_bridge_forwards_only_the_profile_topics_rate_limited(tmp_path):
     assert "[viz_bridge] stopped" in log
 
 
-def test_the_daemon_service_runs_and_stops_the_real_bridge(tmp_path, monkeypatch):
+def test_the_daemon_service_runs_and_stops_the_real_bridge(tmp_path, monkeypatch, domains):
     """The controller with the daemon's real ServiceProcess: the bridge starts
     with the daemon's environment, logs through the daemon, and stops."""
     try:
@@ -141,8 +163,8 @@ def test_the_daemon_service_runs_and_stops_the_real_bridge(tmp_path, monkeypatch
         pytest.skip(str(exc))
     from iii_drone_supervision.visualization.controller import VisualizationController
 
-    stack = 60 + (os.getpid() + 7) % 20
-    for key, value in _environment(stack, stack + 20, tmp_path).items():
+    stack, viz_domain = domains
+    for key, value in _environment(stack, viz_domain, tmp_path).items():
         monkeypatch.setenv(key, value)
     log: list[str] = []
     controller = VisualizationController(
@@ -156,7 +178,7 @@ def test_the_daemon_service_runs_and_stops_the_real_bridge(tmp_path, monkeypatch
             time.sleep(0.2)
         status = controller.status()
         assert status["forwarding"] and status["alive"] and status["profile"] == "flight"
-        assert status["stack_domain"] == stack and status["viz_domain"] == stack + 20
+        assert status["stack_domain"] == stack and status["viz_domain"] == viz_domain
         assert "[viz_bridge] forwarding: domain_bridge 6 topics, rate limiter 2 topics" in "".join(log)
         pid = status["pid"]
     finally:
