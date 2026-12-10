@@ -28,7 +28,10 @@ spin only once PX4 has registered them; they are checked to survive their
 declarations only.
 
 Runs in a ROS domain of its own (domain_coordinator), discovery on localhost.
-Takes about 7 minutes; III_SKIP_DRY_CONFIGURE=1 skips it locally.
+Takes about 2 minutes per profile, so it is marked slow (and dry_configure):
+the FAST suite (run_iii_test_suite.sh, or `pytest -m "not slow"`) skips it,
+the FULL suite runs it, the four profiles in parallel under pytest-xdist.
+III_SKIP_DRY_CONFIGURE=1 also skips it.
 """
 
 from __future__ import annotations
@@ -50,6 +53,8 @@ rclpy = pytest.importorskip("rclpy")
 from rclpy.context import Context  # noqa: E402
 from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile  # noqa: E402
+
+pytestmark = [pytest.mark.slow, pytest.mark.dry_configure]
 
 PROFILES = ("sim", "real", "opti_track", "hil")
 CONFIGURATION_SERVER = "/configuration/configuration_server/configuration_server"
@@ -90,6 +95,10 @@ NODE_TIMEOUT_S = 45.0
 SETTLE_S = 2.0
 DECLARATION_GRACE_S = 5.0
 SERVED_TIMEOUT_S = 25.0
+# A node found inside a process (not in parameter_nodes) has been in the graph
+# for SETTLE_S already; its parameter services, if any, are discovered with it.
+EXTRA_SERVICE_WAIT_S = 1.0
+GONE_TIMEOUT_S = 30.0
 
 
 ###############################################################################
@@ -224,6 +233,21 @@ LAUNCH_FILE = textwrap.dedent("""
 """)
 
 
+def _group_alive(pgid: int) -> bool:
+    """Whether a live (not zombie) process of the process group remains."""
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # After the command name: state, ppid, pgrp.
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            return True
+    return False
+
+
 class Process:
     def __init__(self, command, env: dict, log: Path, shell: bool = False):
         self.log = log
@@ -237,6 +261,12 @@ class Process:
         return self.popen.poll() is None
 
     def stop(self) -> None:
+        """Stop the whole process group, not only its leader.
+
+        A wrapped process is `bash -c <command>`: the shell exits on SIGINT at
+        once while the node it started is still shutting down (or still in a
+        pre-spin sleep). Returning then left the node in the graph, and the
+        caller's wait for it to leave the graph timed out (10 s per entity)."""
         if self.alive():
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.popen.pid, signal.SIGINT)
@@ -246,9 +276,10 @@ class Process:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.popen.pid, signal.SIGKILL)
                 self.popen.wait(timeout=5)
-        else:
+        if not _wait(lambda: not _group_alive(self.popen.pid), 15.0):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.popen.pid, signal.SIGKILL)
+            _wait(lambda: not _group_alive(self.popen.pid), 5.0)
         self._file.close()
 
     def tail(self, lines: int = 25) -> str:
@@ -291,9 +322,31 @@ def _same(a, b) -> bool:
     return type(a) is type(b) and a == b  # noqa: E721 - a float parameter must not be an int
 
 
-def _managed_parameters(graph: Graph, fq_name: str) -> dict | None:
+def _has_parameter_services(graph: Graph, fq_name: str, timeout: float) -> bool:
+    namespace, _, name = fq_name.rpartition("/")
+
+    def offered() -> bool:
+        try:
+            services = graph.node.get_service_names_and_types_by_node(name, namespace or "/")
+        except Exception:  # the node left the graph
+            return False
+        return any(service == f"{fq_name}/list_parameters" for service, _types in services)
+
+    return _wait(offered, timeout)
+
+
+def _managed_parameters(graph: Graph, fq_name: str, service_wait: float | None = None) -> dict | None:
+    """The node's managed parameters; None when its parameter services do not answer.
+
+    With `service_wait`, a node that does not offer `list_parameters` within
+    that time is answered None at once instead of after the 5 s call timeout:
+    the nodes a process creates internally (a tf listener's, an arming-hold
+    client's) start no parameter services at all, and waiting 5 s on each of
+    them was a quarter of every profile's time."""
     from rcl_interfaces.srv import GetParameters, ListParameters
 
+    if service_wait is not None and not _has_parameter_services(graph, fq_name, service_wait):
+        return None
     listed = graph.call(ListParameters, f"{fq_name}/list_parameters", ListParameters.Request(), timeout=5.0)
     if listed is None:
         return None
@@ -371,11 +424,22 @@ def _activate(graph: Graph, fq_name: str) -> bool:
     return response is not None and response.success
 
 
+def _wait_gone(graph: Graph, nodes) -> None:
+    """Wait until none of `nodes` is in the graph before they are started again.
+
+    A stopped process's node can stay in the graph until its DDS lease expires
+    when it ended without announcing it (seconds). Only a node about to start
+    again must be gone first, or the checks would talk to the old one; waiting
+    after every stop instead cost 10 s for each such node and gave up anyway."""
+    _wait(lambda: not any(graph.has_node(n) for n in nodes), GONE_TIMEOUT_S)
+
+
 def _start_peers(system_spec, spec, profile, entity, env, work, graph, findings) -> list:
     """Start, configure and activate the peers the entity's configure waits for."""
     peers = []
     for peer_id in CONFIGURE_PEERS.get(entity.entity_id, ()):
         peer = spec.entity_map()[peer_id]
+        _wait_gone(graph, peer.parameter_nodes)
         process = _start_entity(system_spec, profile, peer, env, work, suffix=f"peer_of_{entity.entity_id}")
         peers.append(process)
         for fq_name in peer.parameter_nodes:
@@ -417,6 +481,7 @@ def _run_profile(system_spec, profile: str, env: dict, work: Path, graph: Graph,
         entities = [e for e in spec.entities if e.parameter_nodes]
         for entity in sorted(entities, key=lambda e: e.entity_id):
             started = time.monotonic()
+            _wait_gone(graph, entity.parameter_nodes)
             peers = _start_peers(system_spec, spec, profile, entity, env, work, graph, findings)
             before = _graph_nodes(graph)
             process = _start_entity(system_spec, profile, entity, env, work)
@@ -429,7 +494,7 @@ def _run_profile(system_spec, profile: str, env: dict, work: Path, graph: Graph,
                 for extra in sorted(_graph_nodes(graph) - before - set(entity.parameter_nodes)):
                     if extra in NO_PX4_DECLARATION_ONLY:
                         continue
-                    values = _managed_parameters(graph, extra)
+                    values = _managed_parameters(graph, extra, service_wait=EXTRA_SERVICE_WAIT_S)
                     if values:
                         _check_node(graph, profile, extra, default, findings, values)
                         coverage[(profile, extra)] = (
@@ -445,8 +510,6 @@ def _run_profile(system_spec, profile: str, env: dict, work: Path, graph: Graph,
                 for peer in peers:
                     peer.stop()
                 coverage[(profile, entity.entity_id, "seconds")] = round(time.monotonic() - started, 1)
-            for fq_name in entity.parameter_nodes:
-                _wait(lambda: not graph.has_node(fq_name), 10.0)
     finally:
         server.stop()
         _wait(lambda: not graph.has_node(CONFIGURATION_SERVER), 10.0)
@@ -526,75 +589,88 @@ def _families() -> dict:
     return {row["runtime_profile"]: row["parameter_profile"] for row in rows}
 
 
-@pytest.fixture(scope="module")
-def dry_run(tmp_path_factory):
+# Each profile is dry-configured on its own (own ROS domain, own probe context,
+# own configuration roots), once per process: the tests of one profile share
+# its run, and under pytest-xdist (--dist loadgroup) the profiles' groups run
+# on different workers at the same time.
+_PROFILE_RUNS: dict[str, tuple[dict, dict]] = {}
+
+
+def _dry_run(profile: str, tmp_path_factory) -> tuple[dict, dict]:
+    if profile in _PROFILE_RUNS:
+        return _PROFILE_RUNS[profile]
     _require_runtime()
     from iii_drone_supervision import system_spec
 
-    work = tmp_path_factory.mktemp("dry_configure")
-    families = _families()
-    results: dict[str, dict] = {}
+    root = tmp_path_factory.mktemp(f"dry_configure_{profile}")
+    family = _families()[profile]
     coverage: dict = {}
     saved = dict(os.environ)
     with _test_domain() as domain:
         os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
         graph = Graph(domain)
         try:
-            for profile in PROFILES:
-                root = work / profile
-                env_updates = {
-                    "ROS_DOMAIN_ID": str(domain),
-                    "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
-                    "CONFIG_BASE_DIR": str(root / "config"),
-                    "III_OPERATIONS_ROOT": str(root / "operations"),
-                    "III_TUNING_STATE_ROOT": str(root / "tuning"),
-                    "III_SYSTEM_RUNTIME_DIR": str(root / "runtime"),
-                    "ROS_LOG_DIR": str(root / "ros_log"),
-                    "III_SYSTEM_PROFILE": profile,
-                    "SIMULATION": "true" if profile in ("sim", "hil") else "false",
-                }
-                os.environ.update(env_updates)
-                for name in ("III_DRONE_SCHEMA_FILE", "III_SYSTEM_PARAMETER_FILE", "WORKSPACE_DIR",
-                             "III_CONFIGURATION_MANAGED_PARAMETER_NODES"):
-                    os.environ.pop(name, None)
-                env = dict(os.environ)
-                # A wrapped process gets these from its entity's launch group.
-                env["III_SYSTEM_PARAMETER_FILE"] = system_spec.resolve_ros_params_file(profile)
-                results[profile] = _run_profile(
-                    system_spec, profile, env, work, graph, _tracked_default(families[profile]), coverage,
-                )
+            env_updates = {
+                "ROS_DOMAIN_ID": str(domain),
+                "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
+                "CONFIG_BASE_DIR": str(root / "config"),
+                "III_OPERATIONS_ROOT": str(root / "operations"),
+                "III_TUNING_STATE_ROOT": str(root / "tuning"),
+                "III_SYSTEM_RUNTIME_DIR": str(root / "runtime"),
+                "ROS_LOG_DIR": str(root / "ros_log"),
+                "III_SYSTEM_PROFILE": profile,
+                "SIMULATION": "true" if profile in ("sim", "hil") else "false",
+            }
+            os.environ.update(env_updates)
+            for name in ("III_DRONE_SCHEMA_FILE", "III_SYSTEM_PARAMETER_FILE", "WORKSPACE_DIR",
+                         "III_CONFIGURATION_MANAGED_PARAMETER_NODES"):
+                os.environ.pop(name, None)
+            env = dict(os.environ)
+            # A wrapped process gets these from its entity's launch group.
+            env["III_SYSTEM_PARAMETER_FILE"] = system_spec.resolve_ros_params_file(profile)
+            findings = _run_profile(system_spec, profile, env, root, graph, _tracked_default(family), coverage)
         finally:
             graph.shutdown()
             os.environ.clear()
             os.environ.update(saved)
-    print("\nDry-configure coverage:")
+    print(f"\nDry-configure coverage ({profile}):")
     for key, value in sorted(coverage.items(), key=lambda kv: tuple(map(str, kv[0]))):
         print(f"  {' '.join(map(str, key))}: {value}")
-    return results, coverage
+    _PROFILE_RUNS[profile] = (findings, coverage)
+    return _PROFILE_RUNS[profile]
 
 
-@pytest.mark.parametrize("profile", PROFILES)
-def test_dry_configure_profile(dry_run, profile):
-    results, _ = dry_run
-    findings = results[profile]
+_BY_PROFILE = pytest.mark.parametrize(
+    "profile", [pytest.param(p, marks=pytest.mark.xdist_group(f"dry_configure_{p}")) for p in PROFILES]
+)
+
+
+@_BY_PROFILE
+def test_dry_configure_profile(profile, tmp_path_factory):
+    findings, _ = _dry_run(profile, tmp_path_factory)
     new = {k: v for k, v in findings.items() if k not in KNOWN_FAILURES}
     assert not new, "Dry configure failed:\n" + "\n".join(f"  {k}\n      {v}" for k, v in sorted(new.items()))
 
 
-def test_known_dry_configure_failures_still_occur(dry_run):
-    results, _ = dry_run
-    found = {key for findings in results.values() for key in findings}
-    stale = sorted(set(KNOWN_FAILURES) - found)
+@_BY_PROFILE
+def test_known_dry_configure_failures_still_occur(profile, tmp_path_factory):
+    findings, _ = _dry_run(profile, tmp_path_factory)
+    stale = sorted(k for k in KNOWN_FAILURES if k.startswith(f"{profile}::") and k not in findings)
     assert not stale, "These KNOWN_FAILURES no longer occur; remove them:\n  " + "\n  ".join(stale)
 
 
-def test_every_managed_parameter_node_was_covered(dry_run):
+@_BY_PROFILE
+def test_every_managed_parameter_node_was_covered(profile, tmp_path_factory):
     from iii_drone_supervision import system_spec
 
-    _, coverage = dry_run
-    for profile in PROFILES:
-        for node in system_spec.get_system_profile(profile).managed_parameter_nodes():
-            assert (profile, node) in coverage, f"{profile}: {node} was not launched"
+    _, coverage = _dry_run(profile, tmp_path_factory)
+    for node in system_spec.get_system_profile(profile).managed_parameter_nodes():
+        assert (profile, node) in coverage, f"{profile}: {node} was not launched"
+
+
+def test_known_failures_name_a_dry_configured_profile():
+    unknown = sorted(k for k in KNOWN_FAILURES if k.split("::", 1)[0] not in PROFILES)
+    assert not unknown, f"KNOWN_FAILURES entries for no profile: {unknown}"
 
 
 if __name__ == "__main__":
