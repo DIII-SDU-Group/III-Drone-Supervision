@@ -577,10 +577,25 @@ def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
 
 # The charger/gripper driver and its simulated board live in the public
 # repository src/magnetic-charger-gripper-ros2 (docs/charger-gripper-safety.md).
-# III adds its bench interlock to each: Core's awareness (on the cable?) and the
-# mission status (a cable mode active?) refuse a bench OPEN.
+# The driver runs in real and in SIM, where it talks protocol v2 to the
+# simulated board (the charger_gripper_board service) over its pseudo-terminal
+# (the sim set's /payload/charger_gripper/serial_port). III adds its bench
+# interlock: Core's awareness (on the cable?) and the mission status (a cable
+# mode active?) refuse a bench OPEN.
 CHARGER_GRIPPER_BENCH_INTERLOCK = "iii_drone_core.payload.bench_interlock:IIIBenchInterlock"
-SIM_CHARGER_GRIPPER_BENCH_INTERLOCK = "iii_drone_simulation/IIIBenchInterlock"
+SIM_CHARGER_GRIPPER_BOARD = "charger_gripper_board"
+SIM_CHARGER_GRIPPER_BOARD_LINK = "/tmp/magnetic_charger_gripper_sim/board"
+
+
+def _sim_charger_gripper_board_command(profile_name: str) -> str:
+    """The simulated charger/gripper board (magnetic_charger_gripper_sim), run
+    directly: protocol v2 on a pseudo-terminal at SIM_CHARGER_GRIPPER_BOARD_LINK."""
+    del profile_name
+    executable = (Path(get_package_prefix("magnetic_charger_gripper_sim")) / "lib" / "magnetic_charger_gripper_sim"
+                  / "sim_charger_gripper_board")
+    prefix = line_buffered_prefix()
+    return (f"{prefix + ' ' if prefix else ''}{shlex.quote(str(executable))} --ros-args "
+            f"-p serial_link:={SIM_CHARGER_GRIPPER_BOARD_LINK} -p use_sim_time:=true {DISABLE_ROS_FILE_LOGGING}")
 
 
 _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
@@ -864,6 +879,28 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
             "src/III-Drone-Core/include/iii_drone_core/utils/opti_track_body_alignment.hpp",
         ),
     ),
+    SystemServiceSpec(
+        # The simulated charger/gripper board (magnetic_charger_gripper_sim):
+        # protocol v2 on a pseudo-terminal for the driver, the Gazebo latch and
+        # PX4's simulated battery charge. A boot service, like a powered board:
+        # stopping or restarting the stack (the driver) leaves it, its frame
+        # counter and its parameters alone. Ready while its 1 Hz state arrives.
+        service_id=SIM_CHARGER_GRIPPER_BOARD,
+        command_factory=_sim_charger_gripper_board_command,
+        readiness_topics=(
+            TopicReadinessSpec(
+                topic="/payload/charger_gripper/sim_board/state",
+                message_type="std_msgs/msg/String",
+                timeout_sec=3.0,
+            ),
+        ),
+        ready_timeout_sec=30.0,
+        health_restart_after_sec=10.0,
+        profiles=("sim",),
+        scope=SERVICE_SCOPE_BOOT,
+        # Its settings are its own plain ROS parameters, never III managed ones.
+        sources=("src/magnetic-charger-gripper-ros2/magnetic_charger_gripper_sim",),
+    ),
 )
 
 
@@ -893,13 +930,18 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
         ),
         _node_entity(
             "charger_gripper",
-            package="magnetic_charger_gripper_sim",
-            executable="sim_charger_gripper_node",
-            extra_parameters=lambda _profile: {"bench_interlock": SIM_CHARGER_GRIPPER_BENCH_INTERLOCK},
+            package="magnetic_charger_gripper",
+            executable="charger_gripper_node.py",
+            uses_managed_parameters=True,
+            extra_parameters=lambda _profile: {"bench_interlock": CHARGER_GRIPPER_BENCH_INTERLOCK},
+            namespace="/payload/charger_gripper",
+            name="charger_gripper",
             managed_node=ManagedNodeSpec(
                 node_name="charger_gripper",
                 node_namespace="/payload/charger_gripper",
             ),
+            # The simulated board's link exists once its service is ready.
+            service_depend={SIM_CHARGER_GRIPPER_BOARD: "ready"},
             profiles=("sim",),
             capability=CAPABILITY_PAYLOAD,
         ),

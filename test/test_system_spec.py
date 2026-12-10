@@ -330,15 +330,19 @@ def test_cable_profile_graphs_are_unchanged_by_the_opti_track_graph(profile_name
 
     assert [entity.entity_id for entity in profile.entities] == expected["entities"]
     assert _lifecycle_edges(profile) == expected["lifecycle_edges"]
+    # In SIM the charger/gripper driver waits for the simulated board.
+    board = {"charger_gripper": {"charger_gripper_board": "ready"}} if profile_name == "sim" else {}
     assert _without_configuration_server(profile.service_dependencies()) == {
         "mission_executor": {"micro_ros_agent": "ready"},
         "custom_operation": {"micro_ros_agent": "ready"},
+        **board,
     }
     _assert_parameter_entities_wait_for_the_configuration_server(profile)
     assert [service.service_id for service in profile.services] == [
         "configuration_server",
         "micro_ros_agent",
         "arming_authority",
+        *(["charger_gripper_board"] if profile_name == "sim" else []),
     ]
 
 
@@ -688,29 +692,43 @@ def test_the_executor_watches_the_capability_nodes_of_its_profile(monkeypatch):
 
 
 def test_the_charger_gripper_runs_the_public_driver_with_iiis_bench_interlock(monkeypatch):
-    # The driver and its simulated board live in src/magnetic-charger-gripper-ros2;
-    # III's bench interlock (Core's awareness, the mission status) is loaded
-    # into each by name, and the profile's parameter file carries the
-    # /payload/charger_gripper/* parameters (the driver declares them plainly).
+    # The driver lives in src/magnetic-charger-gripper-ros2 and runs in real
+    # and in SIM (against the simulated board's pseudo-terminal); III's bench
+    # interlock (Core's awareness, the mission status) is loaded into it by
+    # name, and the profile's parameter file carries the
+    # /payload/charger_gripper/* parameters (plain ROS parameters, served by
+    # the configuration server by name).
     monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
     monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda profile_name: f"/{profile_name}.yaml")
-    expected = {
-        "real": ("magnetic_charger_gripper", "charger_gripper_node.py",
-                 "iii_drone_core.payload.bench_interlock:IIIBenchInterlock"),
-        "sim": ("magnetic_charger_gripper_sim", "sim_charger_gripper_node", "iii_drone_simulation/IIIBenchInterlock"),
-    }
-    for profile_name, (package, executable, interlock) in expected.items():
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
+    for profile_name in ("real", "sim"):
         entity = get_system_profile(profile_name).entity_map()["charger_gripper"]
         launch = entity.launch_factory(profile_name)
-        assert (launch["package"], launch["executable"]) == (package, executable)
+        assert (launch["package"], launch["executable"]) == ("magnetic_charger_gripper", "charger_gripper_node.py")
+        assert (launch["namespace"], launch["name"]) == ("/payload/charger_gripper", "charger_gripper")
         assert launch["parameters"][0] == f"/{profile_name}.yaml"
-        assert {"bench_interlock": interlock} in launch["parameters"]
-    real = get_system_profile("real").entity_map()["charger_gripper"]
-    # The simulated board names itself; the driver is named by the launch.
-    assert (real.launch_factory("real")["namespace"], real.launch_factory("real")["name"]) == (
-        "/payload/charger_gripper", "charger_gripper")
-    assert real.parameter_nodes == ("/payload/charger_gripper/charger_gripper",)
-    assert get_system_profile("sim").entity_map()["charger_gripper"].parameter_nodes == ()
+        assert {"bench_interlock": "iii_drone_core.payload.bench_interlock:IIIBenchInterlock"} in launch["parameters"]
+        assert entity.parameter_nodes == ("/payload/charger_gripper/charger_gripper",)
+    sim = get_system_profile("sim")
+    assert sim.entity_map()["charger_gripper"].service_depend["charger_gripper_board"] == "ready"
+    board = sim.service_map()["charger_gripper_board"]
+    assert board.boot_scoped
+    command = board.command("sim")
+    assert "/opt/magnetic_charger_gripper_sim/lib/magnetic_charger_gripper_sim/sim_charger_gripper_board" in command
+    assert "serial_link:=/tmp/magnetic_charger_gripper_sim/board" in command
+    for profile_name in ("real", "opti_track", "hil"):
+        assert "charger_gripper_board" not in get_system_profile(profile_name).service_map()
+
+
+def test_the_sim_parameter_set_points_the_driver_at_the_simulated_board():
+    sim_set = (Path(__file__).resolve().parents[2] / "III-Drone-Configuration" / "config" / "parameter_sets"
+               / "sim" / "tracked" / "default.yaml")
+    if not sim_set.is_file():
+        pytest.skip("III-Drone-Configuration is not checked out beside Supervision")
+    values = yaml.safe_load(sim_set.read_text())["/**"]["ros__parameters"]
+    assert values["/payload/charger_gripper/serial_port"] == system_spec_module.SIM_CHARGER_GRIPPER_BOARD_LINK
+    assert values["/payload/charger_gripper/status_feedback"] is True
+    assert values["/payload/charger_gripper/command_interface"] == "serial"
 
 
 def test_profile_validation_rejects_a_required_entity_on_an_optional_one():
@@ -773,11 +791,13 @@ def test_the_dds_agent_and_the_arming_authority_are_boot_level_entities(profile_
               or service.service_id == "micro_ros_agent"]
     assert [agent.service_id for agent in agents] == ["micro_ros_agent"]
     relay = {"opti_track_pose_relay"} if profile_name == "opti_track" else set()
+    board = {"charger_gripper_board"} if profile_name == "sim" else set()
     assert {service.service_id for service in profile.boot_services()} == {
         "configuration_server",
         "micro_ros_agent",
         "arming_authority",
         *relay,
+        *board,
     }
     authority = profile.service_map()["arming_authority"]
     # Line buffered (stdbuf), so its output reaches the flight's log at once.
