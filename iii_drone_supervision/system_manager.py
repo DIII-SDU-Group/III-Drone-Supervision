@@ -38,9 +38,15 @@ from .recovery import (
     daemon_log,
     process_health_qos,
 )
+from . import process_sweep
 from .service_manager import ServiceProcess
 from .supervisor import Supervisor
-from .system_spec import DISABLE_ROS_FILE_LOGGING, get_system_profile, resolve_ros_params_file
+from .system_spec import (
+    DISABLE_ROS_FILE_LOGGING,
+    get_system_profile,
+    resolve_ros_params_file,
+    resolve_runtime_dir,
+)
 from .tmux_spec import get_tmux_session_spec
 from .log_setup import get_logger
 
@@ -354,8 +360,18 @@ class SystemManager:
             stop.set()
             thread.join(timeout=2.0)
 
+    def _runtime_token(self) -> str:
+        """This runtime's process marker (process_sweep): the runtime directory,
+        the same across daemon restarts, so leftovers of an earlier daemon are found too."""
+        token = getattr(self, "_supervised_token", None)
+        if not token:
+            token = str(resolve_runtime_dir().expanduser().resolve())
+            self._supervised_token = token
+        return token
+
     def _build_launch_description(self, profile_name: str, generation: int) -> LaunchDescription:
         profile = get_system_profile(profile_name)
+        runtime_token = self._runtime_token()
         entities = []
         entity_states = {}
         launch_actions = {}
@@ -378,6 +394,10 @@ class SystemManager:
                     # Each line reaches the flight's log at once (a pipe is
                     # block buffered); C/C++ output: stdbuf (system_spec).
                     SetEnvironmentVariable("PYTHONUNBUFFERED", "1"),
+                    # Every process of the entity, the wrapped one included:
+                    # the post-shutdown sweep finds what nothing tracks any more.
+                    SetEnvironmentVariable(process_sweep.RUNTIME_ENV, runtime_token),
+                    SetEnvironmentVariable(process_sweep.ENTITY_ENV, entity.entity_id),
                     target_action,
                 ]
             )
@@ -439,7 +459,10 @@ class SystemManager:
                 profile_name,
                 self._node,
                 lambda text, service_id=service_id: self._write_entity_log(service_id, text),
-                environment={BOOT_ID_ENV: self._boot_id},
+                environment={
+                    BOOT_ID_ENV: self._boot_id,
+                    **process_sweep.supervised_environment(self._runtime_token(), service_id),
+                },
                 on_event=self._service_event,
             )
         # Swapped in whole: status readers never iterate a growing map.
@@ -775,6 +798,89 @@ class SystemManager:
         daemon_log("warn", f"{entity_id}: {message}")
         self._write_entity_log(entity_id, f"[system_manager] {message}\n")
 
+    def _foreign_runtimes(self) -> int:
+        """Other III system managers visible in this ROS graph.
+
+        SIM 2026-12-10: several runtimes shared ROS domain 0; the supervisor of
+        one sent configure to the identically named ACTIVE wrappers of another
+        (rclpy's exception ended them, their wrapped launches outlived them) and
+        each runtime's transition events updated the other's cached states.
+        """
+        node = getattr(self, "_node", None)
+        if node is None:
+            return 0
+        try:
+            names = node.get_node_names_and_namespaces()
+        except Exception:  # silent: an unreadable graph is not a finding
+            return 0
+        managers = sum(1 for name, namespace in names
+                       if name == "system_manager" and namespace.rstrip("/") == "/supervision")
+        return max(0, managers - 1)
+
+    def _report_foreign_runtimes(self, progress) -> int:
+        """Report another runtime in this ROS graph loudly (the boot goes on)."""
+        foreign = self._foreign_runtimes()
+        if not foreign:
+            return 0
+        domain = os.environ.get("ROS_DOMAIN_ID") or "0"
+        message = (
+            f"{foreign} other III runtime(s) share ROS domain {domain}: their lifecycle requests "
+            "reach this runtime's nodes; give each runtime its own ROS_DOMAIN_ID"
+        )
+        daemon_log("error", message)
+        self._flight_event("foreign_runtime", ros_domain_id=domain, count=foreign)
+        progress.step("isolation", "Check that no other III runtime shares the ROS graph", "failed", message)
+        return foreign
+
+    def _sweep_processes_left_by_wrapper(self, entity_id: str, wrapper_pid: int) -> None:
+        """A wrapper that died left its wrapped processes (their own session)
+        running, reported or not: end every process it started (marker
+        III_SUPERVISED_WRAPPER_PID) before the respawn starts another set."""
+        token = getattr(self, "_supervised_token", None)
+        if not token or not wrapper_pid:
+            return
+
+        def run() -> None:
+            result = process_sweep.sweep(token, entity_id=entity_id, wrapper_pid=wrapper_pid)
+            if not result["leftovers"]:
+                return
+            message = (
+                f"its wrapper (pid {wrapper_pid}) exited; ended the processes it left running: "
+                f"{process_sweep.describe(result['leftovers'])}"
+                + (f"; STILL RUNNING after SIGKILL: {process_sweep.describe(result['survivors'])}"
+                   if result["survivors"] else "")
+            )
+            daemon_log("warn", f"{entity_id}: {message}")
+            self._write_entity_log(entity_id, f"[system_manager] {message}\n")
+
+        # The launch's exit handler runs on the event loop: never wait there.
+        Thread(target=run, name=f"sweep-{entity_id}", daemon=True).start()
+
+    def _sweep_leftover_processes(self, when: str) -> dict:
+        """End every process of this runtime that is still running and report
+        each one loudly. ``when``: "after the shutdown" or "before the boot"."""
+        token = getattr(self, "_supervised_token", None)
+        if not token:
+            return {"leftovers": [], "survivors": []}
+        result = process_sweep.sweep(token)
+        if result["leftovers"]:
+            message = (
+                f"{len(result['leftovers'])} III process(es) still running {when}; ended them: "
+                f"{process_sweep.describe(result['leftovers'])}"
+            )
+            daemon_log("error", message)
+            if result["survivors"]:
+                daemon_log("error", "still running after SIGKILL: " + process_sweep.describe(result["survivors"]))
+            for entity_id in sorted({item["entity"] for item in result["leftovers"]}):
+                self._write_entity_log(entity_id, f"[system_manager] process(es) left running {when} were ended\n")
+            self._flight_event(
+                "processes_left_running",
+                when=when,
+                processes=[{k: item[k] for k in ("entity", "pid", "command")} for item in result["leftovers"]],
+                survivors=[item["pid"] for item in result["survivors"]],
+            )
+        return result
+
     def run_recovery_attempt(self, entity_id: str) -> dict:
         """One automatic recovery attempt (the daemon runs it as a ``recover`` operation).
 
@@ -950,6 +1056,7 @@ class SystemManager:
                 wanted = booted and state.desired_active
             self._invalidate_lifecycle_state(entity_id)
             self._kill_orphaned_process_group(entity_id)
+            self._sweep_processes_left_by_wrapper(entity_id, event.pid)
             # Within an operation that brings it up, the node failed.
             self._progress.entity_exited(entity_id, f"its process exited (return code {event.returncode})")
             if booted:
@@ -1019,6 +1126,13 @@ class SystemManager:
         # Everything that can fail comes before the launch runs, so a failed
         # boot leaves nothing behind and can be tried again (the daemon's
         # auto-boot retries).
+        self._report_foreign_runtimes(progress)
+        progress.step("leftovers", "Check that nothing of an earlier run is left", "running")
+        self._runtime_token()
+        leftovers = await asyncio.to_thread(self._sweep_leftover_processes, "before the boot")
+        progress.step("leftovers", None, "done",
+                      f"ended {len(leftovers['leftovers'])} leftover process(es)" if leftovers["leftovers"]
+                      else "nothing left")
         progress.step("prepare", "Prepare the launch graph and the supervisor", "running")
         supervisor = None
         try:
@@ -2178,6 +2292,17 @@ class SystemManager:
         for service_id, service in sorted(services.items()):
             await asyncio.to_thread(service.destroy)
             progress.step(f"service:{service_id}", None, "done", "stopped")
+        progress.step("sweep", "Verify nothing III launched is left", "running")
+        sweep_result = await asyncio.to_thread(self._sweep_leftover_processes, "after the shutdown")
+        if sweep_result["survivors"]:
+            progress.step("sweep", None, "failed",
+                          "still running after SIGKILL: " + process_sweep.describe(sweep_result["survivors"]))
+        elif sweep_result["leftovers"]:
+            progress.step("sweep", None, "done",
+                          f"ended {len(sweep_result['leftovers'])} leftover process(es): "
+                          + process_sweep.describe(sweep_result["leftovers"]))
+        else:
+            progress.step("sweep", None, "done", "nothing left")
         self._stop_health_timer()
         with self._lock:
             self._booted = False
@@ -2193,10 +2318,11 @@ class SystemManager:
             await asyncio.to_thread(self._flight_call, "on_shutdown")
             progress.step("flight", None, "done")
         result = {
-            "success": bool(process_cleanup["success"]),
+            "success": bool(process_cleanup["success"]) and not sweep_result["survivors"],
             "process_cleanup": process_cleanup,
+            "leftover_processes": sweep_result["leftovers"],
         }
-        if not process_cleanup["success"]:
+        if not process_cleanup["success"] or sweep_result["survivors"]:
             result["error"] = "Launch entity processes remained alive after forced shutdown."
         return self._return_with_health(result)
 

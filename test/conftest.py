@@ -163,6 +163,9 @@ def _private_configuration_roots(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("III_OPERATIONS_ROOT", str(roots / "operations"))
     monkeypatch.setenv("III_TUNING_STATE_ROOT", str(roots / "tuning"))
     monkeypatch.setenv("III_OPERATION_STATE_DIR", str(roots / "cli-operations"))
+    # The system manager's process sweep matches its runtime directory: a test
+    # never sweeps (or marks) the processes of a live runtime.
+    monkeypatch.setenv("III_SYSTEM_RUNTIME_DIR", str(roots / "runtime"))
     for name in ("III_CONFIGURATION_STATE_ROOT", "III_SYSTEM_PARAMETER_FILE", "III_DRONE_SCHEMA_FILE"):
         monkeypatch.delenv(name, raising=False)
     del _LIVE_WRITES[:]

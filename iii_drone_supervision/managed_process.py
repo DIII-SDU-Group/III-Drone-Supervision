@@ -19,6 +19,7 @@ from functools import partial
 import rclpy
 from rclpy.node import Node
 from rclpy import qos
+from iii_drone_supervision.process_sweep import WRAPPER_PID_ENV
 
 from iii_drone_supervision.process_management_configuration import ProcessManagementConfiguration
 
@@ -288,6 +289,9 @@ class ManagedProcess:
                 shell=True,
                 start_new_session=True,
                 executable='/bin/bash',
+                # Its own session survives this wrapper; the marker names the
+                # wrapper so the system manager ends what a dead one left.
+                env={**os.environ, WRAPPER_PID_ENV: str(os.getpid())},
             )
 
             self._is_started = True

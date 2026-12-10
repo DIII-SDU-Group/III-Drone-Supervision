@@ -77,6 +77,11 @@ def test_launch_description_propagates_selected_profile_to_children(tmp_path, mo
     }
 
     assert environment["III_SYSTEM_PROFILE"] == "hil"
+    # The process marker of the post-shutdown sweep (process_sweep).
+    import os
+    from pathlib import Path
+    assert environment["III_SUPERVISED_RUNTIME"] == str(Path(os.environ["III_SYSTEM_RUNTIME_DIR"]).resolve())
+    assert environment["III_SUPERVISED_ENTITY"] == "configuration_server"
     # Node logs are the daemon's captured output; no per-entity ROS log dir.
     assert "ROS_LOG_DIR" not in environment
     assert not any(name.startswith("III_SESSION") for name in environment)
@@ -1509,3 +1514,32 @@ def test_every_boot_gives_its_services_one_new_boot_identity(monkeypatch):
     boot_ids = {environment["III_SYSTEM_BOOT_ID"] for environment in first.values()}
     assert len(boot_ids) == 1 and "configuration_server" in first
     assert {environment["III_SYSTEM_BOOT_ID"] for environment in second.values()} != boot_ids
+
+
+def test_another_runtime_in_the_ros_graph_is_reported():
+    """SIM 2026-12-10: runtimes sharing ROS domain 0 transitioned each other's nodes."""
+    manager = SystemManager.__new__(SystemManager)
+    events = []
+    steps = []
+    manager._flight_event = lambda name, **fields: events.append((name, fields))
+
+    class _Node:
+        def __init__(self, names):
+            self.names = names
+
+        def get_node_names_and_namespaces(self):
+            return self.names
+
+    class _Progress:
+        def step(self, key, label=None, state=None, detail=None, **_kwargs):
+            steps.append((key, state, detail))
+
+    own = [("system_manager", "/supervision"), ("arming_holds", "/supervision"), ("tf_sim_launch_manager", "/managed_nodes")]
+    manager._node = _Node(own)
+    assert manager._report_foreign_runtimes(_Progress()) == 0
+    assert events == [] and steps == []
+
+    manager._node = _Node(own + [("system_manager", "/supervision"), ("tf_sim_launch_manager", "/managed_nodes")])
+    assert manager._report_foreign_runtimes(_Progress()) == 1
+    assert events[0][0] == "foreign_runtime"
+    assert steps[0][0] == "isolation" and steps[0][1] == "failed" and "ROS_DOMAIN_ID" in steps[0][2]
