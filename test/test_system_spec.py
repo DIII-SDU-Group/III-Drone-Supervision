@@ -687,6 +687,32 @@ def test_the_executor_watches_the_capability_nodes_of_its_profile(monkeypatch):
     assert len(opti_track["parameters"]) == 2
 
 
+def test_the_charger_gripper_runs_the_public_driver_with_iiis_bench_interlock(monkeypatch):
+    # The driver and its simulated board live in src/magnetic-charger-gripper-ros2;
+    # III's bench interlock (Core's awareness, the mission status) is loaded
+    # into each by name, and the profile's parameter file carries the
+    # /payload/charger_gripper/* parameters (the driver declares them plainly).
+    monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
+    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda profile_name: f"/{profile_name}.yaml")
+    expected = {
+        "real": ("magnetic_charger_gripper", "charger_gripper_node.py",
+                 "iii_drone_core.payload.bench_interlock:IIIBenchInterlock"),
+        "sim": ("magnetic_charger_gripper_sim", "sim_charger_gripper_node", "iii_drone_simulation/IIIBenchInterlock"),
+    }
+    for profile_name, (package, executable, interlock) in expected.items():
+        entity = get_system_profile(profile_name).entity_map()["charger_gripper"]
+        launch = entity.launch_factory(profile_name)
+        assert (launch["package"], launch["executable"]) == (package, executable)
+        assert launch["parameters"][0] == f"/{profile_name}.yaml"
+        assert {"bench_interlock": interlock} in launch["parameters"]
+    real = get_system_profile("real").entity_map()["charger_gripper"]
+    # The simulated board names itself; the driver is named by the launch.
+    assert (real.launch_factory("real")["namespace"], real.launch_factory("real")["name"]) == (
+        "/payload/charger_gripper", "charger_gripper")
+    assert real.parameter_nodes == ("/payload/charger_gripper/charger_gripper",)
+    assert get_system_profile("sim").entity_map()["charger_gripper"].parameter_nodes == ()
+
+
 def test_profile_validation_rejects_a_required_entity_on_an_optional_one():
     profile = SystemProfileSpec(
         name="real",
