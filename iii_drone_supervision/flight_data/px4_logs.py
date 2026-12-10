@@ -1356,7 +1356,14 @@ class Px4LogDownloader:
                 self._request.update(changes)
 
     def _finish_request(self, state: str, detail: str, error: str | None = None, *, refused: bool = False,
-                        code: str | None = None) -> None:
+                        code: str | None = None, counted: bool = False) -> None:
+        if not counted:
+            with self._lock:
+                files = list((self._request or {}).get("files") or [])
+            if any(item.get("state") == "pulled" and not item.get("already") for item in files):
+                # Logs were pulled: the counts are fresh before the request
+                # reports its end, for a client that reads them then.
+                self._refresh_summary()
         with self._lock:
             request = self._request
             if request is None or request["state"] not in ("queued", "running"):
@@ -1913,20 +1920,22 @@ class Px4LogDownloader:
             # client that sees it finished (``iii flight-data pull`` ends) may
             # arm at once.
             self._release_lock()
+        # Counted before the request reports its end: a client that sees it
+        # finished reads the pending counts of after the download.
+        self._refresh_summary()
         with self._lock:
             request_files = list((self._request or {}).get("files") or [])
         failed = [item for item in request_files if item.get("state") != "pulled"]
         if failed:
             self._finish_request("failed", f"{len(failed)} of {len(request_files)} PX4 log(s) failed",
                                  "; ".join(f"{item.get('file') or item.get('selector')}: {item.get('error')}"
-                                           for item in failed))
+                                           for item in failed), counted=True)
         else:
             fetched = sum(1 for item in request_files if not item.get("already"))
             detail = f"{fetched} PX4 log(s) pulled"
             if fetched < len(request_files):
                 detail += f", {len(request_files) - fetched} on the host already"
-            self._finish_request("done", detail)
-        self._refresh_summary()
+            self._finish_request("done", detail, counted=True)
         self._set("idle", self._idle_detail())
 
     def _finish_failed_items(self) -> None:

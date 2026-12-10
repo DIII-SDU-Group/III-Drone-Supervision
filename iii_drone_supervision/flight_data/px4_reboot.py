@@ -276,8 +276,11 @@ class Px4Rebooter:
         if overridden:
             fields["overridden"] = list(overridden)
         self._event("px4_reboot", **fields)
+        # The answer is the reboot as started: read after the worker starts,
+        # it could already show a later state.
+        started = self.status()
         self._spawn(self._run)
-        return self.status()
+        return started
 
     def _connected_since(self) -> float | None:
         try:
