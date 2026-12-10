@@ -542,3 +542,20 @@ def test_flight_recorder_executable(tmp_path, monkeypatch):
 
     monkeypatch.setattr(packages, "get_package_prefix", missing)
     assert recorder.flight_recorder_executable({}) is None
+
+
+def test_the_charger_gripper_board_topics_are_recorded_where_the_driver_runs():
+    # Protocol v2: every status frame (sensed current, P&O phase, "defaults in
+    # effect"), the link's counters and the board parameters' state.
+    import re
+
+    from iii_drone_supervision.flight_data.recorder import load_manifest
+
+    for profile in ("real", "sim"):
+        manifest = load_manifest(profile)
+        for topic in ("/payload/charger_gripper/board_status", "/payload/charger_gripper/link_status",
+                      "/payload/charger_gripper/gripper_status", "/diagnostics"):
+            recorded = topic in manifest.topics or manifest.all_topics or (
+                manifest.regex and re.search(manifest.regex, topic))
+            excluded = manifest.exclude_regex and re.search(manifest.exclude_regex, topic)
+            assert recorded and not excluded, (profile, topic)
