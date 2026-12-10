@@ -1,0 +1,16 @@
+# Rosbag recording manifest of the hil profile (docs/flight-data.md). The
+# system daemon records one bag per flight with this topic selection.
+#
+# Every topic, hidden ones included, except image streams: the recorder leaves
+# out the image types (sensor_msgs/msg/Image, sensor_msgs/msg/CompressedImage)
+# and exclude_regex the transport topics (user decision 2026-11-24: images
+# are too large).
+all_topics: true
+include_hidden_topics: true
+exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$"
+
+# Must flow and be recorded before the aircraft may arm on real and
+# opti_track (the pre-arm recording gate; elsewhere only reported).
+required_topics:
+  /fmu/out/vehicle_local_position: px4_msgs/msg/VehicleLocalPosition
+  /mission/status: iii_drone_interfaces/msg/MissionModeStatus

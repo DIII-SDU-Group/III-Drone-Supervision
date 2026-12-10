@@ -16,7 +16,13 @@
 
   <exec_depend>iii_drone_core</exec_depend>
   <exec_depend>iii_drone_mission</exec_depend>
+  <exec_depend>iii_drone_contracts</exec_depend>
   <exec_depend condition="$III_SYSTEM_PROFILE == 'sim'">iii_drone_simulation</exec_depend>
+  <!-- Live visualization (iii viz start): the forwarding bridge. -->
+  <exec_depend>domain_bridge</exec_depend>
+  <exec_depend>rosidl_runtime_py</exec_depend>
+  <!-- A boot service's own status (StatusTopicSpec: the pose relay's health). -->
+  <exec_depend>diagnostic_msgs</exec_depend>
   <test_depend>python3-pytest</test_depend>
 
   <export>

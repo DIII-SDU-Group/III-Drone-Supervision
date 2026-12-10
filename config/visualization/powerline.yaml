@@ -1,0 +1,49 @@
+# Visualization profile `powerline` (docs/live-visualization.md): the
+# power-line map, the stored overview, the selected target line and the
+# gripper, for approach, landing and charging tests.
+#
+# There is no separate "selected line" topic: the target line is the
+# maneuver controller's target (iii_drone_interfaces/Target, target_id) and its
+# target_pose, published while the target is a cable.
+description: Power-line map, stored overview, target line and gripper state, TF.
+rviz: rviz/powerline.rviz
+topics:
+  - name: /tf
+    type: tf2_msgs/msg/TFMessage
+    qos: {reliability: reliable, durability: volatile, depth: 100}
+  - name: /tf_static
+    type: tf2_msgs/msg/TFMessage
+    qos: {reliability: reliable, durability: transient_local, depth: 10}
+  - name: /perception/pl_mapper/points_est
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 10
+  - name: /perception/pl_mapper/powerline
+    type: iii_drone_interfaces/msg/Powerline
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 5
+  # Stored overview (1 Hz while one is stored).
+  - name: /mission/powerline_overview_provider/stored_powerline_points
+    type: sensor_msgs/msg/PointCloud2
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 1
+  - name: /mission/powerline_overview_provider/stored_powerline_pose
+    type: geometry_msgs/msg/PoseStamped
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+  - name: /mission/powerline_overview_provider/overview_status
+    type: iii_drone_interfaces/msg/PowerlineOverviewStatus
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+  # Target line (10 Hz while the target is a cable).
+  - name: /control/maneuver_controller/target
+    type: iii_drone_interfaces/msg/Target
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 5
+  - name: /control/maneuver_controller/target_pose
+    type: geometry_msgs/msg/PoseStamped
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 5
+  # Gripper (best effort, one per serial status frame).
+  - name: /payload/charger_gripper/gripper_status
+    type: iii_drone_interfaces/msg/GripperStatus
+    qos: {reliability: best_effort, durability: volatile, depth: 1}
+    max_rate_hz: 5
