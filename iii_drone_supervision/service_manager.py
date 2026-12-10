@@ -988,6 +988,10 @@ class ServiceProcess:
             command = self._command
             current_log_path = self._log_path
             last_returncode = self._last_returncode
+            if last_returncode is None and process is not None and not alive:
+                # poll() above reaped the exit before the watcher thread
+                # recorded it: the process has its return code already.
+                last_returncode = process.returncode
             started_at = self._started_at
             stop_requested = self._stop_requested
             next_restart_in = self._next_restart_in
