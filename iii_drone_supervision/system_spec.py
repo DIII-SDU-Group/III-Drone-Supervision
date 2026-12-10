@@ -222,6 +222,17 @@ class SystemProfileSpec:
             entries.append(f"{entity.capability}={namespace}/{managed.node_name}")
         return tuple(sorted(entries))
 
+    def capability_supervision_entities(self) -> tuple[str, ...]:
+        """``capability=entity`` for the same entities: the subsystem_id under
+        which /supervision/system_health reports each. The executor refuses a
+        capability as soon as the health says one of them is down, before its
+        lifecycle node stops answering ACTIVE."""
+        return tuple(sorted(
+            f"{entity.capability}={entity.entity_id}"
+            for entity in self.managed_entities()
+            if entity.capability is not None
+        ))
+
     def entity_map(self) -> dict[str, SystemEntitySpec]:
         return {entity.entity_id: entity for entity in self.entities}
 
@@ -493,10 +504,16 @@ def _managed_wrapper_entity(
 
 def _mission_executor_parameters(profile_name: str) -> dict:
     """The executor's capability watch list, from the profile's entities."""
-    nodes = get_system_profile(profile_name).capability_lifecycle_nodes()
+    profile = get_system_profile(profile_name)
+    nodes = profile.capability_lifecycle_nodes()
     # An empty list has no ROS parameter type; without the parameter the
     # executor watches nothing and refuses no mission for capabilities.
-    return {"capability_lifecycle_nodes": list(nodes)} if nodes else {}
+    if not nodes:
+        return {}
+    return {
+        "capability_lifecycle_nodes": list(nodes),
+        "capability_supervision_entities": list(profile.capability_supervision_entities()),
+    }
 
 
 def configuration_server_environment(profile_name: str) -> dict[str, str]:
