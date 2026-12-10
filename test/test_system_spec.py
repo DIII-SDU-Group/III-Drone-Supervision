@@ -673,6 +673,18 @@ def test_the_executor_watches_the_capability_nodes_of_its_profile(monkeypatch):
     real = get_system_profile("real")
     parameters = real.entity_map()["mission_executor"].launch_factory("real")["parameters"]
     assert parameters[2] == {
+        # The subsystem_ids of /supervision/system_health: a recovery that gave
+        # up refuses the capability at once (SIM 2026-12-10).
+        "capability_supervision_entities": [
+            "overview=powerline_overview_provider",
+            "overview=pylon_overview_provider",
+            "payload=charger_gripper",
+            "perception=cable_camera",
+            "perception=hough_transformer",
+            "perception=mmwave",
+            "perception=pl_dir_computer",
+            "perception=pl_mapper",
+        ],
         "capability_lifecycle_nodes": [
             "overview=/mission/powerline_overview_provider/powerline_overview_provider",
             "overview=/mission/pylon_overview_provider/pylon_overview_provider",
@@ -686,6 +698,9 @@ def test_the_executor_watches_the_capability_nodes_of_its_profile(monkeypatch):
     }
     hil = get_system_profile("hil").entity_map()["mission_executor"].launch_factory("hil")["parameters"]
     assert not any(entry.startswith("payload=") for entry in hil[2]["capability_lifecycle_nodes"])
+    assert not any(entry.startswith("payload=") for entry in hil[2]["capability_supervision_entities"])
+    sim = get_system_profile("sim").entity_map()["mission_executor"].launch_factory("sim")["parameters"]
+    assert "perception=sim_assets" in sim[2]["capability_supervision_entities"]
     # No capability entity runs in the lab: no watch list, no refusals.
     opti_track = get_system_profile("opti_track").entity_map()["mission_executor"].launch_factory("opti_track")
     assert len(opti_track["parameters"]) == 2
