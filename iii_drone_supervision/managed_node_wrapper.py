@@ -597,6 +597,16 @@ def main() -> None:
         managed_node_wrapper.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+    except BaseException:
+        # Any other end (an exception in a callback): the wrapped process runs
+        # in a session of its own and outlived this wrapper (SIM 2026-12-10:
+        # two tf_sim launches, two /clock bridges). End it, then fail.
+        _LOGGER.error("The wrapper is ending on an exception; stopping its managed process.")
+        try:
+            managed_node_wrapper.cleanup()
+        except Exception:  # silent: the exception below is the failure reported
+            pass
+        raise
 
     _LOGGER.debug("Finished shutting down.")
     

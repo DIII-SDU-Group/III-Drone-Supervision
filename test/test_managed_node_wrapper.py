@@ -528,3 +528,37 @@ def test_a_transition_not_valid_in_the_current_state_is_refused_not_fatal():
     wrapper = ManagedNodeWrapper.__new__(ManagedNodeWrapper)
     wrapper._state_machine = _Machine()
     assert wrapper._LifecycleNodeMixin__change_state(1) == TransitionCallbackReturn.FAILURE
+
+
+def test_a_wrapper_ending_on_an_exception_stops_its_managed_process(monkeypatch):
+    """SIM 2026-12-10: a wrapper ended on an exception and its wrapped launch
+    (a session of its own) kept running next to the respawned one's."""
+    import pytest
+    from iii_drone_supervision import managed_node_wrapper as module
+
+    cleaned = []
+
+    class _Wrapper:
+        def __init__(self, _configuration):
+            pass
+
+        def cleanup(self):
+            cleaned.append(True)
+            return True
+
+        def destroy_node(self):
+            pass
+
+    def spin(_node):
+        raise RuntimeError("Transition is not registered")
+
+    monkeypatch.setattr(module.sys, "argv", ["managed_node_wrapper", "config.yaml"])
+    monkeypatch.setattr(module.rclpy, "init", lambda **_kwargs: None)
+    monkeypatch.setattr(module.rclpy, "spin", spin)
+    monkeypatch.setattr(module, "ProcessManagementConfiguration", lambda _path: type("C", (), {"node_name": "tf"})())
+    monkeypatch.setattr(module, "_start_debug_listener", lambda _name: None)
+    monkeypatch.setattr(module, "ManagedNodeWrapper", _Wrapper)
+
+    with pytest.raises(RuntimeError):
+        module.main()
+    assert cleaned == [True]
