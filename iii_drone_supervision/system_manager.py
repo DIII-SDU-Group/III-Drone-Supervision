@@ -842,6 +842,22 @@ class SystemManager:
             return f"its lifecycle services did not answer within {RECOVERY_LIFECYCLE_WAIT_S:.0f} s"
         self._declare_node_steps([entity_id])
         assert self._supervisor is not None
+        # Act on the node's state now, not on the observation that scheduled
+        # the attempt: SIM 2026-12-10, a get_state answer "unconfigured" for
+        # an ACTIVE maneuver_controller made attempts send configure to ACTIVE
+        # nodes, and an rclpy wrapper ended on the refused transition, a
+        # cascade through the whole graph.
+        refresh = getattr(self._supervisor, "refresh_node_state", None)
+        current = refresh(entity_id) if callable(refresh) else None
+        if getattr(current, "id", None) == State.PRIMARY_STATE_ACTIVE:
+            health = (getattr(self, "_process_health", None) or {}).get(entity_id)
+            if health is None or health.get("ok"):
+                with self._lock:
+                    state = self._entity_states.get(entity_id)
+                    alive_now = bool(state and state.alive)
+                if alive_now:
+                    progress.step("verify", "Verify the node", "done", "ACTIVE when read again; nothing to do")
+                    return None
         activation_started = time.time()
         # Its dependents kept running while it was down; bringing them down
         # for its bringup (as at boot) left them down: a crashed perception
