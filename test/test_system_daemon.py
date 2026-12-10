@@ -265,3 +265,52 @@ def test_the_status_carries_the_arming_authority():
     assert status["result"]["arming"]["detail"] == "registered with PX4"
     status = asyncio.run(_handle_request(_FakeManager(), {"command": "status"}))
     assert status["result"]["arming"]["client_running"] is False
+
+
+
+def _run_slow_start(progressing: bool, *, run_s: float = 1.5, stall_s: float = 0.5):
+    import time as _time
+    from iii_drone_supervision.system_daemon import _DaemonRuntime
+
+    runtime_box = {}
+
+    class Manager(_FakeManager):
+        def start(self, **kwargs):
+            deadline = _time.monotonic() + run_s
+            tick = 0
+            while _time.monotonic() < deadline:
+                _time.sleep(0.1)
+                if progressing:
+                    tick += 1
+                    runtime_box["runtime"].progress.queue({"command": "status", "operation_id": f"tick-{tick}"})
+            return kwargs
+
+    runtime = _DaemonRuntime(Manager(), arming_holds=_FakeHolds())
+    runtime_box["runtime"] = runtime
+
+    async def run():
+        task = asyncio.create_task(runtime.run())
+        response = await asyncio.to_thread(
+            runtime.dispatch,
+            {"command": "start", "activate": True, "select_nodes": [], "include_dependencies": True,
+             "daemon_timeout_sec": stall_s},
+        )
+        # Let a stalled command finish before the loop stops.
+        await asyncio.sleep(run_s)
+        runtime.stop()
+        await task
+        return response
+
+    return asyncio.run(run())
+
+
+def test_a_lifecycle_command_longer_than_its_timeout_succeeds_while_it_makes_progress():
+    # Workstation 2026-12-10: a boot of 254 s was reported failed at 240 s.
+    response = _run_slow_start(True)
+    assert response["ok"], response
+
+
+def test_a_lifecycle_command_that_makes_no_progress_times_out_on_the_stall():
+    response = _run_slow_start(False)
+    assert not response["ok"]
+    assert "made no progress for" in response["error"]

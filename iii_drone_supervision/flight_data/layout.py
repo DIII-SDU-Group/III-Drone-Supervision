@@ -23,7 +23,16 @@ API:
 - ``FlightSpan``: ``id, path, started_at, ended_at, flown`` (plus
   ``end_reason``, ``cut_off``) of one flight.
 - ``list_flights(profile_root) -> list[FlightSpan]`` sorted by start; reads
-  each ``flight.yaml`` only.
+  each ``flight.yaml`` only, and only when it changed since the last read (a
+  span is cached by the file's size and modification time): status readers
+  list the flights every second, and parsing every record each time kept the
+  daemon busy and slowed its boot by minutes on a long history.
+- ``load_yaml(text)``, ``dump_yaml(data, **options)``: PyYAML's safe loader
+  and dumper, libyaml's when present (about ten times faster).
+- ``FLIGHT_HEAD_KEYS``: flight.yaml's leading keys, in the order a record
+  writes them; ``read_flight_head(path)`` parses only those (a span and the
+  rosbag summary need nothing after them; the software and parameters
+  sections behind them can be large), else the whole file.
 - ``find_flight(profile_root, flight_id) -> Path | None``.
 - ``unknown_px4_dir(profile_root) -> Path``.
 - ``px4_only_dir(profile_root) -> Path``: ``<profile>/px4-only``, the PX4 logs
@@ -40,6 +49,8 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+from threading import Lock
+from typing import Any
 
 import yaml
 
@@ -234,18 +245,84 @@ def flight_folders(profile_root: Path) -> list[Path]:
     return sorted(folders, key=lambda folder: _flight_order(folder.name))
 
 
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_SAFE_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def load_yaml(text: str) -> Any:
+    return yaml.load(text, Loader=_SAFE_LOADER)
+
+
+def dump_yaml(data: Any, **options: Any) -> str:
+    return yaml.dump(data, Dumper=_SAFE_DUMPER, **options)
+
+
+FLIGHT_HEAD_KEYS = (
+    "id", "profile", "host", "source", "started_at", "start_reason", "ended_at",
+    "end_reason", "cut_off", "previous", "next", "flown", "takeoffs",
+    "airborne_seconds", "missions", "custom_operations", "px4_logs", "rosbag",
+)
+_TOP_LEVEL_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
+
+
+def read_flight_head(path: Path) -> dict:
+    """flight.yaml's ``FLIGHT_HEAD_KEYS`` (see the module doc); {} when missing/broken."""
+    try:
+        text = (Path(path) / FLIGHT_FILE).read_text(encoding="utf-8")
+    except OSError:  # silent: absent or unreadable; the span reads it as empty
+        return {}
+    lines = text.splitlines(keepends=True)
+    end = len(lines)
+    for index, line in enumerate(lines):
+        match = _TOP_LEVEL_KEY.match(line)
+        if match and match.group(1) not in FLIGHT_HEAD_KEYS:
+            end = index
+            break
+    try:
+        data = load_yaml("".join(lines[:end]))
+    except yaml.YAMLError:
+        data = None
+    if not isinstance(data, dict) or "started_at" not in data:
+        # Not written in the record's order: read it whole.
+        return read_flight_yaml(path)
+    return data
+
+
 def read_flight_yaml(path: Path) -> dict:
     """A flight folder's ``flight.yaml`` as a dict ({} when missing/broken)."""
     try:
-        data = yaml.safe_load((Path(path) / FLIGHT_FILE).read_text(encoding="utf-8"))
+        data = load_yaml((Path(path) / FLIGHT_FILE).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):  # silent: absent or unreadable; the fallback stands in
         return {}
     return data if isinstance(data, dict) else {}
 
 
+# flight_span by folder: (flight.yaml's (inode, size, mtime_ns), span).
+_SPANS: dict[Path, tuple[tuple[int, int, int], "FlightSpan"]] = {}
+_SPANS_LOCK = Lock()
+
+
 def flight_span(path: Path) -> FlightSpan:
     path = Path(path)
-    data = read_flight_yaml(path)
+    try:
+        stat = (path / FLIGHT_FILE).stat()
+        key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None:
+        with _SPANS_LOCK:
+            cached = _SPANS.get(path)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    span = _read_flight_span(path)
+    if key is not None:
+        with _SPANS_LOCK:
+            _SPANS[path] = (key, span)
+    return span
+
+
+def _read_flight_span(path: Path) -> FlightSpan:
+    data = read_flight_head(path)
     started = parse_iso8601(data.get("started_at")) or flight_id_start(path.name)
     flown = data.get("flown")
     return FlightSpan(

@@ -565,6 +565,13 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             )
         elif command == "runtime_status":
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
+            if response["result"].get("booted"):
+                # The tmux layout of the booted system: a client that missed the
+                # boot's answer (a timeout) opens it from here (iii system attach).
+                try:
+                    response["result"]["tmux"] = self.server.manager.tmux_session_spec()  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001  # silent: the layout never fails the status
+                    pass
             if autoboot is not None:
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
             response["result"]["software"] = _software_status(self.server.flight_data)  # type: ignore[attr-defined]
@@ -677,13 +684,39 @@ class _DaemonRuntime:
             request.get("daemon_timeout_sec")
             or os.environ.get("III_SYSTEM_DAEMON_REQUEST_TIMEOUT_SEC", "300")
         )
-        if not queued.done.wait(timeout=timeout_sec):
+        if request.get("command") in LIFECYCLE_COMMANDS:
+            # A lifecycle operation is answered when it ends, however long it
+            # takes while it makes progress (its steps report at least every
+            # few seconds); the timeout bounds a stall, not the operation: a
+            # boot that took 254 s was reported failed at 240 s although it
+            # succeeded.
+            stalled = self._wait_while_progressing(queued, timeout_sec)
+            if stalled is not None:
+                return {
+                    "ok": False,
+                    "error": f"System daemon command '{request.get('command')}' made no progress for "
+                             f"{stalled:.1f}s (operation {request.get('operation_id')})",
+                }
+        elif not queued.done.wait(timeout=timeout_sec):
             return {
                 "ok": False,
                 "error": f"Timed out waiting for system daemon command '{request.get('command')}' after {timeout_sec:.1f}s",
             }
         assert queued.response is not None
         return queued.response
+
+    def _wait_while_progressing(self, queued: "_QueuedRequest", stall_sec: float) -> float | None:
+        """Wait for ``queued``; the seconds without progress when it stalled, else None."""
+        last_seq = self.progress.seq
+        last_change = time.monotonic()
+        while not queued.done.wait(timeout=min(1.0, max(0.05, stall_sec / 4))):
+            seq = self.progress.seq
+            now = time.monotonic()
+            if seq != last_seq:
+                last_seq, last_change = seq, now
+            elif now - last_change >= stall_sec:
+                return now - last_change
+        return None
 
     async def run(self) -> None:
         while not self._stopped.is_set():

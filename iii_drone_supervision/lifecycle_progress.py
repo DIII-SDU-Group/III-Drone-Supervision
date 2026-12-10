@@ -244,6 +244,12 @@ class LifecycleProgress:
             self._emit(operation, "operation")
         return Reporter(self, operation_id)
 
+    @property
+    def seq(self) -> int:
+        """The last event's number: it moves whenever any operation makes progress."""
+        with self._cond:
+            return self._seq
+
     def operation_ids(self) -> list[str]:
         with self._cond:
             return list(self._operations)

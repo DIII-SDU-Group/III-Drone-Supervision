@@ -738,13 +738,24 @@ class FlightDataController:
         the bag was still being written (the size at the cut, before ros2
         bag's last flush).
         """
+        if self._record is not None and self._record.path == Path(path):
+            return
+        directories = [bag.name for bag in bag_directories(path)]
+        size = bags_size(path)
+
+        def summarized(rosbag: dict) -> bool:
+            return ("directory" not in rosbag and rosbag.get("directories") == directories
+                    and rosbag.get("size_bytes") == size)
+
+        # Every daemon start checks every flight: read only the head of a
+        # record that needs nothing (most of them).
+        if summarized(dict(layout.read_flight_head(path).get("rosbag") or {})):
+            return
         record = self._record_by_path(path)
         if record is None or record is self._record:
             return
         rosbag = dict(record.data.get("rosbag") or {})
-        directories = [bag.name for bag in bag_directories(path)]
-        size = bags_size(path)
-        if "directory" not in rosbag and rosbag.get("directories") == directories and rosbag.get("size_bytes") == size:
+        if summarized(rosbag):
             return
         record.set_rosbag(directories=directories, size_bytes=size)
 

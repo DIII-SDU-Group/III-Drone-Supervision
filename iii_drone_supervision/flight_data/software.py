@@ -80,6 +80,30 @@ def _summary(version: dict | None) -> str:
     return summary(version)
 
 
+def _compact(record: dict[str, Any]) -> dict[str, Any]:
+    """At most RECORDED_DIRTY_PATHS dirty paths per version (and their count)."""
+    try:
+        from iii_drone_contracts.software_version import compact_version
+    except ImportError:  # pragma: no cover  # silent: contracts are installed beside us; uncompacted then
+        return record
+    if isinstance(record.get("version"), dict):
+        record["version"] = compact_version(record["version"])
+    deployment = record.get("deployment")
+    if isinstance(deployment, dict) and isinstance(deployment.get("version"), dict):
+        record["deployment"] = {**deployment, "version": compact_version(deployment["version"])}
+    components = record.get("components")
+    if isinstance(components, dict):
+        record["components"] = {
+            path: (compact_version(component) if isinstance(component, dict) and "dirty_paths" in component
+                   else component)
+            for path, component in components.items()
+        }
+    build = record.get("build")
+    if isinstance(build, dict) and isinstance(build.get("version"), dict):
+        record["build"] = {**build, "version": compact_version(build["version"])}
+    return record
+
+
 def software_version(
     workspace: Path | None = None,
     *,
@@ -126,4 +150,4 @@ def software_version(
     packages = installed_packages(root / "install") if (root / "install").is_dir() else {}
     if packages:
         record["packages"] = packages
-    return record
+    return _compact(record)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -296,9 +298,33 @@ def resolve_runtime_dir() -> Path:
     return Path.home() / ".cache" / "iii_drone" / "runtime"
 
 
+# Within one boot preparation (ros_params_file_memo) every node of a profile
+# gets the same parameter file: the configuration is reconciled once, not
+# once per node (about 0.8 s each, 7 s of a boot's preparation).
+_PARAMS_FILE_MEMO: dict[str, str] | None = None
+
+
+@contextmanager
+def ros_params_file_memo():
+    """Resolve each profile's parameter file at most once inside this block."""
+    global _PARAMS_FILE_MEMO
+    previous = _PARAMS_FILE_MEMO
+    _PARAMS_FILE_MEMO = {}
+    try:
+        yield
+    finally:
+        _PARAMS_FILE_MEMO = previous
+
+
 def resolve_ros_params_file(profile_name: str) -> str:
+    memo = _PARAMS_FILE_MEMO
+    if memo is not None and profile_name in memo:
+        return memo[profile_name]
     seed_runtime_configuration(profile_name)
-    return str(resolve_active_parameter_file(profile_name))
+    path = str(resolve_active_parameter_file(profile_name))
+    if memo is not None:
+        memo[profile_name] = path
+    return path
 
 
 def resolve_node_management_config(filename: str) -> str:

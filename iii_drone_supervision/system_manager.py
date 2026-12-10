@@ -46,9 +46,13 @@ from .system_spec import (
     get_system_profile,
     resolve_ros_params_file,
     resolve_runtime_dir,
+    ros_params_file_memo,
 )
 from .tmux_spec import get_tmux_session_spec
 from .log_setup import get_logger
+
+# A step that runs longer than this reports that it still runs (the progress stream).
+STEP_HEARTBEAT_S = 5.0
 
 try:
     from iii_drone_interfaces.msg import SubsystemHealthStatus, SystemHealthStatus
@@ -1121,7 +1125,7 @@ class SystemManager:
         # The flight opens before anything is launched, so every node's
         # output lands in it.
         progress.step("flight", "Open the flight record", "running")
-        await asyncio.to_thread(self._flight_call, "on_boot", profile.name)
+        await self._in_thread_reporting("flight", self._flight_call, "on_boot", profile.name)
         flight = self._flight_call("open_flight")
         progress.step("flight", None, "done", f"flight {flight[0]}" if flight else "no flight data in this daemon")
         # Everything that can fail comes before the launch runs, so a failed
@@ -1137,8 +1141,8 @@ class SystemManager:
         progress.step("prepare", "Prepare the launch graph and the supervisor", "running")
         supervisor = None
         try:
-            launch_description, supervisor = await asyncio.to_thread(
-                self._prepare_boot, profile.name, generation
+            launch_description, supervisor = await self._in_thread_reporting(
+                "prepare", self._prepare_boot, profile.name, generation
             )
             launch_service = LaunchService()
             launch_service.include_launch_description(launch_description)
@@ -1175,10 +1179,27 @@ class SystemManager:
             **self._log_location(),
         })
 
+    async def _in_thread_reporting(self, step_key: str, function, *args):
+        """Run ``function`` in a worker thread; a step still running says so every few seconds.
+
+        The progress stream (and a client following it) sees a long step move
+        (``running for 12 s``) instead of a silent daemon.
+        """
+        progress = self._progress
+        task = asyncio.ensure_future(asyncio.to_thread(function, *args))
+        started = time.monotonic()
+        while True:
+            done, _pending = await asyncio.wait({task}, timeout=STEP_HEARTBEAT_S)
+            if done:
+                return task.result()
+            progress.step(step_key, None, "running", f"running for {time.monotonic() - started:.0f} s",
+                          only_if=("running",))
+
     def _prepare_boot(self, profile_name: str, generation: int):
         """The launch graph, the services and the supervisor of a boot (a worker thread)."""
-        launch_description = self._build_launch_description(profile_name, generation)
-        self._build_services(profile_name)
+        with ros_params_file_memo():
+            launch_description = self._build_launch_description(profile_name, generation)
+            self._build_services(profile_name)
         supervisor = Supervisor(
             get_system_profile(profile_name).build_supervision_config(),
             monitor_node_states=False,
@@ -2316,7 +2337,7 @@ class SystemManager:
                 state.pid = None
         if end_flight:
             progress.step("flight", "Close the flight record", "running")
-            await asyncio.to_thread(self._flight_call, "on_shutdown")
+            await self._in_thread_reporting("flight", self._flight_call, "on_shutdown")
             progress.step("flight", None, "done")
         result = {
             "success": bool(process_cleanup["success"]) and not sweep_result["survivors"],

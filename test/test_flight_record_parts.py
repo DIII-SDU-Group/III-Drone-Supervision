@@ -325,3 +325,63 @@ def _has(package: str) -> bool:
         return True
     except ImportError:
         return False
+
+
+
+def _big_dirty_version(count: int = 9242) -> dict:
+    return {
+        "schema": "iii.workspace-version/v1",
+        "available": True,
+        "commit": "a" * 40,
+        "describe": "III-v2.2-1-gaaaaaaa-dirty",
+        "dirty": True,
+        "dirty_paths": [f"cc_ws/file_{index:05d}" for index in range(count)],
+        "diff_sha256": "28581bef05cc9410",
+    }
+
+
+def test_software_lists_a_bounded_number_of_dirty_paths_with_their_count(tmp_path):
+    # Workstation 2026-12-10: 9242 untracked files made every flight.yaml a
+    # megabyte, rewritten at every record update; boots took minutes.
+    (tmp_path / ".git").mkdir()
+    record = software.software_version(tmp_path, git_version=lambda root: _big_dirty_version())
+    version = record["version"]
+    assert len(version["dirty_paths"]) == 50
+    assert version["dirty_path_count"] == 9242 and version["dirty_paths_truncated"] is True
+    assert "9242 dirty paths" in record["summary"]
+
+
+def _write_flight(folder: Path, started: str, *, ended: str | None, software_size: int) -> None:
+    folder.mkdir(parents=True)
+    data = {"id": folder.name, "profile": "sim", "started_at": started}
+    if ended:
+        data.update(ended_at=ended, end_reason="shutdown")
+    data["rosbag"] = {"directories": [], "size_bytes": 0}
+    data["software"] = {"version": {"dirty_paths": [f"p{index}" for index in range(software_size)]}}
+    (folder / layout.FLIGHT_FILE).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def test_flight_spans_read_only_the_head_and_are_parsed_once_until_the_file_changes(tmp_path, monkeypatch):
+    root = tmp_path / "sim"
+    first = root / "2026-12-10" / "2026-12-10_07-03-56Z"
+    second = root / "2026-12-10" / "2026-12-10_07-08-56Z"
+    _write_flight(first, "2026-12-10T07:03:56Z", ended="2026-12-10T07:08:56Z", software_size=20000)
+    _write_flight(second, "2026-12-10T07:08:56Z", ended=None, software_size=20000)
+
+    loaded = []
+    original = layout.load_yaml
+    monkeypatch.setattr(layout, "load_yaml", lambda text: loaded.append(len(text)) or original(text))
+    spans = layout.list_flights(root)
+    assert [span.id for span in spans] == [first.name, second.name]
+    assert not spans[0].open and spans[1].open
+    # Only each head was parsed, never the large software section.
+    assert len(loaded) == 2 and max(loaded) < 2000
+    layout.list_flights(root)
+    assert len(loaded) == 2  # cached: nothing changed
+    record = FlightRecord.attach(second)
+    record.close("shutdown", datetime(2026, 12, 10, 7, 20, tzinfo=timezone.utc))
+    before = len(loaded)
+    spans = layout.list_flights(root)
+    assert not spans[1].open and len(loaded) == before + 1  # only the changed one is read again
+    head = layout.read_flight_head(second)
+    assert "software" not in head and head["end_reason"] == "shutdown"

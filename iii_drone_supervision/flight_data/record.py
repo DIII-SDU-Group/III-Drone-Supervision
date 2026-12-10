@@ -70,11 +70,7 @@ CUT_OFF_REASON = "power_loss_or_crash"
 PX4_LOG_STATES = ("on_px4", "downloading", "pulled", "missing")
 
 # flight.yaml key order (docs/flight-data.md).
-_KEY_ORDER = (
-    "id", "profile", "host", "source", "started_at", "start_reason", "ended_at",
-    "end_reason", "cut_off", "previous", "next", "flown", "takeoffs",
-    "airborne_seconds", "missions", "custom_operations", "px4_logs", "rosbag",
-)
+_KEY_ORDER = layout.FLIGHT_HEAD_KEYS
 
 
 def event_time(now: datetime) -> str:
@@ -241,7 +237,7 @@ class FlightRecord:
     def _write(self) -> None:
         layout.write_atomically(
             self._path / layout.FLIGHT_FILE,
-            yaml.safe_dump(self._ordered(), sort_keys=False, default_flow_style=None, width=1000),
+            layout.dump_yaml(self._ordered(), sort_keys=False, default_flow_style=None, width=1000),
         )
 
     def event(self, name: str, *, at: datetime | None = None, **fields: Any) -> dict:
