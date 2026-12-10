@@ -12,7 +12,7 @@ import signal
 import uuid
 
 from launch import LaunchDescription, LaunchService
-from launch.actions import GroupAction, SetEnvironmentVariable
+from launch.actions import GroupAction
 from launch.event_handlers import OnProcessExit, OnProcessIO, OnProcessStart
 from launch.actions import RegisterEventHandler
 import rclpy
@@ -385,22 +385,23 @@ class SystemManager:
                 namespace = "/" + managed_node.node_namespace.strip("/")
                 node_entities[f"{namespace.rstrip('/')}/{managed_node.node_name}"] = entity.entity_id
 
-            target_action = entity.launch_factory(profile_name)
+            # The entity's process environment, added to a copy of the
+            # daemon's: SetEnvironmentVariable would set the daemon's own
+            # os.environ while the launch runs, and a process the daemon
+            # starts meanwhile (the flight recorder) would inherit it.
+            environment = {
+                "III_SYSTEM_PROFILE": profile_name,
+                "III_SYSTEM_PARAMETER_FILE": active_parameter_file,
+                # Each line reaches the flight's log at once (a pipe is
+                # block buffered); C/C++ output: stdbuf (system_spec).
+                "PYTHONUNBUFFERED": "1",
+                # Every process of the entity, the wrapped one included: the
+                # post-shutdown sweep finds what nothing tracks any more.
+                **process_sweep.supervised_environment(runtime_token, entity.entity_id),
+            }
+            target_action = entity.launch_factory(profile_name, environment=environment)
             launch_actions[entity.entity_id] = target_action
-            action = GroupAction(
-                [
-                    SetEnvironmentVariable("III_SYSTEM_PROFILE", profile_name),
-                    SetEnvironmentVariable("III_SYSTEM_PARAMETER_FILE", active_parameter_file),
-                    # Each line reaches the flight's log at once (a pipe is
-                    # block buffered); C/C++ output: stdbuf (system_spec).
-                    SetEnvironmentVariable("PYTHONUNBUFFERED", "1"),
-                    # Every process of the entity, the wrapped one included:
-                    # the post-shutdown sweep finds what nothing tracks any more.
-                    SetEnvironmentVariable(process_sweep.RUNTIME_ENV, runtime_token),
-                    SetEnvironmentVariable(process_sweep.ENTITY_ENV, entity.entity_id),
-                    target_action,
-                ]
-            )
+            action = GroupAction([target_action])
             entities.append(action)
             entities.append(
                 RegisterEventHandler(

@@ -55,7 +55,7 @@ class _FlightData:
 def test_launch_description_propagates_selected_profile_to_children(tmp_path, monkeypatch):
     entity = SimpleNamespace(
         entity_id="configuration_server",
-        launch_factory=lambda _profile_name: ExecuteProcess(cmd=["true"]),
+        launch_factory=lambda _profile_name, environment=None: ExecuteProcess(cmd=["true"], additional_env=environment),
     )
     profile = SimpleNamespace(entities=(entity,), entity_map=lambda: {"configuration_server": entity}, service_map=dict)
     manager = SystemManager.__new__(SystemManager)
@@ -70,11 +70,13 @@ def test_launch_description_propagates_selected_profile_to_children(tmp_path, mo
     description = manager._build_launch_description("hil", generation=1)
     group = next(action for action in description.entities if isinstance(action, GroupAction))
     context = LaunchContext()
+    process = next(action for action in group.get_sub_entities() if isinstance(action, ExecuteProcess))
     environment = {
-        perform_substitutions(context, action.name): perform_substitutions(context, action.value)
-        for action in group.get_sub_entities()
-        if isinstance(action, SetEnvironmentVariable)
+        perform_substitutions(context, name): perform_substitutions(context, value)
+        for name, value in process.process_description.additional_env
     }
+    # Only the process gets them, never the daemon (no SetEnvironmentVariable).
+    assert not any(isinstance(action, SetEnvironmentVariable) for action in group.get_sub_entities())
 
     assert environment["III_SYSTEM_PROFILE"] == "hil"
     # The process marker of the post-shutdown sweep (process_sweep).
@@ -1543,3 +1545,70 @@ def test_another_runtime_in_the_ros_graph_is_reported():
     assert manager._report_foreign_runtimes(_Progress()) == 1
     assert events[0][0] == "foreign_runtime"
     assert steps[0][0] == "isolation" and steps[0][1] == "failed" and "ROS_DOMAIN_ID" in steps[0][2]
+
+
+def test_a_process_the_daemon_starts_during_a_launch_is_never_marked(tmp_path, monkeypatch):
+    """The marker and the entity variables reach the launched process only; the
+    daemon's os.environ never carries them, so a process the daemon starts
+    meanwhile (the flight recorder) is never swept at a shutdown."""
+    import os
+    import threading
+    import time
+    from pathlib import Path
+    from launch import LaunchService
+    from iii_drone_supervision import process_sweep
+
+    entity = SimpleNamespace(
+        entity_id="tf",
+        launch_factory=lambda _profile_name, environment=None: ExecuteProcess(
+            cmd=["sleep", "30"], additional_env=environment),
+    )
+    profile = SimpleNamespace(entities=(entity,), entity_map=lambda: {"tf": entity}, service_map=dict)
+    manager = SystemManager.__new__(SystemManager)
+    started = []
+    manager._make_process_started_callback = lambda *_args: lambda event, _context: started.append(event.pid)
+    manager._make_process_io_callback = lambda *_args: lambda *_callback_args: None
+    manager._make_process_exited_callback = lambda *_args: lambda *_callback_args: None
+    manager._flight_data = _FlightData(tmp_path / "flight" / "logs")
+    monkeypatch.setattr(system_manager_module, "get_system_profile", lambda _name: profile)
+    monkeypatch.setattr(system_manager_module, "resolve_ros_params_file", lambda _name: "/tmp/sim.yaml")
+    description = manager._build_launch_description("sim", generation=1)
+
+    launch_service = LaunchService(noninteractive=True)
+    launch_service.include_launch_description(description)
+    marked_names = (process_sweep.RUNTIME_ENV, process_sweep.ENTITY_ENV, "III_SYSTEM_PROFILE")
+    for name in marked_names:
+        monkeypatch.delenv(name, raising=False)
+    daemon_marked = []
+    recorders = []
+    outcome = {}
+
+    def recorder_path():
+        # What the daemon starts while the launch runs: os.environ, inherited.
+        deadline = time.monotonic() + 30.0
+        while not started and time.monotonic() < deadline:
+            if any(name in os.environ for name in marked_names):
+                daemon_marked.append(sorted(name for name in marked_names if name in os.environ))
+            if len(recorders) < 20:
+                recorders.append(subprocess.Popen(["sleep", "30"]))
+        if started:
+            raw = Path(f"/proc/{started[0]}/environ").read_bytes().split(b"\0")
+            outcome["launched"] = dict(item.decode().split("=", 1) for item in raw if b"=" in item)
+        launch_service.shutdown()
+
+    watcher = threading.Thread(target=recorder_path)
+    watcher.start()
+    try:
+        launch_service.run(shutdown_when_idle=False)
+    finally:
+        watcher.join(timeout=10)
+        for recorder in recorders:
+            recorder.kill()
+            recorder.wait(timeout=5)
+
+    assert daemon_marked == []
+    assert outcome["launched"][process_sweep.ENTITY_ENV] == "tf"
+    assert outcome["launched"]["III_SYSTEM_PROFILE"] == "sim"
+    token = outcome["launched"][process_sweep.RUNTIME_ENV]
+    recorder_pids = {recorder.pid for recorder in recorders}
+    assert recorder_pids and not recorder_pids & {item["pid"] for item in process_sweep.find_supervised_processes(token)}

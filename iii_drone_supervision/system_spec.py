@@ -391,7 +391,7 @@ def _node_entity(
     uses_managed_parameters: bool = False,
     hosted_parameter_nodes: tuple[str, ...] = (),
 ) -> SystemEntitySpec:
-    def factory(profile_name: str, output: str | dict = "") -> Node:
+    def factory(profile_name: str, output: str | dict = "", environment: dict[str, str] | None = None) -> Node:
         extra = extra_parameters(profile_name) if extra_parameters is not None else {}
         return Node(
             package=package,
@@ -414,6 +414,9 @@ def _node_entity(
             # to the entity's recovery backoff (recovery.RestartPolicy).
             respawn_delay=DEFAULT_RESTART_POLICY.initial_delay_sec,
             prefix=line_buffered_prefix() or None,
+            # Added to this process' own environment (a copy): the daemon's
+            # os.environ never carries one entity's variables.
+            additional_env=dict(environment) if environment else None,
         )
 
     parameter_nodes = (_fq_name(namespace, name or executable),) if uses_managed_parameters else ()
@@ -457,7 +460,7 @@ def _managed_wrapper_entity(
     capability: str | None = None,
     parameter_nodes: tuple[str, ...] = (),
 ) -> SystemEntitySpec:
-    def factory(profile_name: str, output: str | dict = "") -> Node:
+    def factory(profile_name: str, output: str | dict = "", environment: dict[str, str] | None = None) -> Node:
         del profile_name
         return Node(
             package="iii_drone_supervision",
@@ -471,6 +474,9 @@ def _managed_wrapper_entity(
             # to the entity's recovery backoff (recovery.RestartPolicy).
             respawn_delay=DEFAULT_RESTART_POLICY.initial_delay_sec,
             prefix=line_buffered_prefix() or None,
+            # Added to this process' own environment (a copy): the daemon's
+            # os.environ never carries one entity's variables.
+            additional_env=dict(environment) if environment else None,
         )
 
     return SystemEntitySpec(

@@ -454,7 +454,13 @@ def _run_profile(system_spec, profile: str, env: dict, work: Path, graph: Graph,
 
 
 def _run_node(graph, profile, entity, fq_name, process, default, findings, coverage):
-    if not _wait(lambda: graph.has_node(fq_name) or not process.alive(), NODE_TIMEOUT_S):
+    def appeared() -> bool:
+        return graph.has_node(fq_name) or not process.alive()
+
+    # A live process not yet discovered gets one more NODE_TIMEOUT_S: on a
+    # loaded workstation (2026-12-10, load 16) a node that had logged "ready"
+    # was not in the probe's graph after 45 s; run alone it passed.
+    if not _wait(appeared, NODE_TIMEOUT_S) and not (process.alive() and _wait(appeared, NODE_TIMEOUT_S)):
         findings[f"{profile}::{fq_name}::not-started"] = f"the node did not appear:\n{process.tail()}"
         coverage[(profile, fq_name)] = "not started"
         return
