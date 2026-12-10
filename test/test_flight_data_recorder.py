@@ -107,6 +107,17 @@ def test_installed_manifests_parse():
     assert "/mission/status" in opti_track.topics
     sim = load_manifest("sim")
     assert sim.all_topics and sim.include_hidden_topics and sim.exclude_regex
+    # Every all-topics profile leaves out the transports and the SIM's diagnostic depth camera,
+    # and keeps the radar, the perception outputs and PX4.
+    import re
+    for profile in ("sim", "hil", "real"):
+        source = parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile)
+        exclude = re.compile(source.exclude_regex)
+        for topic in ("/depth_camera/points", "/sensor/cable_camera/image_raw/compressed"):
+            assert exclude.search(topic), (profile, topic)
+        for topic in ("/sensor/mmwave/points", "/sensor/mmwave/points_full", "/perception/pl_mapper/points_est",
+                      "/perception/pl_mapper/transformed_points", "/fmu/out/vehicle_odometry", "/tf"):
+            assert not exclude.search(topic), (profile, topic)
     # The pre-arm recording gate's topics, and the configuration feed recorded.
     for profile in ("sim", "hil", "real", "opti_track"):
         required = dict(parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile).required_topics)
