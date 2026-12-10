@@ -15,7 +15,8 @@ from launch.actions import GroupAction, SetEnvironmentVariable
 from launch_ros.actions import Node
 from iii_drone_configuration.schema_utils import resolve_active_parameter_file, seed_runtime_configuration
 
-from .recovery import DEFAULT_RESTART_POLICY, RestartPolicy
+# Absolute: Configuration's schema consistency test loads this file on its own.
+from iii_drone_supervision.recovery import DEFAULT_RESTART_POLICY, RestartPolicy
 
 
 
