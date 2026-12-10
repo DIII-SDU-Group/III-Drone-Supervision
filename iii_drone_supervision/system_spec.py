@@ -549,12 +549,23 @@ def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
     )
 
 
+# The charger/gripper driver and its simulated board live in the public
+# repository src/magnetic-charger-gripper-ros2 (docs/charger-gripper-safety.md).
+# III adds its bench interlock to each: Core's awareness (on the cable?) and the
+# mission status (a cable mode active?) refuse a bench OPEN.
+CHARGER_GRIPPER_BENCH_INTERLOCK = "iii_drone_core.payload.bench_interlock:IIIBenchInterlock"
+SIM_CHARGER_GRIPPER_BENCH_INTERLOCK = "iii_drone_simulation/IIIBenchInterlock"
+
+
 _COMMON_ENTITIES: tuple[SystemEntitySpec, ...] = (
     _node_entity(
         "charger_gripper",
-        package="iii_drone_core",
+        package="magnetic_charger_gripper",
         executable="charger_gripper_node.py",
+        # Plain ROS parameters under /payload/charger_gripper/, served by the
+        # configuration server by name like any managed parameter node's.
         uses_managed_parameters=True,
+        extra_parameters=lambda _profile: {"bench_interlock": CHARGER_GRIPPER_BENCH_INTERLOCK},
         namespace="/payload/charger_gripper",
         name="charger_gripper",
         managed_node=ManagedNodeSpec(
@@ -856,8 +867,9 @@ _PROFILE_ENTITIES: dict[str, tuple[SystemEntitySpec, ...]] = {
         ),
         _node_entity(
             "charger_gripper",
-            package="iii_drone_simulation",
+            package="magnetic_charger_gripper_sim",
             executable="sim_charger_gripper_node",
+            extra_parameters=lambda _profile: {"bench_interlock": SIM_CHARGER_GRIPPER_BENCH_INTERLOCK},
             managed_node=ManagedNodeSpec(
                 node_name="charger_gripper",
                 node_namespace="/payload/charger_gripper",

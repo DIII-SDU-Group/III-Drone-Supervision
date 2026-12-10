@@ -82,8 +82,8 @@ TOPIC_SOURCES = {
     "/fmu/out/vehicle_local_position": (
         "../PX4-Autopilot/src/modules/uxrce_dds_client/dds_topics.yaml", "/fmu/out/vehicle_local_position", None),
     "/payload/charger_gripper/gripper_status": (
-        "III-Drone-Core/scripts/payload/charger_gripper_node/charger_gripper_node.py", '"gripper_status"',
-        "/payload/charger_gripper"),
+        "magnetic-charger-gripper-ros2/magnetic_charger_gripper/magnetic_charger_gripper/node.py",
+        '"gripper_status"', "/payload/charger_gripper"),
 }
 STANDARD_TOPICS = {"/tf", "/tf_static"}
 

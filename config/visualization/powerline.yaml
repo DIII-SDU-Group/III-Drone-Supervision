@@ -44,6 +44,6 @@ topics:
     max_rate_hz: 5
   # Gripper (best effort, one per serial status frame).
   - name: /payload/charger_gripper/gripper_status
-    type: iii_drone_interfaces/msg/GripperStatus
+    type: magnetic_charger_gripper_interfaces/msg/GripperStatus
     qos: {reliability: best_effort, durability: volatile, depth: 1}
     max_rate_hz: 5

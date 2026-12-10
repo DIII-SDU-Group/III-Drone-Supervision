@@ -214,7 +214,8 @@ class RosInputs:
     def _create_node(self) -> None:
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
-        from iii_drone_interfaces.msg import CustomOperationModeStatus, GripperStatus, MissionModeStatus
+        from iii_drone_interfaces.msg import CustomOperationModeStatus, MissionModeStatus
+        from magnetic_charger_gripper_interfaces.msg import GripperStatus
 
         if not rclpy.ok():
             rclpy.init(args=["--ros-args", "--disable-external-lib-logs"])

@@ -62,6 +62,7 @@ def test_an_inactive_mission_has_no_id():
 def test_the_publishers_reach_the_inputs_over_ros():
     rclpy = pytest.importorskip("rclpy")
     msg = pytest.importorskip("iii_drone_interfaces.msg")
+    gripper_msg = pytest.importorskip("magnetic_charger_gripper_interfaces.msg")
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
     # Test topics: a running system in the same ROS domain is not disturbed.
@@ -94,13 +95,13 @@ def test_the_publishers_reach_the_inputs_over_ros():
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         gripper_pub = node.create_publisher(
-            msg.GripperStatus,
+            gripper_msg.GripperStatus,
             GRIPPER_STATUS_TOPIC,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
         )
         mission = msg.MissionModeStatus(mission_active=True, active_catalog_id="opti-track-hover")
         operation = msg.CustomOperationModeStatus(operation_active=True, active_operation="charge")
-        gripper = msg.GripperStatus(gripper_status=msg.GripperStatus.GRIPPER_STATUS_CLOSED)
+        gripper = gripper_msg.GripperStatus(gripper_status=gripper_msg.GripperStatus.GRIPPER_STATUS_CLOSED)
 
         expected = RosInputSnapshot(
             mission_active=True,
