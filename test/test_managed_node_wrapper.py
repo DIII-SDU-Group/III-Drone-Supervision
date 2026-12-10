@@ -504,3 +504,20 @@ def test_a_started_process_is_not_reconfigured(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="while it is started"):
         wrapper.managed_process.reconfigure(ProcessManagementConfiguration(config_path))
+
+
+def test_a_transition_not_valid_in_the_current_state_is_refused_not_fatal():
+    """rclpy raised from change_state (configure while ACTIVE) and the wrapper process ended."""
+    from rclpy.lifecycle import TransitionCallbackReturn
+    from iii_drone_supervision.managed_node_wrapper import ManagedNodeWrapper
+
+    class _Machine:
+        initialized = True
+        current_state = (3, "active")
+
+        def trigger_transition_by_id(self, transition_id, publish):
+            raise RuntimeError("Transition is not registered.")
+
+    wrapper = ManagedNodeWrapper.__new__(ManagedNodeWrapper)
+    wrapper._state_machine = _Machine()
+    assert wrapper._LifecycleNodeMixin__change_state(1) == TransitionCallbackReturn.FAILURE

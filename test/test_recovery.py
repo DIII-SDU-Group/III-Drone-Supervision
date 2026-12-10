@@ -348,6 +348,9 @@ class _Supervisor:
     def cached_node_states(self):
         return {key: state for key, (state, _source, _age) in self.observations.items()}
 
+    def refresh_node_state(self, key):
+        return self.actual.get(key) if hasattr(self, "actual") else None
+
     def wait_for_managed_nodes(self, node_keys=None, timeout_sec=None, on_wait=None):
         return True, []
 
@@ -481,6 +484,20 @@ def test_a_node_that_deactivated_without_a_reason_is_recovered_from_its_lifecycl
     )
     assert _run_due(manager)["success"] is True
     assert _health(manager).ready is True
+
+
+def test_a_wrong_state_answer_does_not_transition_an_active_node():
+    """SIM 2026-12-10: get_state said "unconfigured" for an ACTIVE maneuver_controller;
+    the attempt sent configure to it and to its active dependencies."""
+    manager = _manager()
+    manager._supervisor.observations["mission_executor"] = (_state(State.PRIMARY_STATE_UNCONFIGURED, "unconfigured"),
+                                                           "query", 0.0)
+    manager._report_lifecycle_drift()
+    assert _health(manager).ready is False
+    manager._supervisor.actual = {"mission_executor": ACTIVE}
+    assert _run_due(manager)["success"] is True
+    assert manager._supervisor.starts == []
+    assert [name for name, _ in _events(manager)][-1] == "node_recovered"
 
 
 def test_a_camera_that_stays_down_fails_after_five_attempts_with_an_error_health():

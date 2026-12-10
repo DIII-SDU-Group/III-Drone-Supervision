@@ -544,6 +544,16 @@ class Supervisor:
         detail = getattr(client, "last_transition_failure", "") or "the transition failed"
         return f"{verbs[operation][transition]} failed: {detail}"
 
+    def refresh_node_state(self, key: str):
+        """The node's state read now (a get_state round trip), or None when it cannot be read."""
+        client = self._managed_node_clients.get(key)
+        if client is None:
+            return None
+        try:
+            return client.refresh_state()
+        except Exception:  # silent: None means unknown; the caller proceeds as before
+            return None
+
     def cached_node_states(self) -> dict:
         """Return the last transition-verified state without ROS round trips."""
         return {

@@ -28,6 +28,9 @@ from iii_drone_supervision.process_management_configuration import ProcessManage
 from iii_drone_supervision.managed_process import ManagedProcess
 from iii_drone_supervision.recovery import PROCESS_HEALTH_TOPIC, process_health_qos
 
+# Logs without a node (before it exists, or in a refused transition).
+_LOGGER = rclpy.logging.get_logger('managed_node_wrapper')
+
 try:
     from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 except Exception:  # pragma: no cover - host-side unit tests without diagnostic_msgs
@@ -424,6 +427,28 @@ class ManagedNodeWrapper(Node):
         
         self.get_logger().error("Error failed.")
         return TransitionCallbackReturn.FAILURE
+
+    def _node_label(self) -> str:
+        """The wrapped node's name from its configuration (no rclpy call: tests build bare wrappers)."""
+        configuration = getattr(self, "process_management_configuration", None)
+        return str(getattr(configuration, "node_name", "") or "managed_node_wrapper")
+
+    def _LifecycleNodeMixin__change_state(self, transition_id: int) -> TransitionCallbackReturn:
+        """rclpy raises from the change_state service when the transition is not
+        valid in the current state (configure while ACTIVE), and the exception
+        ends this process. Refuse it instead, as a C++ lifecycle node does."""
+        machine = getattr(self, "_state_machine", None)
+        before = getattr(machine, "current_state", None)
+        try:
+            return super()._LifecycleNodeMixin__change_state(transition_id)
+        except Exception as exc:
+            if machine is None or getattr(machine, "current_state", None) != before:
+                raise
+            label = before[1] if before else "unknown"
+            _LOGGER.warning(
+                f"{self._node_label()}: refused lifecycle transition {transition_id} in state {label}: {exc}"
+            )
+            return TransitionCallbackReturn.FAILURE
 
     def _health_reason(self) -> str:
         health = getattr(self.managed_process, "health", None)
