@@ -215,7 +215,8 @@ def test_the_pose_relays_health_is_its_status_detail_and_names_why_it_is_not_rea
     service._lock = service_manager.Lock()
     service._process = SimpleNamespace(poll=lambda: None, pid=4242)
     for name, value in (("_start_count", 1), ("_exit_count", 0), ("_generation", 1), ("_command", "relay"),
-                        ("_log_path", None), ("_last_returncode", None)):
+                        ("_log_path", None), ("_last_returncode", None), ("_started_at", now),
+                        ("_stop_requested", False), ("_next_restart_in", None), ("_restarting_reason", None)):
         setattr(service, name, value)
     try:
         assert service.snapshot().status_detail is None
