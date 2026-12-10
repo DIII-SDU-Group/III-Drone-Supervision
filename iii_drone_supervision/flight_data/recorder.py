@@ -148,6 +148,11 @@ SYNC_PERIOD_S = 5.0
 # seconds after a disarm (gripper, land state) must be in a bag (the 12-08
 # flight review, R-8). The bags overlap instead of leaving a gap.
 HANDOVER_OVERLAP_S = 5.0
+# The overlap counts from the new recorder's first subscription, not from its
+# launch: under load its start can take longer than the overlap, and the old
+# bag must not stop before the new one records. Bounded, for a new recorder
+# that never gets there (it is restarted on its own).
+HANDOVER_START_TIMEOUT_S = 30.0
 
 _SUBSCRIBED = re.compile(r"Subscribed to topic '([^']+)'")
 
@@ -429,6 +434,18 @@ def _directory_size(path: Path) -> int:
             except OSError:
                 continue
     return size
+
+
+def _subscribed(recording: "_Recording") -> bool:
+    """The recorder has subscribed to a topic (its output since its start says so)."""
+    if recording.topics:
+        return True
+    try:
+        with recording.output_log.open("rb") as stream:
+            stream.seek(recording.log_offset)
+            return b"Subscribed to topic" in stream.read()
+    except OSError:  # silent: not written yet
+        return False
 
 
 def _storage_files(bag_dir: Path) -> list[Path]:
@@ -729,9 +746,15 @@ class BagRecorder:
             fields["error"] = error
         return RecorderEvent("recording_stopped", recording.bag_dir, fields)
 
-    def _stop_in_background(self, recording: _Recording, timeout_s: float, *, overlap_s: float = 0.0) -> None:
+    def _stop_in_background(self, recording: _Recording, timeout_s: float, *, overlap_s: float = 0.0,
+                            successor: _Recording | None = None) -> None:
         def stop() -> None:
             if overlap_s > 0:
+                if successor is not None:
+                    deadline = time.monotonic() + HANDOVER_START_TIMEOUT_S
+                    while (not self._overlap_wait.is_set() and time.monotonic() < deadline
+                           and successor.process.poll() is None and not _subscribed(successor)):
+                        self._overlap_wait.wait(0.1)
                 self._overlap_wait.wait(overlap_s)
             event = self._stop_recording(recording, timeout_s)
             with self._lock:
@@ -786,7 +809,8 @@ class BagRecorder:
             self._error = ""
             events = self._launch(Path(new_bag_dir), Path(new_output_log), restart=False)
             if old is not None and not wait:
-                self._stop_in_background(old, self._stop_timeout_s, overlap_s=self._handover_overlap_s)
+                self._stop_in_background(old, self._stop_timeout_s, overlap_s=self._handover_overlap_s,
+                                         successor=self._active)
         if old is not None and wait:
             events.append(self._stop_recording(old, self._stop_timeout_s))
         return events
