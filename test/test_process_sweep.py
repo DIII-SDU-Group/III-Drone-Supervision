@@ -32,15 +32,27 @@ def _spawn(command: str, token: str | None, entity: str = "tf", wrapper_pid: int
     return subprocess.Popen(["/bin/bash", "-c", command], env=env, start_new_session=new_session)
 
 
-def _wait_listed(token: str, count: int, **kwargs) -> list[dict]:
-    deadline = time.monotonic() + 5.0
-    found = []
-    while time.monotonic() < deadline:
+# The wait below ends as soon as the processes are listed; the bound only
+# reports a process that never shows its marker.
+LISTED_TIMEOUT_S = 30.0
+
+
+def _wait_listed(token: str, count: int, pids: tuple[int, ...] = (), **kwargs) -> list[dict]:
+    """Wait until `count` processes of the runtime, `pids` among them, carry its marker.
+
+    A spawned process shows the marker in /proc/<pid>/environ only once it has
+    exec'd with the new environment. The old wait gave up silently after 5 s
+    and the test went on: on a loaded host (acceptance at load ~50) the sweep
+    then ran before the processes were marked and found nothing."""
+    deadline = time.monotonic() + LISTED_TIMEOUT_S
+    while True:
         found = process_sweep.find_supervised_processes(token, **kwargs)
-        if len(found) >= count:
+        if len(found) >= count and {item["pid"] for item in found}.issuperset(pids):
             return found
+        if time.monotonic() >= deadline:
+            pytest.fail(f"not listed with the runtime's marker within {LISTED_TIMEOUT_S:.0f} s: "
+                        f"wanted {count} processes including {list(pids)}, found {found}")
         time.sleep(0.05)
-    return found
 
 
 @pytest.fixture
@@ -67,7 +79,8 @@ def test_the_sweep_ends_only_this_runtimes_processes_and_their_children(token, p
     other_runtime = _spawn("sleep 60", token + "-other", "sim_assets")
     unmarked = _spawn("sleep 60", None)
     processes.extend([leaked, other_runtime, unmarked])
-    assert len(_wait_listed(token, 3)) >= 3  # bash and both sleeps
+    _wait_listed(token, 3, pids=(leaked.pid,))  # bash and both sleeps
+    _wait_listed(token + "-other", 1, pids=(other_runtime.pid,))
 
     result = process_sweep.sweep(token)
 
@@ -82,7 +95,7 @@ def test_the_sweep_ends_only_this_runtimes_processes_and_their_children(token, p
 def test_a_process_that_ignores_sigterm_is_killed(token, processes):
     stubborn = _spawn("trap '' TERM; while true; do sleep 0.1; done", token, "tf")
     processes.append(stubborn)
-    _wait_listed(token, 1)
+    _wait_listed(token, 1, pids=(stubborn.pid,))
     result = process_sweep.sweep(token, terminate_timeout_sec=0.3)
     assert result["leftovers"] and result["survivors"] == []
     assert stubborn.wait(timeout=5) is not None
@@ -93,7 +106,7 @@ def test_a_dead_wrappers_processes_are_ended_not_its_successors(token, processes
     of_respawned = _spawn("sleep 60", token, "tf", wrapper_pid=222222)
     of_other_entity = _spawn("sleep 60", token, "sim_assets", wrapper_pid=111111)
     processes.extend([left_by_dead, of_respawned, of_other_entity])
-    _wait_listed(token, 3)
+    _wait_listed(token, 3, pids=(left_by_dead.pid, of_respawned.pid, of_other_entity.pid))
 
     result = process_sweep.sweep(token, entity_id="tf", wrapper_pid=111111)
 
@@ -101,6 +114,29 @@ def test_a_dead_wrappers_processes_are_ended_not_its_successors(token, processes
     assert left_by_dead.wait(timeout=5) is not None
     assert of_respawned.poll() is None
     assert of_other_entity.poll() is None
+
+
+# A process that replaces its program 1000 times before it settles on sleep:
+# for its first moments it is mostly in the middle of an exec, when
+# /proc/<pid>/environ and cmdline read empty.
+EXEC_CHAIN = (
+    'n="${N51_EXECS:-0}"; if [ "$n" -lt 1000 ]; then export N51_EXECS=$((n + 1)); '
+    'exec /bin/bash -c "$0" "$0"; fi; exec sleep 60'
+)
+
+
+def test_processes_replacing_their_program_are_not_missed(token, processes):
+    # Swept at once, while they exec: none of them may outlive the sweep. With
+    # one read of /proc/<pid>/environ per scan the sweep missed some of them.
+    spawned = [_spawn(f"exec /bin/bash -c '{EXEC_CHAIN}' '{EXEC_CHAIN}'", token, "tf") for _ in range(40)]
+    processes.extend(spawned)
+
+    result = process_sweep.sweep(token)
+
+    assert sorted(item["pid"] for item in result["leftovers"]) == sorted(p.pid for p in spawned)
+    assert result["survivors"] == []
+    for process in spawned:
+        assert process.wait(timeout=5) is not None
 
 
 def test_the_sweep_never_ends_the_caller_or_needs_a_token(token):
@@ -136,7 +172,7 @@ class _FlightData:
 def test_shutdown_ends_and_reports_a_process_nothing_tracks(token, processes):
     orphan = _spawn("sleep 60", token, "tf", wrapper_pid=333333)
     processes.append(orphan)
-    _wait_listed(token, 1)
+    _wait_listed(token, 1, pids=(orphan.pid,))
 
     manager = SystemManager.__new__(SystemManager)
     manager._booted = True

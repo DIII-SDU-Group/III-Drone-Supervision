@@ -27,6 +27,16 @@ RUNTIME_ENV = "III_SUPERVISED_RUNTIME"
 ENTITY_ENV = "III_SUPERVISED_ENTITY"
 WRAPPER_PID_ENV = "III_SUPERVISED_WRAPPER_PID"
 
+# While a process execs a new program its /proc/<pid>/environ and cmdline read
+# empty, or briefly inconsistent: `bash -c "sleep 60"` lost its marker in 128
+# of 300 spawns while bash exec'd sleep (workstation, 2026-12-10). One scan
+# could therefore miss a process, which then outlived the sweep. An empty read
+# is read again, and the sweep scans again until nothing new turns up.
+_PF_KTHREAD = 0x00200000
+EXEC_REREAD_ATTEMPTS = 40
+EXEC_REREAD_DELAY_S = 0.005
+RESCAN_DELAY_S = 0.05
+
 
 def supervised_environment(runtime_token: str, entity_id: str) -> dict[str, str]:
     """The marker of one launched entity or service."""
@@ -43,6 +53,36 @@ def _read_environ(pid: int) -> dict[str, str] | None:
         key, sep, value = item.partition(b"=")
         if sep:
             environ[key.decode(errors="replace")] = value.decode(errors="replace")
+    return environ
+
+
+def _is_kernel_thread(pid: int) -> bool:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return bool(int(fields[6]) & _PF_KTHREAD)  # after the name: state ppid pgrp session tty tpgid flags
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError, IndexError, ValueError):  # silent: gone
+        return False
+
+
+def _read_marker_environ(pid: int) -> dict[str, str] | None:
+    """The process' environment, read again while it reads empty.
+
+    An exec in progress reads empty; so does a kernel thread (skipped) and a
+    program started without an environment, recognised by two reads in a row
+    that find its command line in place and its environment still empty."""
+    environ = _read_environ(pid)
+    settled_empty = 0
+    for _attempt in range(EXEC_REREAD_ATTEMPTS):
+        if environ != {} or _is_kernel_thread(pid):
+            return environ
+        if _cmdline(pid):
+            settled_empty += 1
+            if settled_empty >= 2:
+                return environ
+        else:
+            settled_empty = 0
+            time.sleep(EXEC_REREAD_DELAY_S)
+        environ = _read_environ(pid)
     return environ
 
 
@@ -92,7 +132,7 @@ def find_supervised_processes(
         pid = int(entry)
         if pid in protected:
             continue
-        environ = _read_environ(pid)
+        environ = _read_marker_environ(pid)
         if not environ or environ.get(RUNTIME_ENV) != runtime_token:
             continue
         if entity_id is not None and environ.get(ENTITY_ENV) != entity_id:
@@ -145,19 +185,36 @@ def sweep(
     ``terminate_timeout_sec``. ``leftovers`` lists what was found, ``survivors``
     what still lives after SIGKILL.
     """
-    leftovers = find_supervised_processes(runtime_token, entity_id=entity_id, wrapper_pid=wrapper_pid)
+    def scan() -> list[dict]:
+        return find_supervised_processes(runtime_token, entity_id=entity_id, wrapper_pid=wrapper_pid)
+
+    leftovers = scan()
+    seen = {item["pid"] for item in leftovers}
+    # A second look: a process caught mid-exec by the first scan shows here.
+    time.sleep(RESCAN_DELAY_S)
+    for item in scan():
+        if item["pid"] not in seen:
+            leftovers.append(item)
+            seen.add(item["pid"])
     if not leftovers:
         return {"leftovers": [], "survivors": []}
     _signal_all(leftovers, signal.SIGTERM)
-    pending = leftovers
+    pending = list(leftovers)
     for sig, timeout in ((None, terminate_timeout_sec), (signal.SIGKILL, kill_timeout_sec)):
         if sig is not None and pending:
             _signal_all(pending, sig)
         deadline = time.monotonic() + timeout
         while pending and time.monotonic() < deadline:
             time.sleep(0.05)
-            live = {item["pid"] for item in find_supervised_processes(
-                runtime_token, entity_id=entity_id, wrapper_pid=wrapper_pid)}
+            current = scan()
+            # Missed by the earlier scans (mid-exec) or started since: theirs too.
+            new = [item for item in current if item["pid"] not in seen]
+            if new:
+                leftovers.extend(new)
+                seen.update(item["pid"] for item in new)
+                _signal_all(new, sig or signal.SIGTERM)
+                pending.extend(new)
+            live = {item["pid"] for item in current}
             pending = [item for item in pending if item["pid"] in live]
     return {"leftovers": leftovers, "survivors": pending}
 
