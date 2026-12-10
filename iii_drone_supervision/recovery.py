@@ -121,7 +121,9 @@ class RecoveryTracker:
         with self._lock:
             episode = self._episodes.get(entity_id)
             if episode is not None and episode.state in DOWN_STATES:
-                if specificity >= episode.specificity and reason:
+                # A respawn (due_now) is the way back, not a cause: the exit
+                # or the wrapper's reason it follows stays the reason.
+                if specificity >= episode.specificity and reason and not due_now:
                     episode.reason = reason
                     episode.specificity = specificity
                 if due_now and episode.state == STATE_PENDING:

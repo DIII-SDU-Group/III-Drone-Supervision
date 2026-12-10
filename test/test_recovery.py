@@ -95,6 +95,18 @@ def test_the_most_specific_reason_wins_and_a_respawn_makes_the_attempt_due():
     assert tracker.snapshot()["tf"]["reason"] == "topic /x silent 3.4 s (limit 2 s), pid 9 alive"
 
 
+def test_a_respawn_keeps_the_exit_as_the_reason():
+    """SIM 2026-12-10: a killed wrapper showed "why: process respawned (pid N)"."""
+    tracker = RecoveryTracker(_Clock())
+    tracker.fault("sim_assets", "process killed by SIGKILL", specificity=FAULT_PROCESS)
+    assert tracker.fault("sim_assets", "process respawned (pid 10)", specificity=FAULT_PROCESS, due_now=True) is None
+    assert tracker.due() == ["sim_assets"]
+    assert tracker.snapshot()["sim_assets"]["reason"] == "process killed by SIGKILL"
+    # A respawn seen first (its exit unobserved) is the reason it has.
+    tracker.fault("tf", "process respawned (pid 11)", specificity=FAULT_PROCESS, due_now=True)
+    assert tracker.snapshot()["tf"]["reason"] == "process respawned (pid 11)"
+
+
 def test_a_recovery_that_holds_ends_the_episode_and_one_that_does_not_continues_it():
     clock = _Clock()
     tracker = RecoveryTracker(clock)
