@@ -438,6 +438,33 @@ def test_handover_keeps_the_old_bag_recording_for_the_overlap(tmp_path):
     assert [(e.name, e.bag_dir) for e in bag.poll()] == [("recording_stopped", tmp_path / "a" / "rosbag")]
 
 
+def test_the_overlap_counts_from_the_new_recorders_first_subscription(tmp_path):
+    """A new recorder slow to start (load) must not leave a gap: the old bag records until it subscribes."""
+    import io
+    import time
+
+    class SlowStart(Harness):
+        def popen(self, command, **kwargs):
+            if not self.processes:
+                return super().popen(command, **kwargs)
+            # The new recorder starts but has subscribed to nothing yet.
+            process = FakeProcess(4000 + len(self.processes), command, io.BytesIO(), self.ignore)
+            self.processes.append(process)
+            return process
+
+    harness = SlowStart()
+    bag = harness.recorder(handover_overlap_s=0.2)
+    bag.start(tmp_path / "a" / "rosbag", tmp_path / "a" / "out.log")
+    bag.handover(tmp_path / "b" / "rosbag", tmp_path / "b" / "out.log", wait=False)
+    time.sleep(0.8)
+    assert bag.poll() == []  # longer than the overlap, but the new bag records nothing yet
+    with (tmp_path / "b" / "out.log").open("ab") as stream:
+        stream.write(b"[INFO] [rosbag2_recorder]: Subscribed to topic '/tf'\n")
+    for thread in bag._closing:
+        thread.join(3)
+    assert [(e.name, e.bag_dir) for e in bag.poll()] == [("recording_stopped", tmp_path / "a" / "rosbag")]
+
+
 def test_a_stop_ends_the_overlap_at_once(tmp_path):
     import time
 
