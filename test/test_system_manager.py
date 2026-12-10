@@ -585,6 +585,8 @@ def test_full_start_waits_for_blocked_service_nodes_after_starting_unblocked_nod
     manager._service_runtimes = {
         "micro_ros_agent": _FakeService(ready=False, ready_after_wait=True),
         "configuration_server": _ready_configuration_server(),
+        # SIM: the simulated charger/gripper board the driver waits for.
+        "charger_gripper_board": _ready_configuration_server(),
     }
 
     class _Supervisor:
@@ -623,6 +625,8 @@ def test_full_start_retries_all_nodes_after_unblocked_prestart_failure_once_serv
     manager._service_runtimes = {
         "micro_ros_agent": _FakeService(ready=False, ready_after_wait=True),
         "configuration_server": _ready_configuration_server(),
+        # SIM: the simulated charger/gripper board the driver waits for.
+        "charger_gripper_board": _ready_configuration_server(),
     }
 
     class _Supervisor:
@@ -672,6 +676,8 @@ def test_selected_service_blocked_node_fails_without_lifecycle_transition():
     manager._service_runtimes = {
         "micro_ros_agent": _FakeService(ready=False),
         "configuration_server": _ready_configuration_server(),
+        # SIM: the simulated charger/gripper board the driver waits for.
+        "charger_gripper_board": _ready_configuration_server(),
     }
 
     class _Supervisor:
@@ -789,6 +795,8 @@ def test_service_restart_restarts_active_dependents_after_service_is_ready(monke
     manager._service_runtimes = {
         "micro_ros_agent": _RestartableService(ready=True),
         "configuration_server": _ready_configuration_server(),
+        # SIM: the simulated charger/gripper board the driver waits for.
+        "charger_gripper_board": _ready_configuration_server(),
     }
     manager._supervisor = _Supervisor()
     monkeypatch.setattr(manager, "_return_with_health", lambda result: result)
@@ -829,6 +837,8 @@ def _opti_track_manager(monkeypatch, supervisor):
         "micro_ros_agent": _FakeService(ready=True, reason="ready"),
         "opti_track_pose_relay": _UnreadyRelay(ready=False, reason=_RELAY_WAITING),
         "configuration_server": _ready_configuration_server(),
+        # SIM: the simulated charger/gripper board the driver waits for.
+        "charger_gripper_board": _ready_configuration_server(),
     }
     manager._supervisor = supervisor
     monkeypatch.setattr(manager, "_ensure_ros_runtime", lambda: None)
