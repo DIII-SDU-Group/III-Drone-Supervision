@@ -154,6 +154,10 @@ class SystemServiceSpec:
     # III managed parameters; ``external`` for a third-party binary instead.
     sources: tuple[str, ...] = ()
     external: bool = False
+    # Output lines (regular expressions on the raw bytes) left out of the
+    # service's log: per-entity chatter of a third-party binary whose
+    # verbosity cannot separate it from the lines that matter.
+    output_omit: tuple[bytes, ...] = ()
 
     @property
     def boot_scoped(self) -> bool:
@@ -371,6 +375,19 @@ def _micro_ros_agent_binary() -> str:
     return "MicroXRCEAgent"
 
 
+# The Micro XRCE-DDS Agent logs every DDS entity PX4 creates at info: about 90
+# lines (topic, publisher, subscriber, datawriter, datareader, participant,
+# replier created) at each session start, which alone broke the log-rate
+# budget of a short flight (W7 10.5: 82 and 60 lines a minute). Its -v 3
+# (warning) would also drop the info lines that matter: the session's
+# creation, establishment and loss (create_client, establish_session,
+# delete_client, destroy_session). So the agent keeps -v 4 and the entity
+# lines at info are left out of its log; its warnings and errors all stay.
+MICRO_ROS_AGENT_ENTITY_LINES = (
+    rb"\binfo\b.*\b(?:create|delete)_(?:participant|topic|publisher|subscriber|datawriter|datareader|requester|replier)\b"
+)
+
+
 def _micro_ros_agent_command(profile_name: str) -> str:
     override = os.environ.get("III_MICRO_ROS_AGENT_COMMAND")
     if override:
@@ -384,7 +401,8 @@ def _micro_ros_agent_command(profile_name: str) -> str:
     # Pi and UXRCE_DDS_DOM_ID on PX4, so leave the agent in its normal direct
     # UDP mode.
     # -v 4 (info): the agent's session creation and loss, the PX4 link's
-    # diagnostic; 5 and up log every message (logging audit E3).
+    # diagnostic; 5 and up log every message (logging audit E3). Its per-entity
+    # info lines are left out of the log (MICRO_ROS_AGENT_ENTITY_LINES).
     prefix = line_buffered_prefix()
     return f"{prefix + ' ' if prefix else ''}{_micro_ros_agent_binary()} udp4 -p {port} -v 4"
 
@@ -826,6 +844,7 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
         scope=SERVICE_SCOPE_BOOT,
         # Micro XRCE-DDS Agent: a third-party binary, no III parameters.
         external=True,
+        output_omit=(MICRO_ROS_AGENT_ENTITY_LINES,),
     ),
     SystemServiceSpec(
         # III's one arming authority (docs/runtime-launch-and-node-graph.md):

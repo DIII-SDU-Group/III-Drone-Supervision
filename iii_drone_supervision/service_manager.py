@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -19,6 +20,10 @@ from rclpy.wait_for_message import wait_for_message
 
 from .system_spec import Px4MessageFormatReadinessSpec, StatusTopicSpec, SystemServiceSpec, TopicReadinessSpec
 from .log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes, write_bounded_log
+
+
+# Terminal colours, removed before an output line is matched (SystemServiceSpec.output_omit).
+_ANSI_ESCAPE = re.compile(rb"\x1b\[[0-9;]*m")
 
 
 @dataclass
@@ -757,7 +762,11 @@ class ServiceProcess:
     def _pump_output(self, process: subprocess.Popen, generation: int) -> None:
         if process.stdout is None:
             return
+        omit = [re.compile(pattern) for pattern in self.spec.output_omit]
         for line in iter(process.stdout.readline, b""):
+            # Matched without terminal colours (the agent colours its columns).
+            if omit and any(pattern.search(_ANSI_ESCAPE.sub(b"", line)) for pattern in omit):
+                continue
             self._write(line)
 
     def _watch_process(self, process: subprocess.Popen, generation: int) -> None:

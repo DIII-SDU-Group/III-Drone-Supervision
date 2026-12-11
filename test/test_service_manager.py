@@ -720,3 +720,52 @@ def test_wait_while_starting_waits_only_within_the_ready_timeout_of_the_start(tm
         assert service.wait_while_starting() == (True, "waiting for topic(s): /x")
     finally:
         service.destroy()
+
+
+def test_the_agents_entity_lines_are_left_out_and_its_session_lines_and_warnings_stay(tmp_path):
+    # W7 10.5: the Micro XRCE-DDS Agent logged ~90 info lines per session start
+    # (one per DDS entity PX4 creates), which broke a short flight's log-rate
+    # budget; the session lines and every warning or error must stay.
+    from iii_drone_supervision.system_spec import get_system_profile
+
+    # Every profile, the Pi's real one (cross-built agent) included.
+    for profile in ("sim", "real", "opti_track", "hil"):
+        agent = next(spec for spec in get_system_profile(profile).services if spec.service_id == "micro_ros_agent")
+        assert agent.output_omit, profile
+        assert "-v 4" in agent.command_factory(profile), profile
+    esc = "\x1b"
+    lines = [
+        f"[1.0] info     | Root.cpp          | create_client           | create                 | client_key: 0x01, session_id: 0x81",
+        f"[1.1] info     | SessionManager.hpp | establish_session       | session established    | client_key: 0x01",
+        f"[1.2] {esc}[32minfo{esc}[m     | ProxyClient.cpp   | {esc}[37mcreate_topic            {esc}[m | topic created          | topic_id: 0x800(2)",
+        f"[1.3] info     | ProxyClient.cpp   | create_datawriter       | datawriter created     | datawriter_id: 0x800(5)",
+        f"[1.4] info     | ProxyClient.cpp   | create_participant      | participant created    | participant_id: 0x000(1)",
+        f"[1.5] info     | ProxyClient.cpp   | delete_datareader       | datareader deleted     | datareader_id: 0x800(6)",
+        f"[1.6] warning  | ProxyClient.cpp   | create_datawriter       | datawriter creation error | datawriter_id: 0x801(5)",
+        f"[1.7] info     | Root.cpp          | delete_client           | delete                 | client_key: 0x01",
+        f"[1.8] info     | SessionManager.hpp | destroy_session         | session closed         | client_key: 0x01",
+        f"[1.9] error    | UDPv4AgentLinux.cpp | recv_message          | socket error           | errno: 104",
+    ]
+    output = tmp_path / "agent_output.txt"
+    output.write_text("".join(line + "\n" for line in lines))  # with its terminal colours
+    spec = SystemServiceSpec(
+        service_id="fake_agent",
+        command_factory=lambda profile: f"cat {output}",
+        restart_on_exit=False,
+        stop_timeout_sec=1.0,
+        output_omit=agent.output_omit,
+    )
+    service = ServiceProcess(spec, "sim", None, tmp_path)
+    try:
+        assert service.start()["success"] is True
+        deadline = time.time() + 5.0
+        while time.time() < deadline and "SERVICE END" not in (tmp_path / "output.log").read_text(encoding="utf-8"):
+            time.sleep(0.05)
+        log_text = (tmp_path / "output.log").read_text(encoding="utf-8")
+    finally:
+        service.destroy()
+    for kept in ("create_client", "session established", "datawriter creation error", "delete_client",
+                 "session closed", "socket error"):
+        assert kept in log_text, kept
+    for omitted in ("topic created", "datawriter created", "participant created", "datareader deleted"):
+        assert omitted not in log_text, omitted
