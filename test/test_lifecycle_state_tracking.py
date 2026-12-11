@@ -13,7 +13,7 @@ import pytest
 
 rclpy = pytest.importorskip("rclpy")
 from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
-from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.lifecycle import Node as LifecycleNode  # noqa: E402
 from lifecycle_msgs.msg import State  # noqa: E402
 
@@ -36,7 +36,7 @@ def ros():
         # The session's own coordinated domain (conftest): no live stack is
         # disturbed and none answers.
         rclpy.init()
-    executor = MultiThreadedExecutor()
+    executor = SingleThreadedExecutor()  # as the daemon spins its node
     spinner = threading.Thread(target=executor.spin, daemon=True)
     spinner.start()
     yield executor
