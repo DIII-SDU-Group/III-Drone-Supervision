@@ -120,9 +120,11 @@ def test_installed_manifests_parse():
             assert not exclude.search(topic), (profile, topic)
     # HIL: the Pi records the coarse simulation clock, not Gazebo's 250 Hz /clock (its only /clock
     # subscriber); SIM bags keep /clock (bag tools read it).
-    hil_exclude = re.compile(load_manifest("hil").exclude_regex)
-    assert hil_exclude.search("/clock") and not hil_exclude.search("/simulation/clock_coarse")
-    assert not re.compile(sim.exclude_regex).search("/clock")
+    def source_exclude(profile):
+        return re.compile(parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()),
+                                         profile).exclude_regex)
+    assert source_exclude("hil").search("/clock") and not source_exclude("hil").search("/simulation/clock_coarse")
+    assert not source_exclude("sim").search("/clock")
     # The pre-arm recording gate's topics, and the configuration feed recorded.
     for profile in ("sim", "hil", "real", "opti_track"):
         required = dict(parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile).required_topics)
