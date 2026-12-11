@@ -11,7 +11,13 @@ include_hidden_topics: true
 # camera (/depth_camera/points, a PointCloud2 at 28/s, ~44 MB/s raw) was 99 % of a SIM bag's
 # bytes and drove the recorder to 36-87 % of a core on long on-cable flights (W7 10.3,
 # 2026-12-10); no flight-review or twin tool reads it. The same rule on every profile.
-exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$|^/depth_camera/"
+#
+# HIL only: not Gazebo's /clock either. The workstation's simulation publishes it at 250 Hz on
+# the HIL domain, and the Pi's onboard nodes run on wall time, so this all-topics recorder was
+# the Pi's only /clock subscriber: 250 samples a second over the link into every Pi bag. The
+# coarse simulation clock (/simulation/clock_coarse, 25 per simulated second) is recorded
+# instead (docs/runtime-launch-and-node-graph.md, "Clocks in SIM").
+exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$|^/depth_camera/|^/clock$"
 
 # Must flow and be recorded before the aircraft may arm on real and
 # opti_track (the pre-arm recording gate; elsewhere only reported).
