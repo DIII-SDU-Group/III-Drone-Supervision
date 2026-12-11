@@ -17,7 +17,7 @@ from launch.event_handlers import OnProcessExit, OnProcessIO, OnProcessStart
 from launch.actions import RegisterEventHandler
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from lifecycle_msgs.msg import State
@@ -144,7 +144,7 @@ class SystemManager:
         self._launch_service: LaunchService | None = None
         self._launch_task: asyncio.Task | None = None
         self._node: Node | None = None
-        self._executor: MultiThreadedExecutor | None = None
+        self._executor: SingleThreadedExecutor | None = None
         self._executor_thread: Thread | None = None
         self._supervisor: Supervisor | None = None
 
@@ -185,7 +185,11 @@ class SystemManager:
             except Exception:  # silent: teardown or cleanup, best effort
                 pass
 
-        self._executor = MultiThreadedExecutor()
+        # One thread: no callback of this node waits on another (lifecycle
+        # and service calls wait on daemon threads, and their responses run
+        # here). rclpy's MultiThreadedExecutor, one thread per CPU, held the
+        # daemon's GIL for up to seconds at a time (2026-12-11, N63).
+        self._executor = SingleThreadedExecutor()
         self._executor.add_node(self._node)
 
         def spin_executor() -> None:
