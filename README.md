@@ -263,3 +263,7 @@ Typical package-only command:
 ```bash
 python3 -m pytest src/III-Drone-Supervision/test -q
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

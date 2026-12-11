@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>Package containing the III-Drone-Supervisor node responsible for system bringup and node management through the ROS2 lifecycle API, as well as the ManagedNodeWrapper generic ROS2 node for wrapping any process as a managed node.</description>
   <maintainer email="ffn@sdu.dk">Frederik Falk Nyboe</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
 
   <depend>iii_drone_interfaces</depend>
   <depend>iii_drone_configuration</depend>

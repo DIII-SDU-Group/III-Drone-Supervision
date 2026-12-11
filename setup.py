@@ -6,7 +6,7 @@ package_name = 'iii_drone_supervision'
 description="Package containing the III system daemon, launch-driven runtime manager, and managed node wrappers."
 maintainer="Frederik Falk Nyboe"
 maintainer_email="ffn@sdu.dk"
-license="proprietary"
+license="MIT"
 version="2.2"
 
 setup(
