@@ -428,6 +428,25 @@ def test_onboard_nodes_use_sim_time_only_in_sim(monkeypatch):
         assert "use_sim_time" not in profile.service_map()["configuration_server"].command(profile_name)
 
 
+def test_python_nodes_on_sim_time_take_the_coarse_clock(monkeypatch):
+    # Gazebo's /clock (250 Hz) took 96 % of a core in the charger/gripper
+    # driver (rclpy); in SIM it reads the coarse clock instead. C++ nodes keep
+    # /clock; nothing is remapped outside SIM (wall time there).
+    monkeypatch.setattr(system_spec_module, "Node", lambda **kwargs: kwargs)
+    monkeypatch.setattr(system_spec_module, "resolve_ros_params_file", lambda profile_name: f"{profile_name}.yaml")
+    monkeypatch.setattr(system_spec_module, "get_package_prefix", lambda package: f"/opt/{package}")
+    for profile_name in ("sim", "hil", "real"):
+        entities = get_system_profile(profile_name).entity_map()
+        controller = entities["maneuver_controller"].launch_factory(profile_name)
+        assert controller["remappings"] is None
+        if "charger_gripper" not in entities:  # hil: the Pi runs the driver
+            continue
+        driver = entities["charger_gripper"].launch_factory(profile_name)
+        expected = [("/clock", "/simulation/clock_coarse")] if profile_name == "sim" else None
+        assert driver["remappings"] == expected, profile_name
+    assert system_spec_module.COARSE_CLOCK_TOPIC == "/simulation/clock_coarse"
+
+
 def test_custom_operation_uses_sim_time_only_in_sim():
     # custom_operation shares reference-stream deadlines with the maneuver
     # controller and mission executor, so its time base follows the same

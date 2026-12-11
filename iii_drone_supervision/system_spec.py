@@ -427,6 +427,15 @@ def _opti_track_pose_relay_command(profile_name: str) -> str:
     return f"{shlex.quote(str(executable))} --ros-args {DISABLE_ROS_FILE_LOGGING}"
 
 
+# SIM: the coarse simulation clock (iii_drone_simulation sim_assets.launch.py's
+# clock_throttle: /clock at most 25 times per simulated second). A Python node
+# on simulation time takes it instead of Gazebo's 250 Hz /clock, whose samples
+# took most of a core per Python node (the charger/gripper driver: 96 %). C++
+# nodes keep /clock: their reference streams stamp and judge in ROS time at up
+# to 100 Hz.
+COARSE_CLOCK_TOPIC = "/simulation/clock_coarse"
+
+
 def _node_entity(
     entity_id: str,
     *,
@@ -448,19 +457,22 @@ def _node_entity(
 ) -> SystemEntitySpec:
     def factory(profile_name: str, output: str | dict = "", environment: dict[str, str] | None = None) -> Node:
         extra = extra_parameters(profile_name) if extra_parameters is not None else {}
+        on_sim_time = sim_time and profile_name == "sim"
+        coarse_clock = on_sim_time and executable.endswith(".py")
         return Node(
             package=package,
             executable=executable,
             namespace=namespace,
             name=name,
             arguments=list(arguments),
+            remappings=[("/clock", COARSE_CLOCK_TOPIC)] if coarse_clock else None,
             ros_arguments=[*ros_arguments, DISABLE_ROS_FILE_LOGGING],
             parameters=[
                 resolve_ros_params_file(profile_name),
                 # SIM only: in HIL the onboard nodes run on wall time as on
                 # the real drone (Gazebo's real-time factor is 1.0), instead
                 # of each taking the 250 Hz /clock (4-5 % of a Pi core apiece).
-                {"use_sim_time": sim_time and profile_name == "sim"},
+                {"use_sim_time": on_sim_time},
                 *([extra] if extra else []),
             ],
             output=output or captured_output(),
