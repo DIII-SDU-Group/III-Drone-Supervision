@@ -612,7 +612,7 @@ def _custom_operation_entity(*, profiles: tuple[str, ...]) -> SystemEntitySpec:
 
 # The charger/gripper driver and its simulated board live in the public
 # repository src/magnetic-charger-gripper-ros2 (docs/charger-gripper-safety.md).
-# The driver runs in real and in SIM, where it talks protocol v2 to the
+# The driver runs in real and in SIM, where it talks protocol 2.1 to the
 # simulated board (the charger_gripper_board service) over its pseudo-terminal
 # (the sim set's /payload/charger_gripper/serial_port). III adds its bench
 # interlock: Core's awareness (on the cable?) and the mission status (a cable
@@ -624,7 +624,7 @@ SIM_CHARGER_GRIPPER_BOARD_LINK = "/tmp/magnetic_charger_gripper_sim/board"
 
 def _sim_charger_gripper_board_command(profile_name: str) -> str:
     """The simulated charger/gripper board (magnetic_charger_gripper_sim), run
-    directly: protocol v2 on a pseudo-terminal at SIM_CHARGER_GRIPPER_BOARD_LINK."""
+    directly: protocol 2.1 on a pseudo-terminal at SIM_CHARGER_GRIPPER_BOARD_LINK."""
     del profile_name
     executable = (Path(get_package_prefix("magnetic_charger_gripper_sim")) / "lib" / "magnetic_charger_gripper_sim"
                   / "sim_charger_gripper_board")
@@ -917,7 +917,7 @@ _COMMON_SERVICES: tuple[SystemServiceSpec, ...] = (
     ),
     SystemServiceSpec(
         # The simulated charger/gripper board (magnetic_charger_gripper_sim):
-        # protocol v2 on a pseudo-terminal for the driver, the Gazebo latch and
+        # protocol 2.1 on a pseudo-terminal for the driver, the Gazebo latch and
         # PX4's simulated battery charge. A boot service, like a powered board:
         # stopping or restarting the stack (the driver) leaves it, its frame
         # counter and its parameters alone. Ready while its 1 Hz state arrives.
