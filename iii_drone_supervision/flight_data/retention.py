@@ -237,6 +237,9 @@ QUIET_IDLE_EVENTS = frozenset({
     "processes_running", "parameters_recorded", "px4_log_listing", "px4_sd_card", "px4_clock_set",
     "clock_unsynchronized", "clock_synchronized", "storage_warning", "storage_recovered",
     "recording_unhealthy", "recording_healthy", "px4_log_listed",
+    # PX4's mode on the ground (its first value at the flight's open, a mode
+    # switched while disarmed): nothing flew.
+    "px4_mode",
 })
 
 
