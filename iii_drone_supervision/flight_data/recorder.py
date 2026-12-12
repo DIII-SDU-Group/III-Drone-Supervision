@@ -223,6 +223,62 @@ def parse_manifest(document: Any, profile: str = "", path: Path | None = None) -
     )
 
 
+# What every aircraft profile's bag must hold for a flight to be diagnosable
+# from its record alone (docs/flight-record-diagnosability-audit-2026-12-12.md):
+# the vehicle's state and PX4's mode, arming, failsafe and battery; the
+# controller's reference, setpoint and maneuver state; the mission and Custom
+# Operation status; arming holds; process and system health; parameters; and
+# every log line. The ``all_topics`` manifests (real, hil, sim) record them all;
+# ``opti_track`` lists them. tests/test_flight_data_recorder.py holds every
+# manifest to it. High-rate PX4 internals (sensor_combined, actuator outputs)
+# are in the ULog.
+DIAGNOSTIC_TOPICS = (
+    "/fmu/out/vehicle_odometry",
+    "/fmu/out/vehicle_local_position",
+    "/fmu/out/vehicle_status_v1",
+    "/fmu/out/vehicle_land_detected",
+    "/fmu/out/vehicle_control_mode",
+    "/fmu/out/failsafe_flags",
+    "/fmu/out/battery_status",
+    "/fmu/out/estimator_status_flags",
+    "/fmu/out/vehicle_command_ack",
+    "/fmu/in/vehicle_command",
+    "/fmu/in/trajectory_setpoint",
+    "/control/maneuver_controller/reference",
+    "/control/maneuver_controller/current_maneuver",
+    "/control/maneuver_controller/maneuver_queue",
+    "/control/maneuver_controller/combined_drone_awareness",
+    "/control/maneuver_controller/fly_to_position/_action/status",
+    "/mission/status",
+    "/mission/custom_operation/mode_status",
+    "/arming_authority/status",
+    "/supervision/system_health",
+    "/configuration/configuration_server/active_set",
+    "/configuration/configuration_server/parameter_updates",
+    "/parameter_events",
+    "/rosout",
+)
+
+
+def records_topic(manifest: RecordingManifest, topic: str, topic_type: str = "") -> bool:
+    """Whether a recording with this manifest records the topic (ros2 bag's selection rules)."""
+    hidden = any(part.startswith("_") for part in topic.split("/") if part)
+    if hidden and not manifest.include_hidden_topics:
+        return False
+    if topic_type and topic_type in manifest.exclude_topic_types:
+        return False
+    if manifest.all_topics:
+        return not (manifest.exclude_regex and re.search(manifest.exclude_regex, topic))
+    if manifest.regex:
+        pattern = manifest.regex
+        if manifest.topics:
+            pattern = "^(" + "|".join(re.escape(name) for name in manifest.topics) + ")$|" + manifest.regex
+        if not re.search(pattern, topic):
+            return False
+        return not (manifest.exclude_regex and re.search(manifest.exclude_regex, topic))
+    return topic in manifest.topics
+
+
 def _source_manifest_directory() -> Path:
     # <package>/iii_drone_supervision/flight_data/recorder.py -> <package>/config/recording
     return Path(__file__).resolve().parents[2].joinpath(*MANIFEST_DIRECTORY)

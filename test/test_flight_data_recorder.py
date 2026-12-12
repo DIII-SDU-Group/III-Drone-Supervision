@@ -4,6 +4,8 @@ import signal
 import subprocess
 from types import SimpleNamespace
 
+import re
+
 import pytest
 import yaml
 
@@ -103,13 +105,12 @@ def test_installed_manifests_parse():
         assert manifest.profile == profile
     opti_track = load_manifest("opti_track")
     assert not opti_track.all_topics
-    assert opti_track.regex == "^/mission/modes/[^/]+/status$"
+    assert re.search(opti_track.regex, "/mission/modes/opti_track_hover/status")
     assert "/mission/status" in opti_track.topics
     sim = load_manifest("sim")
     assert sim.all_topics and sim.include_hidden_topics and sim.exclude_regex
     # Every all-topics profile leaves out the transports and the SIM's diagnostic depth camera,
     # and keeps the radar, the perception outputs and PX4.
-    import re
     for profile in ("sim", "hil", "real"):
         source = parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile)
         exclude = re.compile(source.exclude_regex)
@@ -131,6 +132,33 @@ def test_installed_manifests_parse():
         assert required["/fmu/out/vehicle_local_position"] == "px4_msgs/msg/VehicleLocalPosition"
     source = parse_manifest(yaml.safe_load((MANIFEST_DIR / "opti_track.yaml").read_text()), "opti_track")
     assert "/configuration/configuration_server/parameter_updates" in source.topics
+    # The transit following error and the controller's failure reason are in every aircraft bag
+    # (real and hil record all topics).
+    for topic in ("/control/maneuver_controller/reference_stream", "/control/maneuver_controller/goal_rejections",
+                  "/fmu/out/vehicle_odometry", "/rosout"):
+        assert topic in source.topics, topic
+
+
+def test_every_aircraft_manifest_records_what_a_flight_investigation_needs():
+    """docs/flight-record-diagnosability-audit-2026-12-12.md: the record alone must explain the flight."""
+    from iii_drone_supervision.flight_data.recorder import DIAGNOSTIC_TOPICS, records_topic
+
+    for profile in ("real", "opti_track", "hil", "sim"):
+        manifest = parse_manifest(yaml.safe_load((MANIFEST_DIR / f"{profile}.yaml").read_text()), profile)
+        missing = [topic for topic in DIAGNOSTIC_TOPICS if not records_topic(manifest, topic)]
+        assert not missing, (profile, missing)
+    opti_track = parse_manifest(yaml.safe_load((MANIFEST_DIR / "opti_track.yaml").read_text()), "opti_track")
+    # Every action's goal status and feedback (hidden topics), every lifecycle transition.
+    for topic in ("/mission/custom_operation/run_operation/_action/status",
+                  "/control/maneuver_controller/hover/_action/feedback",
+                  "/control/maneuver_controller/maneuver_controller/transition_event"):
+        assert records_topic(opti_track, topic), topic
+    # Not the 100 Hz PX4 internals (in the ULog), nor images anywhere.
+    for topic in ("/fmu/out/sensor_combined", "/fmu/out/vehicle_imu", "/_hidden/other"):
+        assert not records_topic(opti_track, topic), topic
+    real = parse_manifest(yaml.safe_load((MANIFEST_DIR / "real.yaml").read_text()), "real")
+    assert not records_topic(real, "/sensor/cable_camera/image_raw", "sensor_msgs/msg/Image")
+    assert not records_topic(real, "/depth_camera/points")
 
 
 def test_required_topics_must_name_their_types():

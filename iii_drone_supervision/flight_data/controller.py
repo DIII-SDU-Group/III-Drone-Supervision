@@ -91,6 +91,8 @@ from . import definitions as bag_definitions
 from . import missions as mission_content
 from .parameters import ParameterRecorder
 from .resources import ResourceMonitor
+from . import runtime_record
+from .ros_inputs import nav_state_name
 from .runtime_events import COPY_PERIOD_S as EVENTS_COPY_PERIOD_S, RuntimeEventCopier
 from .software import software_version
 from . import px4_reboot
@@ -147,7 +149,7 @@ QUIET_EVENTS = frozenset({
     "flight_opened", "flight_renamed", "recording_started", "recording_stopped", "error",
     "clock_unsynchronized", "clock_synchronized", "px4_clock_set", "px4_log_listing", "px4_sd_card",
     "storage_warning", "storage_recovered",
-    "processes_running", "parameters_recorded", "parameters_pending_at_boot",
+    "processes_running", "parameters_recorded", "parameters_pending_at_boot", "px4_mode",
 })
 # The PX4 log downloader's events about PX4 rather than one log: noted in the
 # open flight.
@@ -169,6 +171,11 @@ ROSBAG_INFO_PERIOD_S = 60.0
 # The same error is written to the timeline at most this often.
 ERROR_REPEAT_S = 60.0
 RECORD_CACHE_SIZE = 16
+# A started process's command line and environment are read this long after
+# its start, once its launch has started its nodes.
+PROCESS_SNAPSHOT_DELAY_S = 5.0
+# A Mission Exit this close to the mission's end is its cause.
+MISSION_EXIT_WINDOW_S = 10.0
 
 
 def read_boot_id() -> str:
@@ -280,6 +287,8 @@ class FlightDataController:
         resource_monitor: Any = None,
         runtime_events: Any = None,
         mission_catalogs: Callable[[], Sequence[Path]] | None = None,
+        setup_state: Callable[[], Mapping[str, Any]] | None = None,
+        proc_root: Path = Path("/proc"),
     ):
         self._environ = environ if environ is not None else os.environ
         self.root = Path(root) if root is not None else layout.flight_data_root()
@@ -319,6 +328,15 @@ class FlightDataController:
         self._runtime_events = runtime_events if runtime_events is not None else RuntimeEventCopier()
         self._next_events = 0.0
         self._mission_catalogs = mission_catalogs
+        # How the processes ran (runtime_record): the daemon's setup drift,
+        # /proc for command lines and environments, and the process starts
+        # whose snapshot is due once their children have started.
+        self._setup_state = setup_state
+        self._proc_root = Path(proc_root)
+        self._pending_snapshots: list[tuple[float, str, int, str]] = []
+        self._pending_lock = threading.Lock()
+        # The PX4 mode and failsafe last written to the open flight's timeline.
+        self._px4_mode_noted: tuple[int, bool] | None = None
         self._opened_mono: float | None = None
         self._active_mono: float | None = None
         try:
@@ -392,6 +410,10 @@ class FlightDataController:
         self._closed = False
 
     # -- configuration --------------------------------------------------------------
+
+    def set_setup_state(self, setup_state: Callable[[], Mapping[str, Any]]) -> None:
+        """The daemon's setup drift snapshot (``setup_drift.snapshot_of``), for each flight's ``runtime``."""
+        self._setup_state = setup_state
 
     def set_processes(self, processes: Callable[[], Mapping[str, int]]) -> None:
         """The live processes III runs (``{name: pid}``), from the system manager."""
@@ -518,6 +540,14 @@ class FlightDataController:
         if record is None:
             return
         self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
+        if name in ("process_started", "node_started") and fields.get("node"):
+            # Its command line and environment, once its launch has started
+            # its children (docs/flight-data.md "Runtime"). A service start
+            # names no pid: it is looked up among III's processes then.
+            reason = "process started" if name == "process_started" else str(fields.get("reason") or "restarted")
+            with self._pending_lock:
+                self._pending_snapshots.append((self._monotonic() + PROCESS_SNAPSHOT_DELAY_S, str(fields["node"]),
+                                                int(fields.get("pid") or 0), reason))
 
     # -- logs ---------------------------------------------------------------------------
 
@@ -569,7 +599,9 @@ class FlightDataController:
                     reason=reason, processes=[{"name": name, "pid": pid} for name, pid in sorted(roots.items())])
         self._guard("recording the parameters", self.parameters.attach, record)
         self._guard("switching the resource telemetry", self._resources.switch, record.path)
+        self._px4_mode_noted = None
         self._jobs.put(lambda record=record: self._note_software(record))
+        self._jobs.put(lambda record=record, roots=dict(roots), reason=reason: self._note_runtime(record, roots, reason))
 
     def _flight_closed(self) -> None:
         self._guard("closing the parameters", self.parameters.attach, None)
@@ -586,6 +618,61 @@ class FlightDataController:
             "source": "none", "summary": "unknown"}
         self._software = software
         self._guard("noting the software", record.update, source=software.get("summary") or "", software=software)
+
+    def _note_runtime(self, record: FlightRecord, roots: Mapping[str, int], reason: str) -> None:
+        """flight.yaml ``runtime`` and ``boot_id``, and a ``processes.jsonl`` line per process
+        (docs/flight-data.md "Runtime"): how every process of the flight was started."""
+        setup = self._guard("reading the setup drift", self._setup_state) if self._setup_state is not None else None
+        runtime = self._guard("reading the daemon's runtime", runtime_record.daemon_runtime, dict(self._environ),
+                              setup_drift=setup if isinstance(setup, Mapping) else None)
+        fields: dict[str, Any] = {}
+        if runtime:
+            fields["runtime"] = runtime
+        boot_id = self._guard("reading the boot id", self._boot_id)
+        if boot_id:
+            fields["boot_id"] = boot_id
+        if fields:
+            self._guard("noting the runtime", record.update, **fields)
+        children = self._guard("scanning the processes", runtime_record.parent_map, self._proc_root) or {}
+        for name, pid in sorted(roots.items()):
+            self._write_process_snapshot(record, name, pid, f"flight opened ({reason})", children)
+
+    def _write_process_snapshot(self, record: FlightRecord, name: str, pid: int, reason: str,
+                                children: Mapping[int, list[int]] | None = None) -> None:
+        snapshot = self._guard(f"reading process {name}", runtime_record.process_snapshot, name, int(pid),
+                               reason=reason, proc_root=self._proc_root, children=children, now=self._now())
+        if not snapshot:
+            return
+        line = json.dumps(snapshot, separators=(", ", ": ")) + "\n"
+
+        def append() -> None:
+            if not record.path.is_dir():
+                return  # renamed or deleted meanwhile: never recreate it
+            with (record.path / runtime_record.PROCESSES_FILE).open("a", encoding="utf-8") as stream:
+                stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        self._guard(f"writing the process snapshot of {name}", append)
+
+    def _snapshot_due(self) -> None:
+        """The process starts whose snapshot is due (their launch has started its children)."""
+        now = self._monotonic()
+        with self._pending_lock:
+            due = [entry for entry in self._pending_snapshots if entry[0] <= now]
+            self._pending_snapshots = [entry for entry in self._pending_snapshots if entry[0] > now]
+        record = self._record
+        if not due or record is None:
+            return
+        roots = self._process_roots() if any(not entry[2] for entry in due) else {}
+        snapped: set[tuple[str, int]] = set()
+        for _, name, pid, reason in due:
+            pid = pid or roots.get(name, 0)
+            if not pid or (name, pid) in snapped:
+                continue  # a node of a process already read, or one that is not a process of its own
+            snapped.add((name, pid))
+            self._jobs.put(lambda record=record, name=name, pid=pid, reason=reason:
+                           self._write_process_snapshot(record, name, pid, reason))
 
     def _write_definitions(self, record: FlightRecord) -> None:
         result = self._guard(f"writing the message definitions of {record.id}", bag_definitions.write_definitions,
@@ -713,11 +800,28 @@ class FlightDataController:
                 if span.id in closed_now and not reindex:
                     # Cut off (power loss): its bag is finalized now.
                     self._jobs.put(lambda path=span.path: self._definitions_job(path))
+                if span.id in closed_now:
+                    # Cut off: the journal its last copy did not reach (the
+                    # seconds before a power loss, a crashed daemon's traceback).
+                    self._jobs.put(lambda path=span.path: self._journal_tail_job(path))
         if self._profile:
             self._adopt_unsynchronized()
         if booted_before is not None:
             with self._lock:
                 self._open_flight("daemon_start", previous_id=previous_id)
+
+    def _journal_tail_job(self, path: Path) -> None:
+        copy_tail = getattr(self._journal, "copy_tail", None)
+        if copy_tail is None:
+            return
+        data = self._guard(f"reading {Path(path).name}", layout.read_flight_yaml, Path(path)) or {}
+        started = layout.parse_iso8601(data.get("started_at"))
+        boot_id = data.get("boot_id") or (data.get(CLOCK_REFERENCE) or {}).get("boot_id")
+        copied = self._guard(f"copying the journal tail of {Path(path).name}", copy_tail,
+                             Path(path) / layout.LOGS_DIRECTORY, started or self._now(), boot_id)
+        if copied:
+            LOGGER.info(f"flight {Path(path).name}: the journal after its last copy (boot {boot_id or 'of its cursor'}) "
+                        f"copied for {copied} unit(s)")
 
     def _reindex_job(self, bag: Path) -> None:
         if not self._guard(f"reindexing {bag}", self._reindex, bag):
@@ -1564,6 +1668,8 @@ class FlightDataController:
                             mission_id = str(fields.get("mission_id") or "")
                             self._jobs.put(lambda record=record, mission_id=mission_id, content=content:
                                            self._note_mission(record, mission_id, content))
+                        elif decision.name == "mission_ended":
+                            fields.update(self._mission_exit_fields(snapshot, now))
                         self._guard(f"writing {decision.name}", record.observe, decision.name, at=now, **fields)
                     elif decision.kind == "cut":
                         self._guard("cutting the flight", self._cut, now, dict(decision.fields))
@@ -1587,10 +1693,52 @@ class FlightDataController:
             if self._recorder is not None and monotonic >= self._next_recorder_poll:
                 self._next_recorder_poll = monotonic + RECORDER_POLL_S
                 self._write_recorder_events(self._guard("polling the recording", self._recorder.poll) or ())
+        self._guard("noting the PX4 mode", self._note_px4_mode, snapshot, now)
+        self._guard("reading the started processes", self._snapshot_due)
         monotonic = self._monotonic()
         if monotonic >= self._next_log_sync:
             self._next_log_sync = monotonic + LOG_SYNC_S
             self._guard("syncing the node logs", self.router.sync)
+
+    def _mission_exit_fields(self, snapshot: Any, now: datetime) -> dict[str, Any]:
+        """``mission_ended``'s cause: the executor's Mission Exit (operator mode change, stick
+        override, PX4 failsafe, latch lost) when it happened within ``MISSION_EXIT_WINDOW_S``."""
+        exit_info = tuple(getattr(snapshot, "mission_exit", ()) or ())
+        if len(exit_info) < 3:
+            return {}
+        reason, nav_state, stamp = exit_info[0], exit_info[1], exit_info[2]
+        try:
+            age = layout.utc(now).timestamp() - float(stamp)
+        except (TypeError, ValueError):
+            return {}  # silent: an unreadable exit stamp names no cause
+        if age > MISSION_EXIT_WINDOW_S or age < -MISSION_EXIT_WINDOW_S:
+            return {}  # an earlier run's exit: this run ended by itself
+        names = dict(getattr(snapshot, "mode_names", ()) or ())
+        return {"exit_reason": str(reason), "px4_nav_state": int(nav_state),
+                "px4_mode": nav_state_name(int(nav_state), names)}
+
+    def _note_px4_mode(self, snapshot: Any, now: datetime) -> None:
+        """A ``px4_mode`` event at every change of PX4's mode or failsafe flag in the open flight."""
+        record = self._record
+        nav_state = getattr(snapshot, "px4_nav_state", None)
+        if record is None or nav_state is None:
+            return
+        failsafe = bool(getattr(snapshot, "px4_failsafe", False))
+        current = (int(nav_state), failsafe)
+        previous = self._px4_mode_noted
+        if previous == current:
+            return
+        self._px4_mode_noted = current
+        names = dict(getattr(snapshot, "mode_names", ()) or ())
+        fields: dict[str, Any] = {"nav_state": current[0], "mode": nav_state_name(current[0], names),
+                                  "failsafe": failsafe}
+        if previous is not None:
+            fields["previous"] = nav_state_name(previous[0], names)
+            if previous[1] != failsafe:
+                fields["failsafe_changed"] = True
+        else:
+            fields["initial"] = True
+        self._guard("writing px4_mode", record.event, "px4_mode", at=now, **fields)
 
     def _tick_loop(self) -> None:
         while not self._stop.wait(self._tick_s):
