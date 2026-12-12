@@ -46,7 +46,7 @@ def test_inputs_are_known_while_fresh_and_unknown_once_stale():
     clock.now += 1.5
     # The mission and the operation went quiet; the gripper still reports.
     assert state.snapshot() == RosInputSnapshot(gripper_closed=False)
-    assert state.ages() == {"mission": 3.5, "custom_operation": 3.5, "gripper": 1.5}
+    assert state.ages() == {"mission": 3.5, "custom_operation": 3.5, "gripper": 1.5, "px4_status": None}
 
 
 def test_an_inactive_mission_has_no_id():

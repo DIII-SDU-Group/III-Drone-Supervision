@@ -5,10 +5,17 @@
 # and calibration, PX4's estimate and external-vision fusion, and the
 # flight-control state. There is no payload, perception or cable. The regex
 # adds every mission mode's status topic (/mission/modes/<mode>/status), so no
-# mission needs its own list.
+# mission needs its own list, every action's goal status and feedback (hidden
+# topics: /<server>/_action/status|feedback; the goals' acceptance, aborts and
+# progress) and every lifecycle node's transition events.
+#
+# Diagnosable from the record alone (docs/flight-record-diagnosability-audit-2026-12-12.md):
+# every topic of recorder.DIAGNOSTIC_TOPICS is here (a test holds every
+# manifest to it). PX4's high-rate internals (sensor_combined, attitude
+# setpoints, actuator outputs, vibration) are in the flight's ULog.
 all_topics: false
-include_hidden_topics: false
-regex: "^/mission/modes/[^/]+/status$"
+include_hidden_topics: true
+regex: "^/mission/modes/[^/]+/status$|/_action/(status|feedback)$|/transition_event$"
 topics:
   - /opti_track/pose_relay/health
   - /opti_track/pose_relay/fresh
@@ -50,6 +57,33 @@ topics:
   # update (also written into the flight's parameters/, docs/flight-data.md).
   - /configuration/configuration_server/active_set
   - /configuration/configuration_server/parameter_updates
+  # The decisions and health around the flight (2026-12-12 audit), 20-25
+  # messages a second together (the list above is about 400): PX4's battery,
+  # control mode, estimator events and sensor biases, home, its mode
+  # completions and III's mode registrations; III's arming holds, the
+  # controller's view of the drone (on ground, in flight) and its reference
+  # acknowledgements; the system and process health, the diagnostics, the TF
+  # broadcaster's and configuration server's heartbeats; ROS parameter events.
+  - /fmu/out/battery_status
+  - /fmu/out/vehicle_control_mode
+  - /fmu/out/estimator_event_flags
+  - /fmu/out/estimator_sensor_bias
+  - /fmu/out/home_position
+  - /fmu/out/position_setpoint_triplet
+  - /fmu/out/mode_completed
+  - /fmu/out/register_ext_component_reply
+  - /fmu/in/register_ext_component_request
+  - /fmu/in/unregister_ext_component
+  - /fmu/in/config_control_setpoints
+  - /arming_authority/status
+  - /control/maneuver_controller/combined_drone_awareness
+  - /control/maneuver_controller/reference_ack
+  - /supervision/system_health
+  - /supervision/process_health
+  - /diagnostics
+  - /drone_frame_broadcaster/is_alive
+  - /configuration/configuration_server/heartbeat
+  - /parameter_events
 
 # Must flow and be recorded before the aircraft may arm on real and
 # opti_track (the pre-arm recording gate; elsewhere only reported).

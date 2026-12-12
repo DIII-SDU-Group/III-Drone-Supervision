@@ -1216,7 +1216,10 @@ def serve(socket_path: Path) -> None:
             return roots
 
         try:
-            flight_data = FlightDataController(arming_holds=arming_holds, processes=processes)
+            # Each flight records the daemon's setup drift with its environment
+            # (docs/flight-data.md "Runtime").
+            flight_data = FlightDataController(arming_holds=arming_holds, processes=processes,
+                                               setup_state=lambda: setup_drift.snapshot_of(setup))
             manager.set_flight_data(flight_data)
             runtime.flight_data = flight_data
             flight_data.start()
