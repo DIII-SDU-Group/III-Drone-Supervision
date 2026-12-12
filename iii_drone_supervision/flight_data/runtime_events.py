@@ -8,7 +8,8 @@ session per Runtime API process. The daemon copies the new lines of the
 newest session into ``<flight>/logs/runtime_api/events.jsonl`` about every
 ``COPY_PERIOD_S`` and at each cut, and writes each operator command into the
 timeline: ``operator_command`` (``command``, ``request_id``, ``source``:
-``gui``, ``cli``, ``mcp``, ...; ``client``, ``accepted``, ``reason``) for a
+``gui``, ``cli``, ``mcp``, ...; ``client``, ``accepted``, ``reason``,
+``requester``: who asked, docs/flight-data.md "Requests") for a
 decision and ``operator_command_result`` (``command``, ``request_id``,
 ``status``, ``message``) for a result. The read position (session and byte
 offset) is kept in ``logs/runtime_api/.events.cursor``, so a daemon restart
@@ -184,6 +185,8 @@ class RuntimeEventCopier:
                 client=client,
                 accepted=bool(details.get("accepted")),
                 **({"reason": details["reason"]} if details.get("reason") else {}),
+                # Who asked (docs/flight-data.md "Requests"): the HTTP request's requester.
+                **({"requester": details["requester"]} if isinstance(details.get("requester"), dict) else {}),
             )
         elif category == "command_result":
             record.event(

@@ -254,6 +254,10 @@ def px4_log_download_message(px4_log: Mapping[str, Any]) -> str:
     return detail + "; try again once it is done ('iii flight-data status')"
 
 
+# An announced daemon stop this recent names its requester in ``flight_closed``.
+DAEMON_STOP_ANNOUNCEMENT_S = 120.0
+
+
 class FlightDataController:
     def __init__(
         self,
@@ -363,6 +367,10 @@ class FlightDataController:
         self._records_lock = threading.Lock()
         self._records: OrderedDict[str, FlightRecord] = OrderedDict()
         self._record: FlightRecord | None = None
+        # The daemon request running now and an announced daemon stop: the
+        # cause a closing flight names (docs/flight-data.md "Requests").
+        self._request_context: dict[str, Any] | None = None
+        self.daemon_stop_announcement: dict[str, Any] | None = None
         self._policy = CutPolicy()
         self._profile: str | None = (self._environ.get(PROFILE_ENVIRONMENT) or "").strip().lower() or None
         self._booted_profile: str | None = None
@@ -548,6 +556,32 @@ class FlightDataController:
             with self._pending_lock:
                 self._pending_snapshots.append((self._monotonic() + PROCESS_SNAPSHOT_DELAY_S, str(fields["node"]),
                                                 int(fields.get("pid") or 0), reason))
+
+    def request_event(self, name: str, *, at: datetime | None = None, **fields: Any) -> str | None:
+        """A request's event (``system_request``, ``system_request_result``) in the open
+        flight: the flight's id, or None when no flight is open (docs/flight-data.md "Requests")."""
+        record = self._record
+        if record is None:
+            return None
+        self._guard(f"writing {name}", record.event, name, at=at or self._now(), **fields)
+        return record.id
+
+    def set_request_context(self, context: Mapping[str, Any] | None) -> None:
+        """The daemon request running now (None: none): a flight it closes names it."""
+        self._request_context = dict(context) if context else None
+
+    def _closing_fields(self, reason: str) -> dict[str, Any]:
+        """``flight_closed``'s cause: the running request (a shutdown), else an announced daemon stop."""
+        context = getattr(self, "_request_context", None)
+        if context:
+            return {"operation_id": context.get("operation_id"), "requested_by": context.get("requested_by")}
+        announced = getattr(self, "daemon_stop_announcement", None)
+        # systemd stops the daemon right after the announcement (system_daemon).
+        if (reason == "daemon_stop" and announced
+                and time.monotonic() - float(announced.get("mono") or 0.0)
+                <= float(announced.get("window_s") or DAEMON_STOP_ANNOUNCEMENT_S)):
+            return {"operation_id": announced.get("operation_id"), "requested_by": announced.get("requested_by")}
+        return {}
 
     # -- logs ---------------------------------------------------------------------------
 
@@ -977,7 +1011,7 @@ class FlightDataController:
             events = self._guard("stopping the recording", self._recorder.stop)
             self._write_recorder_events(events or ())
         now = self._now()
-        self._guard("closing the flight", record.close, reason, now)
+        self._guard("closing the flight", record.close, reason, now, **self._closing_fields(reason))
         self._guard("copying the journal", self._journal.copy_into, record.logs_dir, record.started_at or now)
         self._guard("copying the Runtime API's events", self._runtime_events.copy_into, record)
         self._record = None

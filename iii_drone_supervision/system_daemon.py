@@ -119,6 +119,21 @@ switches it (persisted), answered at once; ``autoboot`` is also in the
 ``ping``, ``status`` and ``runtime_status`` replies::
 
     {"ok": true, "result": {"autoboot": {"enabled": true, "state": "booted", "settled": true, ...}}}
+
+Who asked (``request_record``, docs/flight-data.md "Requests"): every
+state-changing request may carry a ``requester`` (``iii_drone_contracts.requester``:
+kind, user, host, pid, command line, MCP tool, Runtime API client); the daemon
+adds the socket peer (``SO_PEERCRED``) and logs one line per request with its
+operation id, arguments and requester (WARN when refused) and writes
+``system_request`` / ``system_request_result`` into the open flight. A
+``lifecycle_check`` with ``"announce": true`` (``daemon_stop`` or
+``daemon_restart``, optional ``window_s``) names who stops the daemon next.
+``{"command": "record_request", "action", "outcome": "started" | "succeeded"
+| "failed", "arguments", "operation_id", "error", "requester"}`` records an
+action a client took past the daemon (an MCP tool's PX4 command, a CLI
+gripper command), answered at once::
+
+    {"ok": true, "result": {"recorded": true, "flight_id": "2026-12-12_11-50-02Z"}}
 """
 
 from __future__ import annotations
@@ -142,12 +157,15 @@ import time
 
 from . import autoboot as autoboot_policy
 from . import lifecycle_gate
+from . import request_record
 from . import setup_drift
 from .arming_holds import ArmingHolds
 from .lifecycle_progress import LifecycleProgress, response_outcome
 from .system_manager import SystemManager
 from .system_spec import resolve_runtime_dir
-from .flight_data.controller import FlightDataController
+# A daemon stop announced this long ago or less names its requester when the
+# daemon stops (systemd stops it right after the announcement).
+from .flight_data.controller import DAEMON_STOP_ANNOUNCEMENT_S, FlightDataController
 from .visualization import controller as visualization
 from .log_retention import (
     BoundedLogStream,
@@ -158,6 +176,8 @@ from .log_retention import (
 from .log_setup import configure_daemon_logging, get_logger
 
 LOGGER = get_logger("iii.daemon")
+# Requests of a handler without a daemon runtime (tests): logged, no flight.
+_REQUESTS = request_record.RequestLog(LOGGER)
 
 
 class _DaemonStopLogs(logging.Filter):
@@ -366,7 +386,7 @@ def _vehicle(flight_data) -> tuple:
 
 
 def _lifecycle_refusal(manager, request: dict, flight_data=None, arming_holds=None, autoboot=None,
-                       *, operation: str | None = None) -> tuple[dict | None, list]:
+                       *, operation: str | None = None, log: bool = True) -> tuple[dict | None, list]:
     """``(reply, forced)``: the in-flight and authority refusal (``lifecycle_gate``) of a command."""
     command = operation or str(request.get("command"))
     if (lifecycle_gate.flight_gated(command, request) is None
@@ -389,8 +409,10 @@ def _lifecycle_refusal(manager, request: dict, flight_data=None, arming_holds=No
     remaining = lifecycle_gate.blocking(found, force=bool(request.get("force")))
     if remaining:
         reply = lifecycle_gate.refusal_reply(command, what, found, remaining)
-        # An expected refusal (in flight, the authority's holds): one line.
-        LOGGER.warning("%s", reply['error'])
+        if log:
+            # An expected refusal (in flight, the authority's holds): one line
+            # (a lifecycle command's: its request line, request_record).
+            LOGGER.warning("%s", reply['error'])
         return reply, []
     forced = [refusal.as_dict() for refusal in found]
     if forced:
@@ -540,7 +562,7 @@ def _autoboot_command(autoboot, request: dict) -> dict:
         snapshot = autoboot.set_enabled(enabled)
     except Exception as exc:  # never fail the daemon
         return {"ok": False, "error": f"switching auto-boot failed: {exc}"}
-    LOGGER.info("auto-boot switched %s", "on" if enabled else "off")
+    # Its one line, with the requester, is the request's (_log_immediate_request).
     return {"ok": True, "result": {"autoboot": snapshot}}
 
 
@@ -553,6 +575,11 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
         command = request.get("command")
         runtime = getattr(self.server, "runtime", None)
         autoboot = getattr(runtime, "autoboot", None)
+        requests = getattr(runtime, "requests", None) or _REQUESTS
+        if _state_changing(request):
+            # Who asked (docs/flight-data.md "Requests"): the client's claim
+            # and the process the kernel names on the other end of the socket.
+            request_record.attribute(request, request_record.peer_of(getattr(self, "connection", None)))
         # Whether this daemon still runs the setup a restart would give it
         # (docs: "Setup drift"); `iii system boot` restarts a drifted idle
         # daemon on a development host.
@@ -617,12 +644,17 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
                 self.server.manager, request, self.server.flight_data,  # type: ignore[attr-defined]
                 getattr(runtime, "arming_holds", None), autoboot,
             )
+            if request.get("announce"):
+                _note_daemon_stop(self.server.flight_data, request, response)  # type: ignore[attr-defined]
+        elif command == "record_request":
+            # An action that did not pass through the daemon, named by its client.
+            response = requests.recorded(request)
         elif command in VIZ_COMMANDS:
             # Answered at once, not behind a running lifecycle command.
             response = visualization.handle(self.server.visualization, request)  # type: ignore[attr-defined]
         else:
             response = self.server.dispatch(request)  # type: ignore[attr-defined]
-        _log_immediate_request(request, response)
+        _log_immediate_request(requests, request, response)
         try:
             self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
         except (BrokenPipeError, ConnectionResetError):  # silent: the client went away
@@ -633,19 +665,71 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             return
 
 
-def _log_immediate_request(request: dict, response: dict | None) -> None:
-    """One line per state-changing request answered at once (PX4 reboot, PX4 log download)."""
+# Requests answered at once that change the system or the vehicle, by
+# command: whether a request changes anything (a PX4 reboot's check, a PX4 log
+# listing and an auto-boot query do not).
+IMMEDIATE_STATE_CHANGING = {
+    "px4_reboot": lambda request: not request.get("check"),
+    "flight_data_px4_download": lambda request: not request.get("list"),
+    "autoboot": lambda request: request.get("enabled") is not None,
+    "kill_session": lambda request: True,
+    "viz_start": lambda request: True,
+    "viz_stop": lambda request: True,
+    # A daemon stop or restart the client is about to run through systemd.
+    "lifecycle_check": lambda request: bool(request.get("announce")),
+}
+def _state_changing(request: dict) -> bool:
     command = request.get("command")
-    if command == "px4_reboot" and not request.get("check"):
-        subject = f"px4_reboot (force={bool(request.get('force'))})"
-    elif command == "flight_data_px4_download" and not request.get("list"):
-        subject = "flight_data_px4_download"
-    else:
+    if command in LIFECYCLE_COMMANDS or command == "record_request":
+        return True
+    changes = IMMEDIATE_STATE_CHANGING.get(command)
+    return bool(changes and changes(request))
+
+
+def _log_immediate_request(requests: "request_record.RequestLog", request: dict, response: dict | None) -> None:
+    """One line (WARN if refused) and one timeline event per state-changing request answered at once."""
+    command = request.get("command")
+    changes = IMMEDIATE_STATE_CHANGING.get(command)
+    if not changes or not changes(request):
         return
-    if (response or {}).get("ok"):
-        LOGGER.info("request %s accepted", subject)
-    else:
-        LOGGER.info("request %s refused: %s", subject, (response or {}).get("error"))
+    what = str(request.get("operation")) if command == "lifecycle_check" else None
+    try:
+        requests.answered(command, request, response, what=what)
+    except Exception as exc:  # pragma: no cover - reporting never fails a request
+        LOGGER.warning("recording the %s request failed: %s", command, exc)
+
+
+def _note_daemon_stop(flight_data, request: dict, response: dict | None) -> None:
+    """An allowed, announced daemon stop or restart: the requester the closing flight names."""
+    if flight_data is None or not (response or {}).get("ok"):
+        return
+    operation = str(request.get("operation") or "")
+    if operation not in ("daemon_stop", "daemon_restart"):
+        return
+    try:
+        window = float(request.get("window_s") or DAEMON_STOP_ANNOUNCEMENT_S)
+    except (TypeError, ValueError):  # silent: not a number; the default window stands in
+        window = DAEMON_STOP_ANNOUNCEMENT_S
+    try:
+        flight_data.daemon_stop_announcement = {
+            "operation": operation, "operation_id": request.get("operation_id") or None,
+            "requested_by": request_record.describe(request.get("requester")), "mono": time.monotonic(),
+            # Provisioning announces before its playbook (minutes): at most 30 min.
+            "window_s": min(max(window, 10.0), 1800.0),
+        }
+    except Exception as exc:  # pragma: no cover - reporting never fails a request
+        LOGGER.warning("noting the announced %s failed: %s", operation, exc)
+
+
+def _announced_stop(flight_data) -> dict | None:
+    """The daemon stop announced within ``DAEMON_STOP_ANNOUNCEMENT_S``, else None."""
+    announced = getattr(flight_data, "daemon_stop_announcement", None)
+    if not isinstance(announced, dict):
+        return None
+    window = float(announced.get("window_s") or DAEMON_STOP_ANNOUNCEMENT_S)
+    if time.monotonic() - float(announced.get("mono") or 0.0) > window:
+        return None
+    return announced
 
 
 @dataclass
@@ -678,6 +762,8 @@ class _DaemonRuntime:
         self._lifecycle: list[str] = []
         # Every lifecycle operation's steps (``lifecycle_progress``).
         self.progress = LifecycleProgress()
+        # Who asked for what: the log and the open flight (request_record).
+        self.requests = request_record.RequestLog(LOGGER, lambda: self.flight_data)
 
     def lifecycle_commands(self) -> list[str]:
         return list(self._lifecycle)
@@ -739,22 +825,31 @@ class _DaemonRuntime:
                     break
 
                 command = queued.request.get("command")
+                logged = command in LIFECYCLE_COMMANDS
                 refusal = _command_refusal(
                     self.manager, queued.request, self.flight_data, self.arming_holds, self.autoboot,
                 )
                 owner, hold = (None, None) if refusal is not None else self._hold_for(command, queued.request)
                 reporter = self._begin_operation(queued.request) if command in LIFECYCLE_COMMANDS else None
+                operation_id = reporter.operation_id if reporter is not None else queued.request.get("operation_id")
+                started = None
                 try:
                     if refusal is not None:
                         queued.response = refusal
+                        if logged:
+                            self.requests.refused(command, queued.request, operation_id, refusal.get("error"))
                     else:
+                        if logged:
+                            started = self.requests.started(command, queued.request, operation_id)
                         queued.response = await _handle_request(
                             self.manager, queued.request, self.flight_data, visualization=self.visualization,
-                            arming_holds=self.arming_holds, autoboot=self.autoboot, gated=True,
+                            arming_holds=self.arming_holds, autoboot=self.autoboot, gated=True, quiet=logged,
                         )
                         _note_hold(queued.response, hold)
                         self._record_boot_intent(command, queued.request, queued.response)
                 finally:
+                    if started is not None:
+                        self.requests.finished(started, queued.response)
                     if reporter is not None:
                         self._end_operation(reporter, queued.response)
                         queued.response = _with_operation(queued.response, reporter.operation_id)
@@ -835,11 +930,13 @@ class _DaemonRuntime:
         request = {
             "command": "boot", "profile": profile, "reason": "auto-boot at daemon start",
             "title": f"Auto-boot ({profile}, attempt {autoboot.attempts})", "source": "auto-boot",
+            "requester": _own_requester("autoboot"),
         }
         with self.lifecycle_lock:
             self._lifecycle.append("boot")
         owner, _hold = self._hold_for("boot", {})
         reporter = self._begin_operation(request)
+        started = self.requests.started("boot", request, reporter.operation_id)
         response = None
         try:
             response = await _handle_request(
@@ -848,10 +945,12 @@ class _DaemonRuntime:
                 self.flight_data,
                 visualization=self.visualization,
                 arming_holds=self.arming_holds,
+                quiet=True,
             )
         except Exception as exc:  # pragma: no cover - _handle_request answers errors itself
             response = {"ok": False, "error": str(exc)}
         finally:
+            self.requests.finished(started, response)
             self._end_operation(reporter, response)
             if owner is not None:
                 self._release_hold(owner)
@@ -896,11 +995,12 @@ class _DaemonRuntime:
         request = {
             "command": RECOVER_COMMAND, "select_nodes": [entity_id], "reason": reason,
             "title": f"Automatic recovery ({entity_id}, attempt {attempt} of {maximum})",
-            "source": "auto-recovery",
+            "source": "auto-recovery", "requester": _own_requester("recovery"),
         }
         with self.lifecycle_lock:
             self._lifecycle.append(RECOVER_COMMAND)
         reporter = self._begin_operation(request)
+        started = self.requests.started(RECOVER_COMMAND, request, reporter.operation_id)
         response = None
         try:
             result = await asyncio.to_thread(manager.run_recovery_attempt, entity_id)
@@ -909,6 +1009,7 @@ class _DaemonRuntime:
             LOGGER.exception("automatic recovery of %s failed", entity_id)
             response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         finally:
+            self.requests.finished(started, response)
             self._end_operation(reporter, response)
             with self.lifecycle_lock:
                 if RECOVER_COMMAND in self._lifecycle:
@@ -1000,10 +1101,20 @@ def _command_refusal(manager, request: dict, flight_data=None, arming_holds=None
     """Why a queued command must not run now: a PX4 log download, a reboot, or in flight."""
     refusal = _gate(flight_data, request.get("command"))
     if refusal is not None:
-        LOGGER.info("request %s refused: %s", request.get("command"), refusal.get("error"))
         return refusal
-    reply, _forced = _lifecycle_refusal(manager, request, flight_data, arming_holds, autoboot)
+    reply, _forced = _lifecycle_refusal(manager, request, flight_data, arming_holds, autoboot, log=False)
     return reply
+
+
+def _own_requester(kind: str) -> dict:
+    """The daemon itself as a requester: its auto-boot or its automatic recovery."""
+    requester_info = request_record.requester_info
+    if requester_info is None:
+        return {"kind": kind, "pid": os.getpid()}
+    try:
+        return requester_info.for_process(kind)
+    except Exception:  # pragma: no cover - attribution never fails a request  # silent: minimal requester
+        return {"kind": kind, "pid": os.getpid()}
 
 
 def _request_context(request: dict) -> str:
@@ -1030,16 +1141,19 @@ REFUSAL_EXCEPTIONS = (RuntimeError, KeyError, ValueError)
 
 async def _handle_request(
     manager: SystemManager, request: dict, flight_data=None, *, visualization=None, arming_holds=None,
-    autoboot=None, gated: bool = False,
+    autoboot=None, gated: bool = False, quiet: bool = False,
 ) -> dict:
+    """Run ``request``; ``gated``: its refusal was checked; ``quiet``: the caller logs it (request_record)."""
     command = request["command"]
-    logged = command in LIFECYCLE_COMMANDS
+    logged = command in LIFECYCLE_COMMANDS and not quiet
     if logged:
         LOGGER.info("request %s%s", command, _request_context(request))
     started = time.monotonic()
     if not gated:
         refusal = _command_refusal(manager, request, flight_data, arming_holds, autoboot)
         if refusal is not None:
+            if not quiet:
+                LOGGER.warning("request %s refused: %s", command, refusal.get("error"))
             return refusal
     try:
         response = await _run_request(
@@ -1047,7 +1161,8 @@ async def _handle_request(
             autoboot=autoboot,
         )
     except REFUSAL_EXCEPTIONS as exc:
-        LOGGER.warning("request %s refused: %s", command, _exception_text(exc))
+        if not quiet:
+            LOGGER.warning("request %s refused: %s", command, _exception_text(exc))
         LOGGER.debug("request %s refusal", command, exc_info=exc)
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # pragma: no cover - exercised in integration tests
@@ -1250,7 +1365,14 @@ def serve(socket_path: Path) -> None:
 
         def request_stop(signum, frame):
             del frame
-            LOGGER.info("received signal %s; stopping", signal.Signals(signum).name)
+            announced = _announced_stop(flight_data)
+            if announced is not None:
+                LOGGER.info("received signal %s; stopping: %s announced by %s (operation %s)",
+                            signal.Signals(signum).name, announced.get("operation"),
+                            announced.get("requested_by"), announced.get("operation_id"))
+            else:
+                LOGGER.info("received signal %s; stopping (no client announced this stop: systemd, "
+                            "a direct systemctl or a kill)", signal.Signals(signum).name)
             stop_logs.stopping = True
             runtime.stop()
 

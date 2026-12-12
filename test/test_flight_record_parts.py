@@ -248,7 +248,8 @@ def test_runtime_events_are_copied_with_operator_commands_on_the_timeline(tmp_pa
     before = {"event": {"category": "availability", "timestamp": _iso(START - timedelta(minutes=5))}}
     decision = {"event": {"category": "command_decision", "timestamp": _iso(START + timedelta(seconds=2)),
                           "command_id": "configuration.apply", "request_id": "r1",
-                          "details": {"client_label": "iii-gc-v2-browser", "accepted": True, "reason": None}}}
+                          "details": {"client_label": "iii-gc-v2-browser", "accepted": True, "reason": None,
+                                      "requester": {"kind": "gui", "via": "runtime_api", "address": "10.0.0.5"}}}}
     result = {"event": {"category": "command_result", "timestamp": _iso(START + timedelta(seconds=3)),
                         "command_id": "configuration.apply", "request_id": "r1",
                         "details": {"status": "succeeded"}}}
@@ -263,6 +264,8 @@ def test_runtime_events_are_copied_with_operator_commands_on_the_timeline(tmp_pa
     assert len(copied) == 2
     command = _events(record, "operator_command")[0]
     assert command["source"] == "gui" and command["accepted"] is True and command["command"] == "configuration.apply"
+    # Who asked (docs/flight-data.md "Requests").
+    assert command["requester"] == {"kind": "gui", "via": "runtime_api", "address": "10.0.0.5"}
     assert _events(record, "operator_command_result")[0]["status"] == "succeeded"
 
 

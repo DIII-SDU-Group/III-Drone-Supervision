@@ -39,7 +39,7 @@ API:
   timeline time through ``shift`` (the system clock stepped while the flight
   was open, docs/flight-data.md); ``.relocate(path)``: the folder was renamed
   to ``path`` (its name is the new id).
-- ``.close(reason, now)``: ``ended_at``/``end_reason``, airborne time up to
+- ``.close(reason, now, **fields)``: ``ended_at``/``end_reason``, airborne time up to
   now, ``flown: false`` without a takeoff, ``flight_closed`` event. Once.
 - ``close_stale_open_flights(profile_root, now, *, keep=None) -> list[str]``:
   flights a crash, power loss or daemon restart left open get ``cut_off:
@@ -387,8 +387,9 @@ class FlightRecord:
             self._data["id"] = self._path.name
             self._write()
 
-    def close(self, reason: str, now: datetime | None = None) -> bool:
-        """End the flight; False when it was already closed."""
+    def close(self, reason: str, now: datetime | None = None, **fields: Any) -> bool:
+        """End the flight; False when it was already closed. ``fields`` go into
+        ``flight_closed`` (the request that ended it: ``operation_id``, ``requested_by``)."""
         self._require_writable()
         ended = utc(now)
         with self._lock:
@@ -399,7 +400,8 @@ class FlightRecord:
             self._data["end_reason"] = reason
             self._data["flown"] = int(self._data.get("takeoffs") or 0) > 0
             self._write()
-            self.event("flight_closed", at=ended, reason=reason)
+            self.event("flight_closed", at=ended, reason=reason,
+                       **{key: value for key, value in fields.items() if value not in (None, "")})
         return True
 
 
