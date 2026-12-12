@@ -14,6 +14,7 @@ from px4_fakes import FakeSystem, FakeVehicle, wait_until
 
 
 def _link(system, **kwargs) -> Px4Link:
+    kwargs.setdefault("heartbeat_timeout_s", 0.1)
     return Px4Link(
         system_factory=lambda address, port: system,
         backoff_initial_s=0.01,
@@ -66,6 +67,50 @@ def test_follows_telemetry_and_reports_changes():
     assert not link.telemetry().connected
 
 
+def test_the_heartbeat_is_the_connection_never_a_connection_state_subscription(caplog):
+    """mavsdk_server never drops a connection-state subscription and calls all
+    of them at every PX4 discovery and heartbeat timeout (mavsdk_streams)."""
+    system = FakeSystem()
+    link = _link(system)
+    caplog.set_level("INFO", logger="iii.flight_data.px4_link")
+    link.start()
+    try:
+        assert wait_until(lambda: link.connected)
+        system.vehicle.connected = False
+        assert wait_until(lambda: not link.telemetry().connected)
+        system.vehicle.connected = True
+        assert wait_until(lambda: link.telemetry().connected)
+        assert system.core.connection_state_calls == 0
+        status = link.status()
+        assert status["heartbeat_age_s"] is not None
+        streams = status["streams"]
+        assert streams["client"] == "system_daemon"
+        # In air comes from the landed state: three streams, not four.
+        assert set(streams["streams"]) == {"armed", "landed_state", "gps_info"}
+    finally:
+        link.stop()
+    text = caplog.text
+    assert "following armed, landed_state, gps_info" in text
+    assert "no connection-state subscription" in text
+    assert "no PX4 heartbeat for" in text and "PX4 heartbeat back after" in text
+
+
+def test_in_air_follows_the_landed_state_as_mavsdk_derives_it():
+    system = FakeSystem()
+    link = _link(system)
+    link.start()
+    try:
+        assert wait_until(lambda: link.telemetry().in_air is False)
+        for state, in_air in (("TAKING_OFF", True), ("UNKNOWN", True), ("ON_GROUND", False),
+                              ("IN_AIR", True), ("LANDING", True), ("ON_GROUND", False)):
+            system.vehicle.landed_state = state
+            assert wait_until(
+                lambda: link.telemetry().landed_state == state and link.telemetry().in_air is in_air
+            ), state
+    finally:
+        link.stop()
+
+
 def test_run_is_serialized_and_bounded():
     system = FakeSystem()
     link = _link(system)
@@ -116,7 +161,7 @@ def test_reconnects_with_back_off_and_never_raises():
             raise ConnectionError("mavsdk_server not up")
         return FakeSystem(vehicle)
 
-    link = Px4Link(system_factory=factory, backoff_initial_s=0.01, backoff_max_s=0.02)
+    link = Px4Link(system_factory=factory, backoff_initial_s=0.01, backoff_max_s=0.02, heartbeat_timeout_s=0.1)
     link.start()
     try:
         assert wait_until(lambda: link.connected)
@@ -148,7 +193,7 @@ def test_a_broken_stream_reconnects():
         systems.append(system)
         return system
 
-    link = Px4Link(system_factory=factory, backoff_initial_s=0.01, backoff_max_s=0.02)
+    link = Px4Link(system_factory=factory, backoff_initial_s=0.01, backoff_max_s=0.02, heartbeat_timeout_s=0.1)
     link.start()
     try:
         assert wait_until(lambda: len(systems) >= 2 and link.connected)
@@ -159,7 +204,7 @@ def test_a_broken_stream_reconnects():
 
 
 def test_without_a_server_it_waits_quietly():
-    link = Px4Link(port=1, backoff_initial_s=0.01, backoff_max_s=0.02)
+    link = Px4Link(port=1, backoff_initial_s=0.01, backoff_max_s=0.02, heartbeat_timeout_s=0.1)
     link.start()
     try:
         assert wait_until(lambda: link.status()["connection_attempts"] >= 2)

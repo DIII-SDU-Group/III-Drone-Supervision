@@ -13,7 +13,9 @@ The system daemon samples, once a second, into the open flight's
 - ``disk``: free GB and used percent of the flight data disk;
 - ``procs``: per III process (each managed entity and boot-level service
   with all its descendants, the system daemon, the recorder, the PX4 link,
-  the Runtime API) its CPU percent of one core and resident MB;
+  the Runtime API) its CPU percent of one core, resident MB and threads
+  (``mavsdk_server``'s thread count grows with every gRPC stream it never
+  released: the PX4 link's leaks show there);
 - ``monitor_ms``: the CPU time this sample cost the monitor itself.
 
 Everything comes from ``/proc`` and ``/sys`` (no subprocess except the
@@ -301,20 +303,22 @@ class ResourceMonitor:
             fields = _stat_fields(text)
             try:
                 jiffies = int(fields[11]) + int(fields[12])
+                threads = int(fields[17])
                 rss = int(fields[21]) * self._page_mb
             except (IndexError, ValueError):
                 continue
             current[pid] = jiffies
-            entry = procs.setdefault(name, {"cpu": 0.0, "rss_mb": 0.0, "n": 0})
+            entry = procs.setdefault(name, {"cpu": 0.0, "rss_mb": 0.0, "n": 0, "threads": 0})
             entry["rss_mb"] += rss
             entry["n"] += 1
+            entry["threads"] += threads
             if elapsed and pid in self._proc_prev:
                 entry["cpu"] += 100.0 * (jiffies - self._proc_prev[pid]) / self._tick / elapsed
         self._proc_prev = current
         self._prev_at = moment
         sample["procs"] = {
             name: {"cpu": round(entry["cpu"], 1) if elapsed else None, "rss_mb": round(entry["rss_mb"], 1),
-                   "n": int(entry["n"])}
+                   "n": int(entry["n"]), "threads": int(entry["threads"])}
             for name, entry in sorted(procs.items())
         }
         self._monitor_ms = round((time.thread_time() - started) * 1000.0, 2)

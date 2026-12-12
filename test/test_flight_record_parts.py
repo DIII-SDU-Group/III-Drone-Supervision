@@ -199,6 +199,7 @@ def _fake_proc(root: Path, *, busy: int, idle: int, own: int) -> None:
         directory = root / "proc" / str(pid)
         directory.mkdir(exist_ok=True)
         fields = ["S", str(ppid)] + ["0"] * 9 + [str(own), "0"] + ["0"] * 8 + ["2560"]
+        fields[17] = "181" if name == "mavsdk" else "3"  # num_threads
         (directory / "stat").write_text(f"{pid} ({name}) " + " ".join(fields) + "\n")
         (directory / "cmdline").write_text("mavsdk_server\0-p\0" if name == "mavsdk" else name)
     thermal = root / "sys" / "class" / "thermal" / "thermal_zone0"
@@ -229,6 +230,9 @@ def test_resources_sample_total_per_process_and_the_pi_flags(tmp_path):
     assert sample["procs"]["micro_ros_agent"]["n"] == 2
     assert sample["procs"]["micro_ros_agent"]["cpu"] > 0
     assert set(sample["procs"]) == {"micro_ros_agent", "system_daemon", "px4_link"}
+    # Threads per process: mavsdk_server's count shows the streams it never released.
+    assert sample["procs"]["px4_link"]["threads"] == 181
+    assert sample["procs"]["micro_ros_agent"]["threads"] == 6
     assert sample["monitor_ms"] >= 0
 
     monitor.switch(tmp_path / "flight")

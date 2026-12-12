@@ -22,7 +22,7 @@ UNSETTLED = ClockSyncState(True, False, "chrony is not synchronized (Not synchro
 @pytest.fixture
 def link():
     system = FakeSystem()
-    link = Px4Link(system_factory=lambda a, p: system, backoff_initial_s=0.01, backoff_max_s=0.02)
+    link = Px4Link(system_factory=lambda a, p: system, backoff_initial_s=0.01, backoff_max_s=0.02, heartbeat_timeout_s=0.1)
     link.system = system
     link.start()
     assert wait_until(lambda: link.connected and link.gps_fix() == "NO_FIX")

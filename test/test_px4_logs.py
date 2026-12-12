@@ -66,7 +66,8 @@ class Rig:
         self.system = FakeSystem()
         self.vehicle = self.system.vehicle
         self.link = Px4Link(
-            system_factory=lambda a, p: self.system, backoff_initial_s=0.01, backoff_max_s=0.02
+            system_factory=lambda a, p: self.system, backoff_initial_s=0.01, backoff_max_s=0.02,
+            heartbeat_timeout_s=0.1,
         )
         self.root = tmp_path / "opti_track"
         self.root.mkdir()
