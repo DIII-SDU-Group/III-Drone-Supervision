@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - the Contracts package is an exec depen
 # timeouts or progress plumbing).
 ARGUMENT_KEYS = (
     "profile", "select_nodes", "include_dependencies", "service_id", "entity_id", "reason", "force",
-    "cold", "cleanup", "activate", "enabled", "check", "flights", "all", "px4_logs", "list", "operation",
+    "cold", "cleanup", "activate", "enabled", "check", "flights", "all", "px4_logs", "list",
 )
 MAX_ARGUMENT_CHARS = 1000
 
