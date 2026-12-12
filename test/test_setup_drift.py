@@ -192,3 +192,37 @@ def test_the_daemon_reports_setup_drift_in_ping_status_and_runtime_status(tmp_pa
         drift = ask({"command": command})["result"]["setup_drift"]
         assert drift["state"] == "changed", command
         assert drift["changed"] == ["setup/setup_dev.bash"], command
+
+
+def test_code_loaded_after_the_fingerprint_is_added_without_retaking_the_files(tmp_path):
+    """The daemon fingerprints first thing and adds the code its set-up loads afterwards."""
+    workspace = _workspace(tmp_path)
+    modules = {}
+    fingerprint = SetupFingerprint(environ={"WORKSPACE_DIR": str(workspace)}, modules=modules, host_env_files=())
+    # Changed during the start-up, after the fingerprint: drift, not the new baseline.
+    _touch(workspace / "setup" / "setup_dev.bash", "changed during start-up\n")
+    modules.update(_modules(workspace))
+    assert fingerprint.record_loaded_modules(modules) == 1
+    assert fingerprint.record_loaded_modules(modules) == 0
+    assert fingerprint.snapshot()["changed"] == ["setup/setup_dev.bash"]
+    _touch(workspace / "build" / "iii_drone_supervision" / "system_spec.py", "changed\n")
+    assert fingerprint.snapshot()["changed"] == ["setup/setup_dev.bash", "iii_drone_supervision.system_spec (code)"]
+
+
+def test_code_loaded_never_fails_the_process():
+    setup_drift.code_loaded(None)
+
+    class _Broken:
+        def record_loaded_modules(self):
+            raise RuntimeError("boom")
+
+    setup_drift.code_loaded(_Broken())
+
+
+def test_a_module_run_as_main_is_named_by_its_package(tmp_path):
+    workspace = _workspace(tmp_path)
+    source = str(workspace / "build" / "iii_drone_supervision" / "system_spec.py")
+    main = types.SimpleNamespace(__file__=source,
+                                 __spec__=types.SimpleNamespace(name="iii_drone_supervision.system_daemon"))
+    found = setup_drift.loaded_workspace_modules(workspace, {"__main__": main, "__mp_main__": main})
+    assert found == {"iii_drone_supervision.system_daemon": Path(source)}

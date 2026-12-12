@@ -75,7 +75,11 @@ def _real(path: Path | str) -> str:
 
 
 def loaded_workspace_modules(workspace: Path, modules: Mapping[str, object] | None = None) -> dict[str, Path]:
-    """``{module name: source file}`` of the loaded modules under the workspace (its ``.venv`` excepted)."""
+    """``{module name: source file}`` of the loaded modules under the workspace (its ``.venv`` excepted).
+
+    A module run with ``python -m`` is named as its package names it, not
+    ``__main__`` (or multiprocessing's ``__mp_main__`` alias).
+    """
     modules = sys.modules if modules is None else modules
     root = _real(workspace) + os.sep
     venv = _real(workspace / ".venv") + os.sep
@@ -86,7 +90,8 @@ def loaded_workspace_modules(workspace: Path, modules: Mapping[str, object] | No
             continue
         real = _real(source)
         if real.startswith(root) and not real.startswith(venv):
-            found[name] = Path(source)
+            spec_name = getattr(getattr(module, "__spec__", None), "name", None)
+            found[spec_name if isinstance(spec_name, str) and spec_name else name] = Path(source)
     return found
 
 
@@ -160,10 +165,26 @@ class SetupFingerprint:
                 entries = []
             for entry in entries:
                 inputs[f"{SETUP_DIR}/{entry.name}"] = entry
-        for name, source in sorted(loaded_workspace_modules(self.workspace, modules).items()):
-            inputs[f"{name} (code)"] = source
         self._inputs = inputs
         self._recorded = {label: self._digest(path) for label, path in inputs.items()}
+        self.record_loaded_modules(modules)
+
+    def record_loaded_modules(self, modules: Mapping[str, object] | None = None) -> int:
+        """Add the III modules loaded since the last call; how many were added.
+
+        The process takes the fingerprint first thing, while its env and setup
+        files are still the ones it was started from, and calls this again
+        once its own setup has imported the rest of its code.
+        """
+        added = 0
+        with self._lock:
+            for name, source in sorted(loaded_workspace_modules(self.workspace, modules).items()):
+                label = f"{name} (code)"
+                if label not in self._inputs:
+                    self._inputs[label] = source
+                    self._recorded[label] = self._digest(source)
+                    added += 1
+        return added
 
     @property
     def input_count(self) -> int:
@@ -213,11 +234,27 @@ def snapshot_of(fingerprint: SetupFingerprint | None) -> dict:
 
 
 def at_process_start() -> SetupFingerprint | None:
-    """This process's fingerprint, or None (logged) when it cannot be taken."""
+    """This process's fingerprint, or None (logged) when it cannot be taken.
+
+    Called first thing in the process, so a setup file changed during its
+    start-up (seconds for the daemon) is not taken for the one it started
+    from; :meth:`SetupFingerprint.record_loaded_modules` adds the code loaded
+    afterwards.
+    """
     try:
-        fingerprint = SetupFingerprint()
+        return SetupFingerprint()
     except Exception:  # never keeps the process from serving
         LOGGER.exception("setup fingerprint unavailable; setup drift is not reported")
         return None
+
+
+def code_loaded(fingerprint: SetupFingerprint | None) -> None:
+    """Once the process has set itself up: add the code it loaded since its fingerprint (logged)."""
+    if fingerprint is None:
+        return
+    try:
+        fingerprint.record_loaded_modules()
+    except Exception:  # never keeps the process from serving
+        LOGGER.exception("setup fingerprint: recording the loaded code failed; its drift is not reported")
+        return
     LOGGER.info("setup fingerprint taken: %d inputs under %s", fingerprint.input_count, fingerprint.workspace)
-    return fingerprint

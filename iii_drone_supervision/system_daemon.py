@@ -1178,6 +1178,9 @@ async def _run_request(
 
 
 def serve(socket_path: Path) -> None:
+    # First thing: the env and setup files this daemon was started from, not
+    # ones changed during its start-up (docs: "Setup drift").
+    setup = setup_drift.at_process_start()
     with _daemon_lock(socket_path):
         if socket_path.exists():
             socket_path.unlink()
@@ -1230,9 +1233,9 @@ def serve(socket_path: Path) -> None:
         server = _DaemonServer(str(socket_path), manager, flight_data, viz)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
         server.runtime = runtime  # type: ignore[attr-defined]
-        # After the manager, flight data and visualization: their modules are
-        # loaded, so their code is in the fingerprint (docs: "Setup drift").
-        server.setup_drift = setup_drift.at_process_start()  # type: ignore[attr-defined]
+        # The manager, flight data and visualization have loaded their code.
+        setup_drift.code_loaded(setup)
+        server.setup_drift = setup  # type: ignore[attr-defined]
         server_thread = Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
         )
