@@ -131,6 +131,11 @@ def test_installed_manifests_parse():
         assert required["/fmu/out/vehicle_local_position"] == "px4_msgs/msg/VehicleLocalPosition"
     source = parse_manifest(yaml.safe_load((MANIFEST_DIR / "opti_track.yaml").read_text()), "opti_track")
     assert "/configuration/configuration_server/parameter_updates" in source.topics
+    # The transit following error and the controller's failure reason are in every aircraft bag
+    # (real and hil record all topics).
+    for topic in ("/control/maneuver_controller/reference_stream", "/control/maneuver_controller/goal_rejections",
+                  "/fmu/out/vehicle_odometry", "/rosout"):
+        assert topic in source.topics, topic
 
 
 def test_required_topics_must_name_their_types():

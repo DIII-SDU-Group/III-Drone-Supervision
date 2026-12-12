@@ -29,6 +29,13 @@ topics:
   - /fmu/in/config_overrides_request
   - /fmu/in/mode_completed
   - /control/maneuver_controller/reference
+  # The reference with its maneuver, request and state (terminal hold, object
+  # stop): the transit following error (reference vs. /fmu/out/vehicle_odometry)
+  # is reconstructable per maneuver phase from the bag. The controller's reason
+  # for a refused goal or a maneuver its following-error guard failed
+  # (docs/maneuver-action-lifecycle-contract.md "Transit Following Error").
+  - /control/maneuver_controller/reference_stream
+  - /control/maneuver_controller/goal_rejections
   - /control/maneuver_controller/reference_mode
   - /control/maneuver_controller/current_maneuver
   - /control/maneuver_controller/maneuver_queue
