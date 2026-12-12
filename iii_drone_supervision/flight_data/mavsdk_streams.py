@@ -21,8 +21,9 @@ server drops that subscription at its first write after the client is gone.
 
 **What the record says** (``StreamMonitor``, one per client):
 
-- a stream that was silent for ``HELD_BACK_GAP_S`` and then delivered
-  ``HELD_BACK_BURST`` samples within ``HELD_BACK_WINDOW_S``: the samples were
+- a stream that was silent for ``HELD_BACK_GAP_S`` (but less than the
+  heartbeat timeout: a longer silence is a link loss, reported below) and
+  then delivered ``HELD_BACK_BURST`` samples within ``HELD_BACK_WINDOW_S``: the samples were
   held back between PX4 and this client (mavsdk_server's callback queue, or
   the host's CPU), one WARN line naming the client, the stream, the gap and
   the burst;
@@ -104,8 +105,13 @@ class StreamMonitor:
             if state.last is not None:
                 gap = now - state.last
                 state.max_gap_s = max(state.max_gap_s, gap)
-                if gap >= HELD_BACK_GAP_S:
+                if HELD_BACK_GAP_S <= gap < self.heartbeat_timeout_s:
                     state.window_start, state.window_samples, state.window_gap_s = now, 1, gap
+                elif gap >= self.heartbeat_timeout_s:
+                    # A link loss (the loss and return lines report it): the
+                    # server hands over a few samples at once when it
+                    # rediscovers PX4, which is no held-back burst.
+                    state.window_start = None
                 elif state.window_start is not None and now - state.window_start <= HELD_BACK_WINDOW_S:
                     state.window_samples += 1
                     if state.window_samples == HELD_BACK_BURST:

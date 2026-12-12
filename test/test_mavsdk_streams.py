@@ -33,16 +33,16 @@ def test_samples_held_back_after_a_gap_name_the_client_and_the_stream(caplog):
     for _ in range(3):
         monitor.sample("armed")
         clock.now += 1.0
-    clock.now += 2.6  # 3.6 s without a heartbeat sample, then three at once
+    clock.now += 1.6  # 2.6 s without a heartbeat sample (no link loss yet), then three at once
     for _ in range(3):
         monitor.sample("armed")
         clock.now += 0.01
     lines = _warnings(caplog)
     assert len(lines) == 1
-    assert "PX4 link client runtime_api: stream armed delivered 3 samples within 0.02 s after 3.6 s" in lines[0]
+    assert "PX4 link client runtime_api: stream armed delivered 3 samples within 0.02 s after 2.6 s" in lines[0]
     assert "held back between PX4 and this client" in lines[0]
     snapshot = monitor.snapshot()
-    assert snapshot["streams"]["armed"] == {"samples": 6, "max_gap_s": 3.6, "held_back": 1}
+    assert snapshot["streams"]["armed"] == {"samples": 6, "max_gap_s": 2.6, "held_back": 1}
 
 
 def test_a_quiet_px4_that_resumes_at_its_rate_is_no_held_back_burst(caplog):
@@ -55,6 +55,20 @@ def test_a_quiet_px4_that_resumes_at_its_rate_is_no_held_back_burst(caplog):
         clock.now += 1.0
     assert _warnings(caplog) == []
     assert monitor.snapshot()["streams"]["armed"]["held_back"] == 0
+
+
+def test_samples_at_px4_rediscovery_are_no_held_back_burst(caplog):
+    """After a link loss (a SITL restart, a flight controller reboot) the server
+    hands over a few samples at once when it rediscovers PX4; the loss and
+    return lines report that, not a held-back WARN (2026-12-12 int3 SIM check)."""
+    clock = Clock()
+    monitor = _monitor(caplog, clock)
+    monitor.sample("armed")
+    clock.now += 34.5
+    for _ in range(3):
+        monitor.sample("armed")
+    assert _warnings(caplog) == []
+    assert monitor.snapshot()["streams"]["armed"] == {"samples": 4, "max_gap_s": 34.5, "held_back": 0}
 
 
 def test_heartbeat_freshness_follows_the_heartbeat_stream_only(caplog):
