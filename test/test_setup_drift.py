@@ -1,0 +1,194 @@
+"""Setup drift: a long-running process notices its setup or code changed on disk (docs: "Setup drift")."""
+
+import io
+import json
+import os
+from pathlib import Path
+import types
+
+from iii_drone_supervision import setup_drift
+from iii_drone_supervision.setup_drift import SetupFingerprint
+
+
+def _workspace(tmp_path: Path) -> Path:
+    workspace = tmp_path / "ws"
+    (workspace / "setup").mkdir(parents=True)
+    (workspace / "setup" / "setup_dev.bash").write_text(
+        'if [ "${III_PYTHON_DEBUG:-0}" = "1" ]; then\n    source python_debug_ports.bash\nfi\n')
+    (workspace / "setup" / "python_debug_ports.bash").write_text("export CHARGER_GRIPPER_DEBUG_PORT=49163\n")
+    (workspace / "build" / "iii_drone_supervision").mkdir(parents=True)
+    (workspace / "build" / "iii_drone_supervision" / "system_spec.py").write_text('COARSE_CLOCK_TOPIC = None\n')
+    (workspace / ".venv" / "lib").mkdir(parents=True)
+    (workspace / ".venv" / "lib" / "third_party.py").write_text("x = 1\n")
+    return workspace
+
+
+def _modules(workspace: Path) -> dict:
+    return {
+        "iii_drone_supervision.system_spec": types.SimpleNamespace(
+            __file__=str(workspace / "build" / "iii_drone_supervision" / "system_spec.py")),
+        "third_party": types.SimpleNamespace(__file__=str(workspace / ".venv" / "lib" / "third_party.py")),
+        "os": os,
+        "builtin_like": types.SimpleNamespace(),
+    }
+
+
+def _fingerprint(workspace: Path, *, environ: dict | None = None, host_env_files=()) -> SetupFingerprint:
+    environ = {"WORKSPACE_DIR": str(workspace), "III_SYSTEM_PROFILE": "sim",
+               "CHARGER_GRIPPER_DEBUG_PORT": "49163", "SUPERVISOR_DEBUG_PORT": "49160",
+               **(environ or {})}
+    return SetupFingerprint(environ=environ, modules=_modules(workspace), host_env_files=host_env_files,
+                            now=lambda: "2026-12-11T20:40:00Z")
+
+
+def _touch(path: Path, text: str) -> None:
+    path.write_text(text)
+    # A rewrite within the same mtime tick and size must still count.
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+
+def test_a_fresh_process_runs_its_current_setup(tmp_path):
+    workspace = _workspace(tmp_path)
+    snapshot = _fingerprint(workspace).snapshot()
+    assert snapshot["state"] == "current"
+    assert snapshot["changed"] == []
+    assert snapshot["started_at"] == "2026-12-11T20:40:00Z"
+    # What the process hands its children: the profile and the debugger ports.
+    assert snapshot["environment"] == {
+        "III_SYSTEM_PROFILE": "sim",
+        "debug_ports": ["CHARGER_GRIPPER_DEBUG_PORT", "SUPERVISOR_DEBUG_PORT"],
+    }
+
+
+def test_a_changed_setup_script_is_drift(tmp_path):
+    """The 2026-12-11 case: setup_dev.bash made the debugger ports opt-in after the daemon started."""
+    workspace = _workspace(tmp_path)
+    fingerprint = _fingerprint(workspace)
+    _touch(workspace / "setup" / "setup_dev.bash", "# debugger ports only with III_PYTHON_DEBUG=1\n")
+    snapshot = fingerprint.snapshot()
+    assert snapshot["state"] == "changed"
+    assert snapshot["changed"] == ["setup/setup_dev.bash"]
+    assert "setup/setup_dev.bash" in snapshot["detail"]
+    assert "2026-12-11T20:40:00Z" in snapshot["detail"]
+
+
+def test_changed_daemon_code_is_drift_and_the_venv_is_not_followed(tmp_path):
+    """The other half: system_spec gained the coarse clock remap after the daemon imported it."""
+    workspace = _workspace(tmp_path)
+    fingerprint = _fingerprint(workspace)
+    _touch(workspace / "build" / "iii_drone_supervision" / "system_spec.py",
+           'COARSE_CLOCK_TOPIC = "/simulation/clock_coarse"\n')
+    _touch(workspace / ".venv" / "lib" / "third_party.py", "x = 2\n")
+    assert fingerprint.snapshot()["changed"] == ["iii_drone_supervision.system_spec (code)"]
+
+
+def test_a_created_or_removed_env_file_is_drift(tmp_path):
+    workspace = _workspace(tmp_path)
+    host_env = tmp_path / "etc" / "runtime.env"
+    host_env.parent.mkdir()
+    host_env.write_text("III_SYSTEM_PROFILE=real\n")
+    fingerprint = _fingerprint(workspace, host_env_files=(str(host_env),))
+    (workspace / ".config").mkdir()
+    (workspace / ".config" / "iii-dev.env").write_text("III_PYTHON_DEBUG=1\n")
+    host_env.unlink()
+    assert fingerprint.snapshot()["changed"] == [str(host_env), ".config/iii-dev.env"]
+
+
+def test_a_restored_input_is_current_again(tmp_path):
+    workspace = _workspace(tmp_path)
+    fingerprint = _fingerprint(workspace)
+    script = workspace / "setup" / "setup_dev.bash"
+    original = script.read_text()
+    _touch(script, "changed\n")
+    assert fingerprint.snapshot()["state"] == "changed"
+    _touch(script, original)
+    assert fingerprint.snapshot()["state"] == "current"
+
+
+def test_setup_scripts_count_only_when_the_environment_came_from_one(tmp_path):
+    """A Pi's units read /etc/iii/runtime.env and source no setup script: a deployed setup/ is no drift."""
+    workspace = _workspace(tmp_path)
+    fingerprint = SetupFingerprint(environ={"III_SYSTEM_PROFILE": "real"}, workspace=workspace,
+                                   modules=_modules(workspace), host_env_files=())
+    _touch(workspace / "setup" / "setup_dev.bash", "changed\n")
+    assert fingerprint.snapshot()["state"] == "current"
+
+
+def test_many_changes_are_named_up_to_a_bound(tmp_path):
+    workspace = _workspace(tmp_path)
+    for index in range(8):
+        (workspace / "setup" / f"extra_{index}.bash").write_text("a\n")
+    fingerprint = _fingerprint(workspace)
+    for index in range(8):
+        _touch(workspace / "setup" / f"extra_{index}.bash", "b\n")
+    snapshot = fingerprint.snapshot()
+    assert len(snapshot["changed"]) == 8
+    assert snapshot["detail"].endswith("and 3 more")
+
+
+def test_digests_are_cached_until_the_file_changes(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+    fingerprint = _fingerprint(workspace)
+    reads = []
+    original = Path.read_bytes
+
+    def counting(self):
+        reads.append(self)
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    fingerprint.snapshot()
+    fingerprint.snapshot()
+    assert reads == []
+    _touch(workspace / "setup" / "setup_dev.bash", "changed\n")
+    fingerprint.snapshot()
+    assert reads == [workspace / "setup" / "setup_dev.bash"]
+
+
+def test_the_status_field_never_fails():
+    assert setup_drift.snapshot_of(None)["state"] == "unknown"
+
+    class _Broken:
+        def snapshot(self):
+            raise OSError("disk gone")
+
+    assert setup_drift.snapshot_of(_Broken()) == {"state": "unknown", "detail": "setup drift check failed: disk gone"}
+
+
+def test_the_daemon_reports_setup_drift_in_ping_status_and_runtime_status(tmp_path):
+    from iii_drone_supervision.system_daemon import _DaemonHandler
+
+    workspace = _workspace(tmp_path)
+    fingerprint = _fingerprint(workspace)
+
+    class _Manager:
+        booted = False
+
+        def status(self):
+            return {"booted": False}
+
+        def runtime_snapshot(self):
+            return {"booted": False}
+
+    class _Server:
+        manager = _Manager()
+        flight_data = None
+        visualization = None
+        runtime = None
+        setup_drift = fingerprint
+
+    def ask(request):
+        handler = _DaemonHandler.__new__(_DaemonHandler)
+        handler.server = _Server()
+        handler.rfile = io.BytesIO((json.dumps(request) + "\n").encode())
+        handler.wfile = io.BytesIO()
+        handler.handle()
+        return json.loads(handler.wfile.getvalue())
+
+    assert ask({"command": "ping"})["result"]["setup_drift"]["state"] == "current"
+    _touch(workspace / "setup" / "setup_dev.bash", "changed\n")
+    for command in ("ping", "status", "runtime_status"):
+        drift = ask({"command": command})["result"]["setup_drift"]
+        assert drift["state"] == "changed", command
+        assert drift["changed"] == ["setup/setup_dev.bash"], command

@@ -142,6 +142,7 @@ import time
 
 from . import autoboot as autoboot_policy
 from . import lifecycle_gate
+from . import setup_drift
 from .arming_holds import ArmingHolds
 from .lifecycle_progress import LifecycleProgress, response_outcome
 from .system_manager import SystemManager
@@ -479,9 +480,9 @@ _STATUS_FAILURE: dict[str, str] = {}
 
 
 def _status_reply(manager, flight_data=None, *, visualization=None, arming_holds=None, autoboot=None,
-                  progress: LifecycleProgress | None = None) -> dict:
-    """``status``: the system, flight data, visualization, arming, software, auto-boot and
-    the running (else the latest) lifecycle operation."""
+                  progress: LifecycleProgress | None = None, setup=None) -> dict:
+    """``status``: the system, flight data, visualization, arming, software, auto-boot,
+    setup drift and the running (else the latest) lifecycle operation."""
     try:
         status = manager.status()
     except Exception as exc:  # pragma: no cover - exercised in integration tests
@@ -501,6 +502,8 @@ def _status_reply(manager, flight_data=None, *, visualization=None, arming_holds
         status["autoboot"] = _autoboot_status(autoboot)
     if progress is not None:
         status["lifecycle_operation"] = progress.snapshot()
+    if setup is not None:
+        status["setup_drift"] = setup_drift.snapshot_of(setup)
     return {"ok": True, "result": status}
 
 
@@ -550,10 +553,16 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
         command = request.get("command")
         runtime = getattr(self.server, "runtime", None)
         autoboot = getattr(runtime, "autoboot", None)
+        # Whether this daemon still runs the setup a restart would give it
+        # (docs: "Setup drift"); `iii system boot` restarts a drifted idle
+        # daemon on a development host.
+        setup = getattr(self.server, "setup_drift", None)
         if command == "ping":
             response = {"ok": True, "result": {"booted": self.server.manager.booted}}  # type: ignore[attr-defined]
             if autoboot is not None:
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
+            if setup is not None:
+                response["result"]["setup_drift"] = setup_drift.snapshot_of(setup)
         elif command == "status":
             # Answered at once, beside a running lifecycle command (it waited
             # behind a whole restart before), with that command's progress.
@@ -561,7 +570,7 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
                 self.server.manager, self.server.flight_data,  # type: ignore[attr-defined]
                 visualization=getattr(self.server, "visualization", None),
                 arming_holds=getattr(runtime, "arming_holds", None), autoboot=autoboot,
-                progress=getattr(runtime, "progress", None),
+                progress=getattr(runtime, "progress", None), setup=setup,
             )
         elif command == "runtime_status":
             response = {"ok": True, "result": self.server.manager.runtime_snapshot()}  # type: ignore[attr-defined]
@@ -575,6 +584,8 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             if autoboot is not None:
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
             response["result"]["software"] = _software_status(self.server.flight_data)  # type: ignore[attr-defined]
+            if setup is not None:
+                response["result"]["setup_drift"] = setup_drift.snapshot_of(setup)
         elif command == "autoboot":
             # Answered at once, not behind a running lifecycle command.
             response = _autoboot_command(autoboot, request)
@@ -1219,6 +1230,9 @@ def serve(socket_path: Path) -> None:
         server = _DaemonServer(str(socket_path), manager, flight_data, viz)
         server.dispatch = runtime.dispatch  # type: ignore[attr-defined]
         server.runtime = runtime  # type: ignore[attr-defined]
+        # After the manager, flight data and visualization: their modules are
+        # loaded, so their code is in the fingerprint (docs: "Setup drift").
+        server.setup_drift = setup_drift.at_process_start()  # type: ignore[attr-defined]
         server_thread = Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True
         )
