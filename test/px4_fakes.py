@@ -18,6 +18,8 @@ class FakeVehicle:
 
     def __init__(self):
         self.connected = True
+        # PX4's heartbeat period (MAVSDK's telemetry.armed() streams once per heartbeat).
+        self.heartbeat_s = 0.01
         self.armed = False
         self.in_air = False
         self.landed_state = "ON_GROUND"
@@ -76,8 +78,12 @@ async def _follow(read, interval: float = 0.005):
 class _Core:
     def __init__(self, vehicle: FakeVehicle):
         self._vehicle = vehicle
+        # mavsdk_server never drops a connection-state subscription: the
+        # III clients must never open one (mavsdk_streams).
+        self.connection_state_calls = 0
 
     async def connection_state(self):
+        self.connection_state_calls += 1
         async for value in _follow(lambda: self._vehicle.connected):
             yield SimpleNamespace(is_connected=value)
 
@@ -87,8 +93,11 @@ class _Telemetry:
         self._vehicle = vehicle
 
     async def armed(self):
-        async for value in _follow(lambda: self._vehicle.armed):
-            yield value
+        """Once per heartbeat while PX4 answers, nothing while it is silent."""
+        while True:
+            if self._vehicle.connected:
+                yield self._vehicle.armed
+            await asyncio.sleep(self._vehicle.heartbeat_s)
 
     async def in_air(self):
         async for value in _follow(lambda: self._vehicle.in_air):

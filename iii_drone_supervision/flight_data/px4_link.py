@@ -12,11 +12,21 @@ GPS fix (for the clock keeper), and runs MAVSDK work for the clock keeper and
 the PX4 log downloader one at a time (``run``/``submit``, serialized by one
 ``asyncio.Lock``) so their MAVLink traffic never interleaves.
 
+The connection is PX4's heartbeat, not ``core.connection_state()``: the
+server never drops a connection-state subscription and calls every one it
+ever had at each PX4 discovery and heartbeat timeout, which overflowed its
+callback queue on a long-lived link (``mavsdk_streams``). ``telemetry.armed()``
+streams once per heartbeat; no sample for ``heartbeat_timeout_s`` (3 s, the
+server's own timeout) marks the link disconnected and the next one connects
+it. In air comes from the landed state (MAVSDK derives it the same way), so
+one stream less. Three streams in all: armed, landed state, GPS info.
+
 ``mavsdk_server`` serves gRPC only once it has discovered PX4, so the link
 probes the port before creating a ``System`` and backs off between attempts.
 A lost PX4 (no heartbeat) keeps the ``System`` and only marks the link
 disconnected; a broken gRPC stream (the server restarted) reconnects. Nothing
-here raises into the daemon: failures are recorded in ``status()``.
+here raises into the daemon: failures are recorded in ``status()``, which
+carries the streams' timing (``streams``, ``mavsdk_streams.StreamMonitor``).
 """
 
 from __future__ import annotations
@@ -31,6 +41,9 @@ import time
 import warnings
 from typing import Any, Awaitable, Callable, TypeVar
 
+from ..log_setup import get_logger
+from .mavsdk_streams import HEARTBEAT_STREAM, HEARTBEAT_TIMEOUT_S, StreamMonitor
+
 DEFAULT_ADDRESS = "127.0.0.1"
 DEFAULT_GRPC_PORT = 50051
 GRPC_PORT_ENVIRONMENT = "III_PX4_LINK_GRPC_PORT"
@@ -39,6 +52,11 @@ PROBE_TIMEOUT_SECONDS = 2.0
 BACKOFF_INITIAL_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 10.0
 STOP_TIMEOUT_SECONDS = 5.0
+CLIENT_NAME = "system_daemon"
+# MAVSDK LandedState names in which PX4 counts as in the air.
+_IN_AIR_STATES = frozenset({"IN_AIR", "TAKING_OFF", "LANDING"})
+
+LOGGER = get_logger("iii.flight_data.px4_link")
 
 T = TypeVar("T")
 SystemFactory = Callable[[str, int], "Awaitable[Any] | Any"]
@@ -129,6 +147,10 @@ async def _close_system(system: Any) -> None:
         pass
 
 
+def _rounded(value: float | None) -> float | None:
+    return None if value is None else round(value, 2)
+
+
 def _enum_name(value: Any) -> str:
     name = getattr(value, "name", None) or str(value)
     return name.rsplit(".", 1)[-1]
@@ -147,6 +169,7 @@ class Px4Link:
         connect_timeout_s: float = CONNECT_TIMEOUT_SECONDS,
         backoff_initial_s: float = BACKOFF_INITIAL_SECONDS,
         backoff_max_s: float = BACKOFF_MAX_SECONDS,
+        heartbeat_timeout_s: float = HEARTBEAT_TIMEOUT_S,
         monotonic: Callable[[], float] = time.monotonic,
     ):
         self.address = address
@@ -158,6 +181,9 @@ class Px4Link:
         self._backoff_initial = backoff_initial_s
         self._backoff_max = backoff_max_s
         self._monotonic = monotonic
+        self._streams = StreamMonitor(
+            CLIENT_NAME, LOGGER, heartbeat_timeout_s=heartbeat_timeout_s, monotonic=monotonic
+        )
 
         self._lock = threading.Lock()
         self._telemetry = Px4Telemetry()
@@ -252,6 +278,8 @@ class Px4Link:
                 "gps_fix": self._gps_fix,
                 "connection_attempts": self._attempts,
                 "last_error": self._last_error,
+                "heartbeat_age_s": _rounded(self._streams.heartbeat_age()),
+                "streams": self._streams.snapshot(),
             }
 
     # -- MAVSDK work -----------------------------------------------------------
@@ -359,48 +387,78 @@ class Px4Link:
         """Follow the streams until one ends or fails (the server went away)."""
         self._system = system
         telemetry = system.telemetry
+        streams = [HEARTBEAT_STREAM, "landed_state"]
         tasks = [
-            asyncio.create_task(self._watch_connection(system.core.connection_state())),
-            asyncio.create_task(self._watch(telemetry.armed(), "armed")),
-            asyncio.create_task(self._watch(telemetry.in_air(), "in_air")),
+            asyncio.create_task(self._watch_heartbeat(telemetry.armed())),
             asyncio.create_task(self._watch(telemetry.landed_state(), "landed_state")),
         ]
         gps_info = getattr(telemetry, "gps_info", None)
         if callable(gps_info):
+            streams.append("gps_info")
             tasks.append(asyncio.create_task(self._watch_gps(gps_info())))
+        LOGGER.info(
+            "PX4 link client %s: following %s on %s:%s (PX4 heartbeat timeout %.1f s; no "
+            "connection-state subscription)",
+            CLIENT_NAME, ", ".join(streams), self.address, self.port, self._streams.heartbeat_timeout_s,
+        )
+        # Not part of the streams: neither ends the follow.
+        guards = [
+            asyncio.create_task(self._heartbeat_watchdog()),
+            asyncio.create_task(self._streams.probe_loop()),
+        ]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if not task.cancelled() and task.exception() is not None:
                     raise task.exception()  # type: ignore[misc]
         finally:
-            for task in tasks:
+            for task in tasks + guards:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, *guards, return_exceptions=True)
 
-    async def _watch_connection(self, stream: Any) -> None:
-        async for state in stream:
-            connected = bool(getattr(state, "is_connected", False))
-            if connected:
+    async def _watch_heartbeat(self, stream: Any) -> None:
+        """``armed`` arrives once per PX4 heartbeat: it is the connection."""
+        async for value in stream:
+            self._streams.sample(HEARTBEAT_STREAM)
+            if not self.telemetry().connected:
                 with self._lock:
                     if self._connected_since is None:
                         self._connected_since = self._monotonic()
                     self._last_error = None
-                self._set_telemetry(connected=True)
+                self._streams.heartbeat_back()
+                self._set_telemetry(connected=True, armed=bool(value))
             else:
-                # PX4 went quiet; mavsdk_server keeps the System and reports
-                # it again when heartbeats return.
+                self._set_telemetry(armed=bool(value))
+
+    async def _heartbeat_watchdog(self) -> None:
+        period = min(0.5, self._streams.heartbeat_timeout_s / 4.0)
+        while True:
+            await asyncio.sleep(period)
+            if self.telemetry().connected and not self._streams.heartbeat_fresh():
+                # PX4 went quiet; mavsdk_server keeps the System and the
+                # streams, and the next heartbeat connects the link again.
+                self._streams.heartbeat_lost("the system daemon's PX4 link is disconnected; armed, in air "
+                                             "and landed state unknown until it returns")
                 self._set_telemetry(connected=False, armed=None, in_air=None, landed_state="UNKNOWN")
 
     async def _watch(self, stream: Any, field: str) -> None:
         async for value in stream:
+            self._streams.sample(field)
             if field == "landed_state":
-                self._set_telemetry(landed_state=_enum_name(value))
+                name = _enum_name(value)
+                if name in _IN_AIR_STATES:
+                    self._set_telemetry(landed_state=name, in_air=True)
+                elif name == "ON_GROUND":
+                    self._set_telemetry(landed_state=name, in_air=False)
+                else:
+                    # Undefined: in air keeps its last value (as MAVSDK's in_air does).
+                    self._set_telemetry(landed_state=name)
             else:
                 self._set_telemetry(**{field: bool(value)})
 
     async def _watch_gps(self, stream: Any) -> None:
         async for info in stream:
+            self._streams.sample("gps_info")
             with self._lock:
                 self._gps_fix = _enum_name(getattr(info, "fix_type", None))
 
