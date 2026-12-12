@@ -154,6 +154,16 @@ def test_each_flight_records_the_runtime_and_every_process_command_line(tmp_path
     harness.controller.housekeeping()
     assert [(line["pid"], line["reason"]) for line in snapshots(record.path)][1:] == [(301, "process respawned")]
 
+    # A service start names no pid: the snapshot finds it among III's processes.
+    roots["micro_ros_agent"] = 400
+    fake_process(proc, 400, 1, ["/bin/bash", "-lc", "stdbuf -oL micro_ros_agent udp4 -p 8888 -v 4"], {})
+    harness.controller.event("node_started", node="micro_ros_agent", reason="system start")
+    harness.controller.event("node_started", node="not_a_process", reason="system start")
+    harness.step(6.0)
+    harness.controller.housekeeping()
+    assert [(line["name"], line["pid"], line["reason"]) for line in snapshots(record.path)][2:] == [
+        ("micro_ros_agent", 400, "system start")]
+
 
 def test_px4_mode_changes_and_failsafes_are_timeline_events(tmp_path):
     harness, _ = runtime_harness(tmp_path, {})

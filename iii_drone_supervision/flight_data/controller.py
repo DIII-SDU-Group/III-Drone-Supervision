@@ -540,13 +540,14 @@ class FlightDataController:
         if record is None:
             return
         self._guard(f"writing {name}", record.event, name, at=self._now(), **fields)
-        if name in ("process_started", "node_started") and fields.get("pid") and fields.get("node"):
+        if name in ("process_started", "node_started") and fields.get("node"):
             # Its command line and environment, once its launch has started
-            # its children (docs/flight-data.md "Runtime").
+            # its children (docs/flight-data.md "Runtime"). A service start
+            # names no pid: it is looked up among III's processes then.
             reason = "process started" if name == "process_started" else str(fields.get("reason") or "restarted")
             with self._pending_lock:
                 self._pending_snapshots.append((self._monotonic() + PROCESS_SNAPSHOT_DELAY_S, str(fields["node"]),
-                                                int(fields["pid"]), reason))
+                                                int(fields.get("pid") or 0), reason))
 
     # -- logs ---------------------------------------------------------------------------
 
@@ -663,7 +664,13 @@ class FlightDataController:
         record = self._record
         if not due or record is None:
             return
+        roots = self._process_roots() if any(not entry[2] for entry in due) else {}
+        snapped: set[tuple[str, int]] = set()
         for _, name, pid, reason in due:
+            pid = pid or roots.get(name, 0)
+            if not pid or (name, pid) in snapped:
+                continue  # a node of a process already read, or one that is not a process of its own
+            snapped.add((name, pid))
             self._jobs.put(lambda record=record, name=name, pid=pid, reason=reason:
                            self._write_process_snapshot(record, name, pid, reason))
 
