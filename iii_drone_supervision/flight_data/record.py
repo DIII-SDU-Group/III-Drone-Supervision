@@ -41,10 +41,17 @@ API:
   to ``path`` (its name is the new id).
 - ``.close(reason, now, **fields)``: ``ended_at``/``end_reason``, airborne time up to
   now, ``flown: false`` without a takeoff, ``flight_closed`` event. Once.
-- ``close_stale_open_flights(profile_root, now, *, keep=None) -> list[str]``:
+- ``close_stale_open_flights(profile_root, now, *, keep=None, at_last_event=False) -> list[str]``:
   flights a crash, power loss or daemon restart left open get ``cut_off:
-  true`` (``ended_at`` stays absent), an ``error`` and a ``flight_closed``
-  (``power_loss_or_crash``) event; their files stay.
+  true`` (``ended_at`` stays absent) and a ``flight_closed``
+  (``power_loss_or_crash``) event; their files stay. ``at_last_event``: the
+  events are stamped with the flight's last recorded event time (the
+  previous boot's), never ``now`` (a stale clock before chrony synchronizes),
+  also noted as ``last_event_at``. A flight that never took off and was
+  disarmed at its end (``cut_off_kind: ended_by_power_off``) gets an INFO
+  ``flight_ended_by_power_off`` event: switching the aircraft off on the
+  ground ends it; any other cut-off (``cut_off_kind: cut_off``) gets an
+  ``error`` event.
 - ``read_timeline(path) -> list[dict]``.
 """
 
@@ -64,9 +71,13 @@ from . import layout
 from .layout import utc
 
 
-START_REASONS = ("iii_boot", "cut", "daemon_start")
-END_REASONS = ("cut", "shutdown", "daemon_stop")
+START_REASONS = ("iii_boot", "cut", "daemon_start", "idle_split", "operator_cut")
+END_REASONS = ("cut", "shutdown", "daemon_stop", "idle_split", "operator_cut")
 CUT_OFF_REASON = "power_loss_or_crash"
+# cut_off_kind: a not flown, disarmed flight ended by switching the aircraft
+# off (INFO), or any other cut-off (an armed or flown flight: an error).
+ENDED_BY_POWER_OFF = "ended_by_power_off"
+CUT_OFF_KIND = "cut_off"
 PX4_LOG_STATES = ("on_px4", "downloading", "pulled", "missing")
 
 # flight.yaml key order (docs/flight-data.md).
@@ -405,11 +416,44 @@ class FlightRecord:
         return True
 
 
+def last_event_time(timeline_path: Path) -> datetime | None:
+    """The time of a timeline's last event (its tail only)."""
+    try:
+        with Path(timeline_path).open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 8192))
+            tail = stream.read()
+    except OSError:  # silent: absent or unreadable; the fallback stands in
+        return None
+    for line in reversed(tail.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            moment = layout.parse_iso8601(event.get("t"))
+            if moment is not None:
+                return moment
+    return None
+
+
+def armed_at_end(timeline_path: Path) -> bool:
+    """The flight's last ``armed``/``disarmed`` event was ``armed``."""
+    state = False
+    for entry in read_timeline(timeline_path):
+        if entry.get("event") == "armed":
+            state = True
+        elif entry.get("event") == "disarmed":
+            state = False
+    return state
+
+
 def close_stale_open_flights(
     profile_root: Path,
     now: datetime | None = None,
     *,
     keep: str | None = None,
+    at_last_event: bool = False,
 ) -> list[str]:
     """Mark flights left open by a crash, power loss or restart as cut off."""
     closed = []
@@ -417,17 +461,29 @@ def close_stale_open_flights(
         if span.ended_at is not None or span.cut_off or span.id == keep:
             continue
         record = FlightRecord.attach(span.path)
-        at = utc(now)
-        record.update(
-            cut_off=True,
-            flown=int(record.data.get("takeoffs") or 0) > 0,
-        )
-        record.event(
-            "error",
-            at=at,
-            detail="flight cut off: the system daemon stopped without closing it "
-            "(power loss, crash or restart)",
-        )
-        record.event("flight_closed", at=at, reason=CUT_OFF_REASON)
+        last = last_event_time(record.timeline_path) if at_last_event else None
+        at = utc(last) if last is not None else utc(now)
+        flown = int(record.data.get("takeoffs") or 0) > 0
+        armed = armed_at_end(record.timeline_path)
+        kind = ENDED_BY_POWER_OFF if not flown and not armed else CUT_OFF_KIND
+        fields: dict[str, Any] = {"cut_off": True, "cut_off_kind": kind, "flown": flown}
+        if last is not None:
+            fields["last_event_at"] = layout.iso8601(at)
+        record.update(**fields)
+        if kind == ENDED_BY_POWER_OFF:
+            record.event(
+                "flight_ended_by_power_off",
+                at=at,
+                detail="not flown and disarmed when it ended: the aircraft was switched off on the "
+                "ground (or the system daemon stopped without closing it); nothing is missing",
+            )
+        else:
+            record.event(
+                "error",
+                at=at,
+                detail="flight cut off: the system daemon stopped without closing it "
+                "(power loss, crash or restart)" + (" while armed" if armed else ""),
+            )
+        record.event("flight_closed", at=at, reason=CUT_OFF_REASON, kind=kind)
         closed.append(span.id)
     return closed

@@ -246,9 +246,32 @@ def test_resources_sample_total_per_process_and_the_pi_flags(tmp_path):
 # -- the Runtime API's events --------------------------------------------------------
 
 
-def test_runtime_events_are_copied_with_operator_commands_on_the_timeline(tmp_path):
-    session = tmp_path / "logs" / "sessions" / "runtime-1"
+def _session(tmp_path: Path, name: str, boot: str, start_ns: int, lines=()) -> Path:
+    """A Runtime API session as it writes it: its events and session.json (boot, start)."""
+    session = tmp_path / "logs" / "sessions" / name
     session.mkdir(parents=True)
+    (session / "session.json").write_text(json.dumps({"session_id": name, "boot_id": boot, "pid": 7,
+                                                      "monotonic_ns": start_ns}))
+    _append(session, *lines)
+    return session
+
+
+def _append(session: Path, *lines) -> None:
+    with (session / "runtime-api.jsonl").open("a") as stream:
+        for line in lines:
+            stream.write(json.dumps(line) + "\n")
+
+
+def _decision(request_id: str, at: datetime) -> dict:
+    return {"event": {"category": "command_decision", "timestamp": _iso(at), "command_id": "runtime.start",
+                      "request_id": request_id, "details": {"client_label": "remote-cli", "accepted": True}}}
+
+
+def _commands(record: FlightRecord) -> list[str]:
+    return [event["request_id"] for event in _events(record, "operator_command")]
+
+
+def test_runtime_events_are_copied_with_operator_commands_on_the_timeline(tmp_path):
     before = {"event": {"category": "availability", "timestamp": _iso(START - timedelta(minutes=5))}}
     decision = {"event": {"category": "command_decision", "timestamp": _iso(START + timedelta(seconds=2)),
                           "command_id": "configuration.apply", "request_id": "r1",
@@ -257,20 +280,80 @@ def test_runtime_events_are_copied_with_operator_commands_on_the_timeline(tmp_pa
     result = {"event": {"category": "command_result", "timestamp": _iso(START + timedelta(seconds=3)),
                         "command_id": "configuration.apply", "request_id": "r1",
                         "details": {"status": "succeeded"}}}
-    (session / "runtime-api.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (before, decision)))
+    session = _session(tmp_path, "runtime-1", "boot-a", 10, (before, decision))
     record = _record(tmp_path)
-    copier = RuntimeEventCopier(tmp_path / "logs")
-    assert copier.copy_into(record) == 1  # from the flight's start on
-    with (session / "runtime-api.jsonl").open("a") as stream:
-        stream.write(json.dumps(result) + "\n")
+    copier = RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-a")
+    # This boot's session from its start (no search by time: the clock may be stale).
+    assert copier.copy_into(record) == 2
+    _append(session, result)
     assert copier.copy_into(record) == 1  # resumes at the cursor
     copied = (record.logs_dir / "runtime_api" / "events.jsonl").read_text().splitlines()
-    assert len(copied) == 2
+    assert len(copied) == 3
     command = _events(record, "operator_command")[0]
     assert command["source"] == "gui" and command["accepted"] is True and command["command"] == "configuration.apply"
     # Who asked (docs/flight-data.md "Requests").
     assert command["requester"] == {"kind": "gui", "via": "runtime_api", "address": "10.0.0.5"}
     assert _events(record, "operator_command_result")[0]["status"] == "succeeded"
+    cursor = json.loads((tmp_path / ".runtime_events.cursor").read_text())
+    assert cursor == {"boot_id": "boot-a", "session": "runtime-1",
+                      "offset": (session / "runtime-api.jsonl").stat().st_size, "flight": record.id}
+
+
+def test_the_cursor_carries_across_a_cut_so_no_command_is_copied_twice(tmp_path):
+    session = _session(tmp_path, "runtime-1", "boot-a", 10, (_decision("r1", START),))
+    first = _record(tmp_path)
+    copier = RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-a")
+    copier.copy_into(first)
+    _append(session, _decision("r2", START + timedelta(seconds=5)))
+    copier.copy_into(first)  # at the cut: the closing flight's last copy
+    second = FlightRecord.open(tmp_path / "real", profile="real", reason="cut", host="iii",
+                               now=START + timedelta(minutes=1))
+    _append(session, _decision("r3", START + timedelta(minutes=2)))
+    copier.copy_into(second)
+    assert _commands(first) == ["r1", "r2"] and _commands(second) == ["r3"]
+
+
+def test_a_runtime_api_restart_within_the_boot_finishes_its_old_session_then_the_new_one(tmp_path):
+    old = _session(tmp_path, "runtime-old", "boot-a", 10, (_decision("r1", START),))
+    record = _record(tmp_path)
+    copier = RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-a")
+    copier.copy_into(record)
+    _append(old, _decision("r2", START + timedelta(seconds=1)))  # written before it stopped
+    _session(tmp_path, "runtime-new", "boot-a", 20, (_decision("r3", START + timedelta(seconds=9)),))
+    copier.copy_into(record)
+    copier.copy_into(record)
+    assert _commands(record) == ["r1", "r2", "r3"]
+
+
+def test_two_boots_with_a_stale_clock_never_duplicate_and_the_tail_goes_to_the_cut_off_flight(tmp_path):
+    """2026-12-14: the 11:01 and 13:51 records held the previous boot's commands again."""
+    # Boot A: a flight with commands; the last ones after its last copy (power off).
+    boot_a = _session(tmp_path, "runtime-a", "boot-a", 10, (_decision("a1", START),))
+    cut_off = _record(tmp_path)
+    cut_off.update(boot_id="boot-a")
+    RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-a").copy_into(cut_off)
+    _append(boot_a, _decision("a2", START + timedelta(seconds=30)))
+    # Boot B: the clock is two months behind (no RTC); its own Runtime API session.
+    stale = START - timedelta(days=60)
+    _session(tmp_path, "runtime-b", "boot-b", 5, (_decision("b1", stale),))
+    copier = RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-b")
+    # The daemon start: the rest of boot A into its cut-off flight ...
+    assert copier.copy_rest_of_boot(cut_off, "boot-a") == 1
+    assert copier.copy_rest_of_boot(cut_off, "boot-a") == 0
+    # ... and the new flight only boot B's, although its start is before all of boot A's events.
+    new = FlightRecord.open(tmp_path / "real", profile="real", reason="iii_boot", host="iii", now=stale)
+    assert copier.copy_into(new) == 1
+    assert copier.copy_into(new) == 0
+    assert _commands(cut_off) == ["a1", "a2"] and _commands(new) == ["b1"]
+
+
+def test_a_session_without_session_json_is_never_copied(tmp_path):
+    legacy = tmp_path / "logs" / "sessions" / "runtime-legacy"
+    legacy.mkdir(parents=True)
+    _append(legacy, _decision("old", START))
+    record = _record(tmp_path)
+    assert RuntimeEventCopier(tmp_path / "logs", boot_id=lambda: "boot-a").copy_into(record) == 0
+    assert _commands(record) == []
 
 
 # -- journal -----------------------------------------------------------------------

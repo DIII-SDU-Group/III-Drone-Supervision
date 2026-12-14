@@ -525,6 +525,9 @@ class ServiceProcess:
         self._last_returncode: int | None = None
         self._command: str | None = None
         self._stop_requested = False
+        # The system daemon is stopping (SIGTERM): an exit from now on is the
+        # daemon's own stop, never restarted (docs/supervision-and-process-management.md).
+        self._daemon_stopping = False
         self._watcher_thread: Thread | None = None
         self._output_thread: Thread | None = None
         # Automatic restarts: quick exits in a row back off (bounded).
@@ -777,11 +780,12 @@ class ServiceProcess:
         failure = f"exited with return code {returncode}"
         with self._lock:
             current = self._process is process and self._generation == generation
-            unexpected = current and not self._stop_requested
+            daemon_stopping = self._daemon_stopping
+            unexpected = current and not self._stop_requested and not daemon_stopping
             if current:
                 self._exit_count += 1
                 self._last_returncode = returncode
-                restart = self.spec.restart_on_exit and not self._stop_requested
+                restart = self.spec.restart_on_exit and not self._stop_requested and not daemon_stopping
                 ran = time.monotonic() - (self._started_at or time.monotonic())
                 self._quick_exits = self._quick_exits + 1 if ran < QUICK_EXIT_SECONDS else 1
                 delay = self.restart_delay()
@@ -802,6 +806,9 @@ class ServiceProcess:
             returncode=returncode,
         )
         self._write(footer)
+        if current and daemon_stopping and not self._stop_requested:
+            # Exited during the daemon's stop: its stop, not a crash.
+            self._event("node_stopped", reason=f"daemon stop (return code {returncode})")
         if unexpected:
             self._event(
                 "node_stopped",
@@ -827,7 +834,7 @@ class ServiceProcess:
             )
             time.sleep(delay)
             with self._lock:
-                if self._stop_requested:
+                if self._stop_requested or self._daemon_stopping:
                     return
             result = self.start()
             self._after_automatic_restart(result, f"restarted automatically after {delay:.1f} s")
@@ -838,7 +845,7 @@ class ServiceProcess:
         while rclpy.ok():
             time.sleep(1.0)
             with self._lock:
-                if self._stop_requested:
+                if self._stop_requested or self._daemon_stopping:
                     return
                 process = self._process
                 started_at = self._started_at or time.monotonic()
@@ -886,6 +893,12 @@ class ServiceProcess:
                 with self._lock:
                     self._stop_requested = False
             self._after_automatic_restart(result, "restarted after a missing heartbeat")
+
+    def begin_daemon_stop(self) -> None:
+        """The daemon is stopping: no automatic restart from now on; an exit is ``node_stopped`` (daemon stop)."""
+        with self._lock:
+            self._daemon_stopping = True
+            self._next_restart_in = None
 
     def stop(self) -> dict:
         with self._lock:

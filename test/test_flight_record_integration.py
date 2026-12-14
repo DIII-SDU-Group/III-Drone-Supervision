@@ -95,6 +95,10 @@ def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
         "deployment": {"deployed_at": _iso(), "deployed_from": {"host": "laptop"}, "version": version}}))
     sessions = tmp_path / "ros-log" / "sessions" / "runtime-it"
     sessions.mkdir(parents=True)
+    # The Runtime API names its session's boot (docs/flight-data.md "Operator commands").
+    (sessions / "session.json").write_text(json.dumps({
+        "session_id": "runtime-it", "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "pid": 1, "monotonic_ns": 1}))
     catalog, entry_hash, asset_ids = _catalog(tmp_path)
     sleeper = subprocess.Popen(["sleep", "60"])
     manifest = parse_manifest({"topics": [ACTIVE_SET, UPDATES, "/mission/status"]}, "sim")
@@ -156,7 +160,7 @@ def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
         link.armed = False  # the cut
         assert _wait(lambda: controller._record is not None and controller._record is not first)
         second = controller._record
-        # The old bag records on for the overlap, then stops; its definitions follow.
+        # The boot's recorder split its bag (no second recorder); its definitions follow.
         assert _wait(lambda: (first.path / "rosbag_definitions.json").is_file(), timeout=30.0)
         controller.on_shutdown()
     finally:
@@ -178,12 +182,20 @@ def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
                  "mission_content_recorded", "operator_command", "flight_closed"):
         assert name in events, name
     assert (first.path / "logs" / "sleeper" / "output.log").read_text().startswith("[flight_data] flight")
-    # The second flight's bag started before the first stopped: no gap.
+    # One recorder for both flights: the cut split its bag through the recorder's
+    # split service (no restart), each flight holds its own closed file.
     first_bag = [p for p in (first.path / "rosbag").glob("*.mcap")]
     second_bag = [p for p in (second.path / "rosbag").glob("*.mcap")]
     assert first_bag and second_bag
-    # Stopped cleanly (SIGINT): the recorder wrote the bag's metadata itself,
-    # with every topic of the manifest.
+    timeline = flight_record.read_timeline(first.path / layout.TIMELINE_FILE)
+    split = [e for e in timeline if e["event"] == "recording_stopped"]
+    assert len(split) == 1 and split[0].get("split") is True and "error" not in split[0], split
+    second_timeline = flight_record.read_timeline(second.path / layout.TIMELINE_FILE)
+    started = [e for e in second_timeline if e["event"] == "recording_started"]
+    assert started[0].get("split") is True and started[0]["recording"] == split[0]["recording"]
+    assert flight_yaml_segments(first.path) == [{"bag": "rosbag", "recording": split[0]["recording"],
+                                                 "files": [p.name for p in first_bag], "split": True}]
+    # Reindexed: the flight's own metadata.yaml, with every topic of the manifest.
     metadata = (first.path / "rosbag" / "metadata.yaml").read_text()
     for topic in (ACTIVE_SET, UPDATES, "/mission/status"):
         assert f"name: {topic}" in metadata, topic
@@ -191,6 +203,12 @@ def test_a_flight_is_recorded_completely(tmp_path, recorder_name):
     assert f"Subscribed to topic '{ACTIVE_SET}'" in log
     assert (first.path / "logs" / "ros2_bag" / "recorder_parameters.yaml").is_file() == (executable is not None)
     assert os.path.getsize(first.path / "resources.jsonl") > 0
+
+
+def flight_yaml_segments(path):
+    import yaml
+
+    return (yaml.safe_load((path / "flight.yaml").read_text()).get("rosbag") or {}).get("segments")
 
 
 class _Nothing:

@@ -314,3 +314,33 @@ def test_a_lifecycle_command_that_makes_no_progress_times_out_on_the_stall():
     response = _run_slow_start(False)
     assert not response["ok"]
     assert "made no progress for" in response["error"]
+
+
+def test_sigterm_marks_the_daemon_stopping_first_then_closes_the_flight_before_the_nodes():
+    from iii_drone_supervision import system_daemon
+
+    order = []
+
+    class Manager:
+        def begin_daemon_stop(self):
+            order.append("manager stopping")
+
+        def close(self):
+            order.append("nodes stopped")
+
+    class FlightData:
+        def begin_daemon_stop(self, signal_name, announced):
+            order.append(f"flight data stopping ({signal_name})")
+
+        def close(self, reason):
+            order.append(f"flight closed ({reason})")
+
+    class Holds:
+        def stop(self):
+            order.append("holds stopped")
+
+    manager, flight_data = Manager(), FlightData()
+    system_daemon.begin_daemon_stop(manager, flight_data, "SIGTERM", None)
+    system_daemon.finish_daemon_stop(manager, flight_data, Holds())
+    assert order == ["manager stopping", "flight data stopping (SIGTERM)", "flight closed (daemon_stop)",
+                     "holds stopped", "nodes stopped"]

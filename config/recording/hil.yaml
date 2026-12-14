@@ -24,3 +24,8 @@ exclude_regex: "(/compressed|/compressedDepth|/theora|/zstd)$|^/depth_camera/|^/
 required_topics:
   /fmu/out/vehicle_local_position: px4_msgs/msg/VehicleLocalPosition
   /mission/status: iii_drone_interfaces/msg/MissionModeStatus
+
+# The recorder runs at this niceness (0-19; III_FLIGHT_RECORDER_NICE overrides):
+# below the flight stack, which it led in the Pi's all-core bursts at cuts and
+# mission ends (field day 2026-12-14).
+nice: 10
