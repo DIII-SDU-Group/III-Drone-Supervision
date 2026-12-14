@@ -637,7 +637,10 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
                 response["result"]["autoboot"] = _autoboot_status(autoboot)
             response["result"]["software"] = _software_status(self.server.flight_data)  # type: ignore[attr-defined]
             if setup is not None:
-                response["result"]["setup_drift"] = setup_drift.snapshot_of(setup)
+                # Polled several times a second by the Runtime API: a comparison
+                # up to POLL_MAX_AGE_SEC old (ping and status compare afresh).
+                response["result"]["setup_drift"] = setup_drift.snapshot_of(
+                    setup, max_age_sec=setup_drift.POLL_MAX_AGE_SEC)
         elif command == "autoboot":
             # Answered at once, not behind a running lifecycle command.
             response = _autoboot_command(autoboot, request)

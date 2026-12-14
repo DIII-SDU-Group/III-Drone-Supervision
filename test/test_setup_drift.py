@@ -226,3 +226,38 @@ def test_a_module_run_as_main_is_named_by_its_package(tmp_path):
                                  __spec__=types.SimpleNamespace(name="iii_drone_supervision.system_daemon"))
     found = setup_drift.loaded_workspace_modules(workspace, {"__main__": main, "__mp_main__": main})
     assert found == {"iii_drone_supervision.system_daemon": Path(source)}
+
+
+def test_a_polled_reply_reuses_a_recent_comparison_and_a_fresh_one_compares_again(tmp_path):
+    """runtime_status (polled several times a second) may reuse a comparison up to POLL_MAX_AGE_SEC old."""
+    workspace = _workspace(tmp_path)
+    clock = [100.0]
+    fingerprint = SetupFingerprint(
+        environ={"WORKSPACE_DIR": str(workspace)}, modules=_modules(workspace), host_env_files=(),
+        now=lambda: "2026-12-11T20:40:00Z", clock=lambda: clock[0])
+    stats = []
+    original = os.stat
+
+    def counting(path, *args, **kwargs):
+        stats.append(path)
+        return original(path, *args, **kwargs)
+
+    assert fingerprint.snapshot(max_age_sec=5.0)["state"] == "current"
+    _touch(workspace / "setup" / "setup_dev.bash", "changed\n")
+    os_stat = setup_drift.os.stat
+    setup_drift.os.stat = counting
+    try:
+        clock[0] += 4.9
+        assert fingerprint.snapshot(max_age_sec=5.0)["state"] == "current"
+        assert stats == []
+        clock[0] += 0.2
+        polled = fingerprint.snapshot(max_age_sec=5.0)
+        assert polled["state"] == "changed" and polled["changed"] == ["setup/setup_dev.bash"]
+        assert stats
+    finally:
+        setup_drift.os.stat = os_stat
+    # A fresh comparison (ping, status) never reuses one.
+    _touch(workspace / "setup" / "setup_dev.bash",
+           'if [ "${III_PYTHON_DEBUG:-0}" = "1" ]; then\n    source python_debug_ports.bash\nfi\n')
+    assert fingerprint.snapshot()["state"] == "current"
+    assert setup_drift.snapshot_of(fingerprint, max_age_sec=5.0)["state"] == "current"

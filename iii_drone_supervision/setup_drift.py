@@ -30,7 +30,11 @@ difference means a restart would give the process another environment or
 other code. The files on disk, not the caller's shell, are the reference: a
 restarted unit sources them afresh, while a caller's shell is itself a
 snapshot of whenever it was opened. Digests are cached by file status, so a
-snapshot costs one ``stat`` per input while nothing changed.
+snapshot costs one ``stat`` per input while nothing changed. A polled
+reply (the daemon's ``runtime_status``, which the Runtime API reads several
+times a second) passes ``max_age_sec`` and reuses a comparison at most that
+old: with ~400 inputs a fresh one each time was a third of the idle daemon's
+CPU (2026-12-14).
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
+import time
 from typing import Callable, Iterable, Mapping
 
 from .log_setup import get_logger
@@ -58,6 +63,8 @@ SHOWN_VARIABLES = ("III_SYSTEM_PROFILE", "III_ENVIRONMENT_PROFILE", "III_PYTHON_
 DEBUG_PORT_SUFFIX = "_DEBUG_PORT"
 # Changed inputs named in the detail; the rest are counted.
 DETAIL_NAMES = 5
+# How old a comparison a polled status reply may reuse (``snapshot(max_age_sec=...)``).
+POLL_MAX_AGE_SEC = 5.0
 
 
 def _now_iso() -> str:
@@ -142,6 +149,7 @@ class SetupFingerprint:
         modules: Mapping[str, object] | None = None,
         host_env_files: Iterable[str] | None = None,
         now: Callable[[], str] = _now_iso,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         environ = dict(os.environ if environ is None else environ)
         self.workspace = workspace_dir(environ) if workspace is None else Path(workspace)
@@ -149,6 +157,9 @@ class SetupFingerprint:
         self.environment = environment_summary(environ)
         self._digest = _Digests()
         self._lock = Lock()
+        self._clock = clock
+        # The last comparison: (clock time, changed inputs).
+        self._last_check: tuple[float, list[str]] | None = None
         self._last_state: str | None = None
         inputs: dict[str, Path] = {}
         if host_env_files is None:
@@ -184,20 +195,34 @@ class SetupFingerprint:
                     self._inputs[label] = source
                     self._recorded[label] = self._digest(source)
                     added += 1
+            if added:
+                self._last_check = None
         return added
 
     @property
     def input_count(self) -> int:
         return len(self._inputs)
 
-    def changed(self) -> list[str]:
-        """The inputs whose content differs from this process's start, in input order."""
-        with self._lock:
-            return [label for label, path in self._inputs.items() if self._digest(path) != self._recorded[label]]
+    def changed(self, max_age_sec: float = 0.0) -> list[str]:
+        """The inputs whose content differs from this process's start, in input order.
 
-    def snapshot(self) -> dict:
-        """``state`` ``current`` or ``changed``, the changed inputs, the start time and the environment shown."""
-        changed = self.changed()
+        With ``max_age_sec`` > 0 a comparison at most that old is reused
+        (polled replies); 0 always compares the files on disk now.
+        """
+        with self._lock:
+            now = self._clock()
+            if max_age_sec > 0.0 and self._last_check is not None and now - self._last_check[0] < max_age_sec:
+                return list(self._last_check[1])
+            changed = [label for label, path in self._inputs.items() if self._digest(path) != self._recorded[label]]
+            self._last_check = (now, changed)
+            return list(changed)
+
+    def snapshot(self, max_age_sec: float = 0.0) -> dict:
+        """``state`` ``current`` or ``changed``, the changed inputs, the start time and the environment shown.
+
+        ``max_age_sec``: see :meth:`changed`.
+        """
+        changed = self.changed(max_age_sec)
         state = "changed" if changed else "current"
         if changed:
             names = ", ".join(changed[:DETAIL_NAMES])
@@ -222,12 +247,15 @@ class SetupFingerprint:
         }
 
 
-def snapshot_of(fingerprint: SetupFingerprint | None) -> dict:
-    """A status field that never fails: the snapshot, or ``state`` ``unknown`` with the reason."""
+def snapshot_of(fingerprint: SetupFingerprint | None, max_age_sec: float = 0.0) -> dict:
+    """A status field that never fails: the snapshot, or ``state`` ``unknown`` with the reason.
+
+    ``max_age_sec`` > 0 (a polled reply) may reuse a comparison that old.
+    """
     if fingerprint is None:
         return {"state": "unknown", "detail": "the setup fingerprint is not available in this process"}
     try:
-        return fingerprint.snapshot()
+        return fingerprint.snapshot(max_age_sec) if max_age_sec > 0.0 else fingerprint.snapshot()
     except Exception as exc:  # the status never fails over it
         LOGGER.exception("setup drift snapshot failed")
         return {"state": "unknown", "detail": f"setup drift check failed: {exc}"}
