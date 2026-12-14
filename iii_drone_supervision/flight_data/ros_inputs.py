@@ -33,7 +33,9 @@ Not part of the cut decision either, for the timeline only
 2 Hz) for the ``px4_mode`` events, and the mission status's last Mission
 Exit (``exit_reason``, ``exit_px4_nav_state``, ``exit_stamp``) and mode
 registry (``mode_id`` -> ``display_name``) for ``mission_ended`` and the
-external modes' names. Without ``px4_msgs`` the vehicle status stays
+external modes' names, and its last cancelled mission start
+(``start_cancelled_*``: PX4 left III Mission during its hold) for
+``mission_start_cancelled``. Without ``px4_msgs`` the vehicle status stays
 unknown and ``status()`` says why.
 
 Two more inputs are not part of the cut decision: the configuration server's
@@ -112,6 +114,20 @@ class RosInputSnapshot:
     # seconds), () when none; its mode registry ((mode_id, display name), ...).
     mission_exit: tuple[Any, ...] = ()
     mode_names: tuple[tuple[int, str], ...] = ()
+    # The executor's last cancelled mission start: (mission id, seconds of the
+    # hold, PX4 nav_state after, epoch seconds), () when none.
+    start_cancelled: tuple[Any, ...] = ()
+
+
+def start_cancelled_of(msg: Any) -> tuple[Any, ...]:
+    """``(mission id, elapsed s, PX4 nav_state, epoch seconds)`` of a ``MissionModeStatus``'s last cancelled start, or ``()``."""
+    stamp = getattr(msg, "start_cancelled_stamp", None)
+    seconds = float(getattr(stamp, "sec", 0) or 0) + float(getattr(stamp, "nanosec", 0) or 0) / 1e9
+    if seconds <= 0:
+        return ()
+    return (str(getattr(msg, "start_cancelled_mission_id", "") or ""),
+            round(float(getattr(msg, "start_cancelled_elapsed_s", 0.0) or 0.0), 2),
+            int(getattr(msg, "start_cancelled_px4_nav_state", 255)), round(seconds, 3))
 
 
 def mission_exit_of(msg: Any) -> tuple[Any, ...]:
@@ -157,10 +173,14 @@ class InputState:
         self._px4: tuple[int, bool, float] | None = None
         self._mission_exit: tuple[Any, ...] = ()
         self._mode_names: tuple[tuple[int, str], ...] = ()
+        self._start_cancelled: tuple[Any, ...] = ()
 
     def mission(self, active: bool, mission_id: str = "", content: dict[str, Any] | None = None,
-                exit: tuple[Any, ...] = (), mode_names: tuple[tuple[int, str], ...] = ()) -> None:
+                exit: tuple[Any, ...] = (), mode_names: tuple[tuple[int, str], ...] = (),
+                start_cancelled: tuple[Any, ...] = ()) -> None:
         with self._lock:
+            if start_cancelled:
+                self._start_cancelled = tuple(start_cancelled)
             self._mission = (bool(active), str(mission_id or "") if active else "", self._clock())
             self._mission_content = tuple(sorted((key, value) for key, value in (content or {}).items() if value)) if active else ()
             self._mission_exit = tuple(exit or ())
@@ -187,6 +207,7 @@ class InputState:
             mission, operation, gripper = self._mission, self._custom_operation, self._gripper
             content = self._mission_content
             px4, mission_exit, mode_names = self._px4, self._mission_exit, self._mode_names
+            start_cancelled = self._start_cancelled
         mission_fresh = mission is not None and self._fresh(mission[2])
         operation_fresh = operation is not None and self._fresh(operation[2])
         gripper_fresh = gripper is not None and self._fresh(gripper[1])
@@ -202,6 +223,7 @@ class InputState:
             px4_failsafe=px4[1] if px4_fresh else None,
             mission_exit=mission_exit,
             mode_names=mode_names,
+            start_cancelled=start_cancelled,
         )
 
     def ages(self) -> dict[str, float | None]:
@@ -299,7 +321,7 @@ class RosInputs:
             MissionModeStatus,
             mission_topic,
             lambda msg: state.mission(bool(msg.mission_active), msg.active_catalog_id, mission_content_of(msg),
-                                      mission_exit_of(msg), mode_names_of(msg)),
+                                      mission_exit_of(msg), mode_names_of(msg), start_cancelled_of(msg)),
             _qos(reliable=True, transient_local=True),
         )
         node.create_subscription(

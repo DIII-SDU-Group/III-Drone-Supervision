@@ -18,6 +18,7 @@ from iii_drone_supervision.flight_data.ros_inputs import (
     InputState,
     mission_exit_of,
     mode_names_of,
+    start_cancelled_of,
     nav_state_name,
 )
 from iii_drone_supervision.flight_data import runtime_record
@@ -217,6 +218,44 @@ def test_a_mission_ended_by_a_mission_exit_names_its_cause(tmp_path):
     assert ended[0]["exit_reason"] == "PX4 failsafe"
     assert ended[0]["px4_nav_state"] == 5 and ended[0]["px4_mode"] == "Return"
     assert "exit_reason" not in ended[1]
+
+
+def test_a_cancelled_mission_start_is_on_the_timeline_once(tmp_path):
+    """Field 2026-12-14 10:23: the switch went to Mission and back within the 1 s hold."""
+    harness, _ = runtime_harness(tmp_path, {})
+    harness.controller.start()
+    harness.controller.on_boot("real")
+    record = harness.record()
+    # An earlier run's cancellation (an hour old) is not this flight's.
+    harness.inputs.set(start_cancelled=("reach-charge-leave-experimental", 0.4, 2,
+                                        (START - timedelta(hours=1)).timestamp()))
+    harness.step()
+    harness.inputs.set(start_cancelled=("reach-charge-leave-experimental", 0.6, 2, harness.clock.now.timestamp()))
+    harness.step()
+    harness.step()  # the same report again: noted once
+
+    cancelled = [event for event in read_timeline(record.path / layout.TIMELINE_FILE)
+                 if event["event"] == "mission_start_cancelled"]
+    assert len(cancelled) == 1
+    assert cancelled[0]["mission_id"] == "reach-charge-leave-experimental"
+    assert cancelled[0]["elapsed_s"] == 0.6
+    assert cancelled[0]["px4_nav_state"] == 2 and cancelled[0]["px4_mode"] == "Position"
+    # No mission started.
+    assert not [event for event in read_timeline(record.path / layout.TIMELINE_FILE)
+                if event["event"] == "mission_started"]
+
+
+def test_the_ros_inputs_keep_a_cancelled_start():
+    msg = SimpleNamespace(start_cancelled_mission_id="m", start_cancelled_elapsed_s=0.6000001,
+                          start_cancelled_px4_nav_state=2,
+                          start_cancelled_stamp=SimpleNamespace(sec=1797064937, nanosec=250_000_000))
+    assert start_cancelled_of(msg) == ("m", 0.6, 2, 1797064937.25)
+    assert start_cancelled_of(SimpleNamespace(start_cancelled_stamp=SimpleNamespace(sec=0, nanosec=0))) == ()
+    clock = SimpleNamespace(now=10.0)
+    state = InputState(3.0, lambda: clock.now)
+    state.mission(False, "", None, (), (), start_cancelled_of(msg))
+    state.mission(False, "", None, (), ())
+    assert state.snapshot().start_cancelled == ("m", 0.6, 2, 1797064937.25)
 
 
 def test_the_ros_inputs_keep_the_exit_the_mode_names_and_px4_status():

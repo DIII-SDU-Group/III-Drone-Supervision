@@ -341,6 +341,8 @@ class FlightDataController:
         self._pending_lock = threading.Lock()
         # The PX4 mode and failsafe last written to the open flight's timeline.
         self._px4_mode_noted: tuple[int, bool] | None = None
+        # The stamp of the last cancelled mission start seen (noted once).
+        self._start_cancelled_seen: float | None = None
         self._opened_mono: float | None = None
         self._active_mono: float | None = None
         try:
@@ -1728,6 +1730,7 @@ class FlightDataController:
                 self._next_recorder_poll = monotonic + RECORDER_POLL_S
                 self._write_recorder_events(self._guard("polling the recording", self._recorder.poll) or ())
         self._guard("noting the PX4 mode", self._note_px4_mode, snapshot, now)
+        self._guard("noting a cancelled mission start", self._note_start_cancelled, snapshot, now)
         self._guard("reading the started processes", self._snapshot_due)
         monotonic = self._monotonic()
         if monotonic >= self._next_log_sync:
@@ -1750,6 +1753,29 @@ class FlightDataController:
         names = dict(getattr(snapshot, "mode_names", ()) or ())
         return {"exit_reason": str(reason), "px4_nav_state": int(nav_state),
                 "px4_mode": nav_state_name(int(nav_state), names)}
+
+    def _note_start_cancelled(self, snapshot: Any, now: datetime) -> None:
+        """A ``mission_start_cancelled`` event in the open flight when the executor reports a new
+        cancelled mission start (PX4 left III Mission during its hold; no mission started)."""
+        cancelled = tuple(getattr(snapshot, "start_cancelled", ()) or ())
+        if len(cancelled) < 4 or cancelled[3] == self._start_cancelled_seen:
+            return
+        self._start_cancelled_seen = cancelled[3]
+        record = self._record
+        if record is None:
+            return
+        try:
+            age = layout.utc(now).timestamp() - float(cancelled[3])
+        except (TypeError, ValueError):
+            return  # silent: an unreadable stamp names no time
+        if abs(age) > MISSION_EXIT_WINDOW_S:
+            return  # an earlier one (the executor keeps its last), not of this flight
+        names = dict(getattr(snapshot, "mode_names", ()) or ())
+        nav_state = int(cancelled[2])
+        fields: dict[str, Any] = {"mission_id": str(cancelled[0]), "elapsed_s": float(cancelled[1]),
+                                  "px4_nav_state": nav_state,
+                                  "px4_mode": "unknown" if nav_state == 255 else nav_state_name(nav_state, names)}
+        self._guard("writing mission_start_cancelled", record.event, "mission_start_cancelled", at=now, **fields)
 
     def _note_px4_mode(self, snapshot: Any, now: datetime) -> None:
         """A ``px4_mode`` event at every change of PX4's mode or failsafe flag in the open flight."""
