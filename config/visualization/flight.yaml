@@ -1,0 +1,42 @@
+# Visualization profile `flight` (docs/live-visualization.md): where the
+# aircraft is and what the stack commands it to do. `iii viz start flight` on
+# the Pi forwards these topics into the visualization domain; `iii viz open
+# flight` and `iii viz play <flight> --profile flight` show them in RViz.
+#
+# The stack publishes no standard pose or odometry message on the aircraft:
+# the drone's pose is the TF world -> drone (drone_frame_broadcaster, from PX4
+# odometry, 50 Hz). qos is what the visualization domain offers; max_rate_hz
+# limits a topic on the Wi-Fi link.
+description: Aircraft pose (TF), trajectory and maneuver setpoints, mission and custom-operation status.
+rviz: rviz/flight.rviz
+topics:
+  - name: /tf
+    type: tf2_msgs/msg/TFMessage
+    qos: {reliability: reliable, durability: volatile, depth: 100}
+  - name: /tf_static
+    type: tf2_msgs/msg/TFMessage
+    # Depth 10: the bridge is one writer for every static broadcaster.
+    qos: {reliability: reliable, durability: transient_local, depth: 10}
+  # Trajectory generator: target and planned path, one per computed trajectory.
+  - name: /control/trajectory_generator/target_pose
+    type: geometry_msgs/msg/PoseStamped
+    qos: {reliability: reliable, durability: volatile, depth: 10}
+  - name: /control/trajectory_generator/trajectory_path
+    type: nav_msgs/msg/Path
+    qos: {reliability: reliable, durability: volatile, depth: 10}
+  # Maneuver controller: the streamed reference (about 20 Hz) and the current
+  # maneuver (10 Hz); not RViz types, read them with `ros2 topic echo`.
+  - name: /control/maneuver_controller/reference
+    type: iii_drone_interfaces/msg/Reference
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 5
+  - name: /control/maneuver_controller/current_maneuver
+    type: iii_drone_interfaces/msg/Maneuver
+    qos: {reliability: reliable, durability: volatile, depth: 1}
+    max_rate_hz: 2
+  - name: /mission/status
+    type: iii_drone_interfaces/msg/MissionModeStatus
+    qos: {reliability: reliable, durability: transient_local, depth: 1}
+  - name: /mission/custom_operation/mode_status
+    type: iii_drone_interfaces/msg/CustomOperationModeStatus
+    qos: {reliability: best_effort, durability: transient_local, depth: 1}

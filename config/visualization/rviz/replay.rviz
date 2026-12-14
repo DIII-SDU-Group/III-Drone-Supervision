@@ -1,0 +1,293 @@
+# RViz view of `iii viz play <flight>` (docs/live-visualization.md, "Replaying a pulled flight").
+# Fixed frame world (PX4's local frame about its EKF origin); the view follows the aircraft.
+# The ground layers (/viz/ground/*) come from ground_layers_node.py on the ground computer.
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+- Class: rviz_common/Views
+  Name: Views
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Alpha: 0.3
+    Cell Size: 1
+    Class: rviz_default_plugins/Grid
+    Color: 160; 160; 164
+    Enabled: true
+    Name: Grid (1 m, at the aircraft)
+    Plane: XY
+    Plane Cell Count: 30
+    Reference Frame: drone
+    Value: true
+  - Class: rviz_default_plugins/TF
+    Enabled: true
+    Frame Timeout: 15
+    Frames:
+      All Enabled: true
+    Marker Scale: 0.8
+    Name: TF (world, drone, mmwave)
+    Show Arrows: false
+    Show Axes: true
+    Show Names: true
+    Update Interval: 0
+    Value: true
+  - Class: rviz_default_plugins/Axes
+    Enabled: true
+    Length: 1
+    Name: Aircraft
+    Radius: 0.08
+    Reference Frame: drone
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: 'True structure (SIM world: pylon meshes, conductors yellow)'
+    Namespaces: {}
+    Topic:
+      Depth: 5
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /viz/ground/site_truth
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: 'Stored overviews (files: lines cyan, pylons magenta)'
+    Namespaces: {}
+    Topic:
+      Depth: 5
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /viz/ground/overviews
+    Value: true
+  - Alpha: 0.6
+    Class: rviz_default_plugins/PointCloud2
+    Color: 0; 200; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Name: Stored overview (recorded topic)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.12
+    Style: Spheres
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /mission/powerline_overview_provider/stored_powerline_points
+    Use Fixed Frame: true
+    Value: true
+  - Alpha: 1.0
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 255; 255
+    Color Transformer: FlatColor
+    Decay Time: 0.3
+    Enabled: true
+    Name: Radar points (mmWave)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.06
+    Style: Spheres
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /sensor/mmwave/points
+    Use Fixed Frame: true
+    Value: true
+  - Alpha: 1
+    Axes Length: 1
+    Axes Radius: 0.1
+    Class: rviz_default_plugins/Pose
+    Color: 255; 25; 0
+    Enabled: true
+    Head Length: 0.3
+    Head Radius: 0.1
+    Name: Power-line direction
+    Shaft Length: 1
+    Shaft Radius: 0.05
+    Shape: Arrow
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /perception/pl_dir_computer/powerline_direction_pose
+    Value: true
+  - Alpha: 1
+    Buffer Length: 1
+    Class: rviz_default_plugins/Path
+    Color: 25; 255; 0
+    Enabled: true
+    Head Diameter: 0.3
+    Head Length: 0.2
+    Length: 0.3
+    Line Style: Lines
+    Line Width: 0.03
+    Name: Trajectory path
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Pose Color: 255; 85; 255
+    Pose Style: None
+    Radius: 0.03
+    Shaft Diameter: 0.1
+    Shaft Length: 0.1
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /control/trajectory_generator/trajectory_path
+    Value: true
+  - Alpha: 1
+    Axes Length: 1
+    Axes Radius: 0.1
+    Class: rviz_default_plugins/Pose
+    Color: 255; 170; 0
+    Enabled: false
+    Head Length: 0.3
+    Head Radius: 0.1
+    Name: Trajectory target
+    Shaft Length: 1
+    Shaft Radius: 0.05
+    Shape: Arrow
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /control/trajectory_generator/target_pose
+    Value: false
+  - Alpha: 1
+    Axes Length: 1
+    Axes Radius: 0.1
+    Class: rviz_default_plugins/Pose
+    Color: 255; 0; 255
+    Enabled: false
+    Head Length: 0.3
+    Head Radius: 0.1
+    Name: Target line
+    Shaft Length: 1
+    Shaft Radius: 0.05
+    Shape: Arrow
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /control/maneuver_controller/target_pose
+    Value: false
+  - Alpha: 1.0
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 170; 0
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Name: Mapper lines (recorded)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.25
+    Style: Spheres
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/points_est
+    Use Fixed Frame: true
+    Value: true
+  - Alpha: 1.0
+    Class: rviz_default_plugins/PointCloud2
+    Color: 0; 255; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: false
+    Name: Radar points (transformed)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.05
+    Style: Spheres
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/transformed_points
+    Use Fixed Frame: true
+    Value: false
+  - Alpha: 1.0
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 0; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: false
+    Name: Radar points (projected)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.05
+    Style: Spheres
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      Filter size: 10
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /perception/pl_mapper/projected_points
+    Use Fixed Frame: true
+    Value: false
+  Enabled: true
+  Global Options:
+    Background Color: 32; 32; 36
+    Fixed Frame: world
+    Frame Rate: 30
+  Name: root
+  Tools:
+  - Class: rviz_default_plugins/Interact
+    Hide Inactive Objects: true
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  - Class: rviz_default_plugins/FocusCamera
+  - Class: rviz_default_plugins/Measure
+    Line color: 128; 128; 0
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 30
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.45
+      Target Frame: drone
+      Value: Orbit (rviz)
+      Yaw: 2.4
+    Saved: null
+Window Geometry:
+  Height: 1000
+  Width: 1600
+  Hide Left Dock: false
+  Hide Right Dock: true

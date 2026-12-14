@@ -1,8 +1,19 @@
 node_name: "cable_camera_manager"
 node_namespace: "managed_nodes"
-log_level: "debug"
+log_level: "info"
 
-command: "ros2 run usb_cam usb_cam_node_exe --ros-args -r __ns:=/sensor/cable_camera -r __node:=usb_cam --params-file ${III_SYSTEM_PARAMETER_FILE:?III_SYSTEM_PARAMETER_FILE not set}"
+# usb_cam resolves a symlinked video_device relative to /dev, so the hardware
+# role link /dev/iii/cable-camera -> ../video0 became /dev/../video0 and the
+# driver exited (2026-12-03). The command writes the resolved device into a
+# node-specific parameter file loaded after the system's (a plain -p loses to
+# the system file's node-specific entry); the role link stays the source of
+# truth. It runs in bash; ${...} is expanded when this file is loaded.
+command: >-
+  printf '/sensor/cable_camera/usb_cam:\n  ros__parameters:\n    video_device: "%s"\n'
+  "$(readlink -f /dev/iii/cable-camera)" > /tmp/iii-cable-camera-device.yaml &&
+  exec ros2 run usb_cam usb_cam_node_exe --ros-args -r __ns:=/sensor/cable_camera -r __node:=usb_cam
+  --params-file ${III_SYSTEM_PARAMETER_FILE:?III_SYSTEM_PARAMETER_FILE not set}
+  --params-file /tmp/iii-cable-camera-device.yaml --disable-external-lib-logs
 working_directory: "$HOME"
 
 process_monitor_command: 
@@ -11,5 +22,11 @@ process_monitor_command:
     message_type: "sensor_msgs/msg/Image"
     timeout_sec: 2
 
-process_monitor_period_sec: 10
-process_start_timeout_sec: 30
+# Checked every second: a stalled image stream (2026-12-08: usb_cam alive,
+# no image for 18 min) is seen within about 3 s and recovered by the daemon.
+process_monitor_period_sec: 1
+# Below the supervisor's 30 s lifecycle request timeout: without a camera the
+# wrapper itself fails the activation (with the monitor reason in its log)
+# instead of racing the supervisor's timeout. The camera is optional
+# (perception); the start continues without it.
+process_start_timeout_sec: 20

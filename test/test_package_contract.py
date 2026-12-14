@@ -13,3 +13,11 @@ def test_simulation_dependency_is_limited_to_the_sim_profile() -> None:
 
     assert len(dependencies) == 1
     assert dependencies[0].attrib == {"condition": "$III_SYSTEM_PROFILE == 'sim'"}
+
+
+def test_the_tests_run_on_a_private_ros_domain() -> None:
+    import os
+
+    # conftest.py: never the live SIM's domain 0.
+    assert os.environ["ROS_DOMAIN_ID"] not in ("", "0")
+    assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "LOCALHOST"

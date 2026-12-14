@@ -8,8 +8,7 @@ processes so the supervision graph can treat them as lifecycle-managed units.
 # Imports:
 #########################################################################
 
-from datetime import timedelta, datetime
-from time import sleep
+from datetime import datetime
 import subprocess
 from subprocess import signal
 import os
@@ -20,6 +19,7 @@ from functools import partial
 import rclpy
 from rclpy.node import Node
 from rclpy import qos
+from iii_drone_supervision.process_sweep import WRAPPER_PID_ENV
 
 from iii_drone_supervision.process_management_configuration import ProcessManagementConfiguration
 
@@ -43,11 +43,28 @@ class ManagedProcess:
         self._monitor_topic_configs: list[dict] = []
         self._last_monitor_message_ok_times: list[rclpy.time.Time] = []
         self._last_monitor_message_ok_time_locks: list[threading.Lock] = []
+        # Why the last message of each monitor was no evidence (check_field).
+        self._monitor_problems: list[str | None] = []
+        self._monitor_problems_warned: set[int] = set()
+        # When this process generation started (the silent time of a monitor
+        # that never got a valid message), and how it ended.
+        self._started_at: rclpy.time.Time | None = None
+        self._last_exit: str | None = None
         # self._monitor_cb_group = rclpy.callback_groups.MutuallyExclusiveCallbackGroup()
         self._monitor_topic_subscribers: list[rclpy.subscription.Subscription] = []
         self._topic_monitor_cnt = 0
         
         self._init_process_monitoring()
+
+    def _now(self):
+        """The parent node's clock now, or None without one."""
+        get_clock = getattr(self._parent_node, "get_clock", None)
+        if get_clock is None:
+            return None
+        try:
+            return get_clock().now()
+        except Exception:  # a node without a clock yet (tests build bare ones)
+            return None  # silent: a status read never fails; the fallback stands in
 
     def _log_info(self, message: str) -> None:
         self._parent_node.get_logger().info(message)
@@ -94,6 +111,7 @@ class ManagedProcess:
 
                     self._last_monitor_message_ok_times.append(None)
                     self._last_monitor_message_ok_time_locks.append(threading.Lock())
+                    self._monitor_problems.append(None)
 
                     self._monitor_topic_subscribers.append(
                         self._create_subscription(
@@ -125,7 +143,10 @@ class ManagedProcess:
         module = importlib.import_module(message_type_module)
         message_class = getattr(module, message_type_class)
 
-        
+        # Without a field to check only the arrival matters: take the
+        # serialized message instead of deserializing it (the cable camera
+        # monitor deserialized ~6 MB/s of images in Python, 2026-10-06).
+        raw = process_monitor_command_dict.get("check_field") is None
         return node.create_subscription(
             message_class,
             topic,
@@ -138,7 +159,8 @@ class ManagedProcess:
                 durability=qos.QoSDurabilityPolicy.VOLATILE,
                 history=qos.QoSHistoryPolicy.KEEP_LAST,
                 depth=1
-            )
+            ),
+            raw=raw,
         )
         
 
@@ -157,20 +179,80 @@ class ManagedProcess:
         if check_field is not None:
             try:
                 value = eval(f"message.{check_field}")
-            except Exception:
+            except Exception as exc:
+                # A message without the field is no evidence; said once per
+                # process generation, and in the health reason while it lasts.
+                problem = f"check_field '{check_field}' of {monitor_config['topic']} failed: {type(exc).__name__}: {exc}"
+                self._set_monitor_problem(topic_monitor_index, problem, warn=True)
                 return
 
             check_value = monitor_config.get("check_value", None)
             
             if check_value is None or value == check_value:
                 valid = True
+            else:
+                self._set_monitor_problem(
+                    topic_monitor_index,
+                    f"check_field '{check_field}' of {monitor_config['topic']} is {value!r}, wanted {check_value!r}",
+                )
         else:
             valid = True
             
         if valid:
             with self._last_monitor_message_ok_time_locks[topic_monitor_index]:
                 self._last_monitor_message_ok_times[topic_monitor_index] = self._parent_node.get_clock().now()
+                problems = getattr(self, "_monitor_problems", None)
+                if problems is not None and topic_monitor_index < len(problems):
+                    problems[topic_monitor_index] = None
 
+    def _set_monitor_problem(self, index: int, problem: str, *, warn: bool = False) -> None:
+        problems = getattr(self, "_monitor_problems", None)
+        if problems is None or index >= len(problems):
+            return
+        with self._last_monitor_message_ok_time_locks[index]:
+            problems[index] = problem
+        warned = self.__dict__.setdefault("_monitor_problems_warned", set())
+        if warn and index not in warned:
+            warned.add(index)
+            self._log_warn(f"Process monitor: {problem}")
+
+
+    def reconfigure(
+        self,
+        process_management_configuration: ProcessManagementConfiguration
+    ) -> None:
+        """Use a freshly loaded configuration for the next start.
+
+        Only allowed while the process is stopped: a running process belongs to
+        the configuration it was started with (its stop timeout and monitor).
+        The monitor subscriptions are rebuilt only when the monitor changed.
+        """
+        if self._is_started:
+            raise RuntimeError("Cannot reconfigure a managed process while it is started.")
+
+        previous_monitor = self.process_management_configuration.process_monitor_command
+        self.process_management_configuration = process_management_configuration
+        if process_management_configuration.process_monitor_command == previous_monitor:
+            return
+
+        for subscription in self._monitor_topic_subscribers:
+            self._parent_node.destroy_subscription(subscription)
+        self._monitor_topic_configs = []
+        self._last_monitor_message_ok_times = []
+        self._last_monitor_message_ok_time_locks = []
+        self._monitor_problems = []
+        self._monitor_topic_subscribers = []
+        self._topic_monitor_cnt = 0
+        self._init_process_monitoring()
+
+    def _reset_monitor_health(self) -> None:
+        problems = getattr(self, "_monitor_problems", None)
+        for index, lock in enumerate(self._last_monitor_message_ok_time_locks):
+            with lock:
+                self._last_monitor_message_ok_times[index] = None
+                if problems is not None and index < len(problems):
+                    problems[index] = None
+        self._monitor_problems_warned = set()
 
     def configure(
         self
@@ -194,12 +276,22 @@ class ManagedProcess:
                 f"cwd='{self.process_management_configuration.working_directory}', "
                 f"monitor='{self._monitor_description()}'"
             )
+            # Liveness evidence belongs to one process generation. A timestamp
+            # from the previous generation would make startup look healthy
+            # at once and then expire a few seconds later, declaring the new
+            # process dead before it had a chance to publish.
+            self._reset_monitor_health()
+            self._last_exit = None
+            self._started_at = self._now()
             self._process = subprocess.Popen(
                 self.process_management_configuration.command,
                 cwd=self.process_management_configuration.working_directory,
                 shell=True,
                 start_new_session=True,
                 executable='/bin/bash',
+                # Its own session survives this wrapper; the marker names the
+                # wrapper so the system manager ends what a dead one left.
+                env={**os.environ, WRAPPER_PID_ENV: str(os.getpid())},
             )
 
             self._is_started = True
@@ -222,7 +314,7 @@ class ManagedProcess:
                     if self._process.poll() is not None:
                         self._log_error(
                             "Managed process exited before startup monitor became healthy: "
-                            f"returncode={self._process.returncode}"
+                            f"{self.exit_text(self._process.returncode)}"
                         )
                         stop_success = self.stop()
                         if not stop_success:
@@ -261,9 +353,13 @@ class ManagedProcess:
                 if not success:
                     timeout = self.process_management_configuration.process_start_timeout
                     timeout_s = "unbounded" if timeout is None else f"{timeout.total_seconds()}s"
+                    try:
+                        reason = self.health()[1]
+                    except Exception as exc:  # the log line must not fail the start
+                        reason = f"health unavailable: {exc}"
                     self._log_error(
                         "Managed process startup monitor did not become healthy before timeout: "
-                        f"timeout={timeout_s}, monitor='{self._monitor_description()}'"
+                        f"timeout={timeout_s}, monitor='{self._monitor_description()}', reason: {reason}"
                     )
                     stop_success = self.stop()
                     if not stop_success:
@@ -319,49 +415,78 @@ class ManagedProcess:
         self._is_started = False
         return True
     
-    def is_running(
+    @staticmethod
+    def exit_text(returncode: int) -> str:
+        """``exited with rc 1`` or ``killed by SIGKILL`` (a negative return code)."""
+        if returncode is not None and returncode < 0:
+            try:
+                name = signal.Signals(-returncode).name
+            except ValueError:
+                name = f"signal {-returncode}"
+            return f"killed by {name}"
+        return f"exited with rc {returncode}"
+
+    def pid(self) -> int | None:
+        process = self._process
+        return None if process is None else process.pid
+
+    def health(
         self
-    ) -> bool:
-        if self._process is None:
-            return False
-        
-        if self._process.poll() is not None:
-            return False
-        
+    ) -> tuple[bool, str]:
+        """``(ok, reason)``: whether the process runs and its monitors have
+        fresh evidence, and why not.
+
+        The reasons tell an exit (``exited with rc 1``, ``killed by
+        SIGKILL``) from a stall (``topic /x silent 3.4 s (limit 2 s), pid
+        123 alive``) and name a ``check_field`` that fails.
+        """
+        process = self._process
+        if process is None:
+            return False, self._last_exit or "not started"
+
+        returncode = process.poll()
+        if returncode is not None:
+            self._last_exit = self.exit_text(returncode)
+            return False, self._last_exit
+
         if self.process_management_configuration.process_monitor_command is not None:
             process_monitor_cnt = 0
-            
+            now = self._now()
+
             for process_monitor_command_dict in self.process_management_configuration.process_monitor_command:
                 command_type = process_monitor_command_dict["type"]
-                
+
                 if command_type == "command":
                     raise NotImplementedError("Command process monitoring not implemented.")
-                    # command = process_monitor_command_dict["command"]
-                    
-                    # monitor_process = subprocess.Popen(
-                    #     command,
-                    #     cwd=self.process_management_configuration.working_directory,
-                    #     shell=True,
-                    #     start_new_session=True,
-                    #     executable='/bin/bash'
-                    # )
-                    # monitor_process.wait()
 
-                    # if monitor_process.returncode != 0:
-                    #     return False
-                
                 elif command_type == "topic":
                     with self._last_monitor_message_ok_time_locks[process_monitor_cnt]:
-                       last_monitor_message_ok_time = self._last_monitor_message_ok_times[process_monitor_cnt]
-
-                    if last_monitor_message_ok_time is None:
-                        return False
+                        last_monitor_message_ok_time = self._last_monitor_message_ok_times[process_monitor_cnt]
+                        problems = getattr(self, "_monitor_problems", None) or []
+                        problem = problems[process_monitor_cnt] if process_monitor_cnt < len(problems) else None
 
                     monitor_config = self._monitor_topic_configs[process_monitor_cnt]
                     timeout_sec = monitor_config["timeout_sec"]
+                    topic = monitor_config.get("topic", process_monitor_command_dict.get("topic", "?"))
 
-                    if (self._parent_node.get_clock().now() - last_monitor_message_ok_time).nanoseconds / 1e9 > timeout_sec:
-                        return False
+                    if last_monitor_message_ok_time is None:
+                        started_at = getattr(self, "_started_at", None)
+                        silent = (
+                            "" if started_at is None or now is None
+                            else f" {(now - started_at).nanoseconds / 1e9:.1f} s"
+                        )
+                        reason = (f"no valid message on topic {topic} since the start{silent} "
+                                  f"(limit {timeout_sec:g} s), pid {process.pid} alive")
+                        if problem:
+                            reason += f"; {problem}"
+                        return False, reason
+
+                    silent_sec = (now - last_monitor_message_ok_time).nanoseconds / 1e9
+                    if silent_sec > timeout_sec:
+                        reason = f"topic {topic} silent {silent_sec:.1f} s (limit {timeout_sec:g} s), pid {process.pid} alive"
+                        if problem:
+                            reason += f"; {problem}"
+                        return False, reason
 
                     process_monitor_cnt += 1
                     
@@ -370,7 +495,14 @@ class ManagedProcess:
                 else:
                     raise NotImplementedError(f"Unsupported process monitor command type: {command_type}")
 
-        return self._is_started
+        if not self._is_started:
+            return False, "not started"
+        return True, f"running (pid {process.pid})"
+
+    def is_running(
+        self
+    ) -> bool:
+        return self.health()[0]
     
     @property
     def is_started(self) -> bool:

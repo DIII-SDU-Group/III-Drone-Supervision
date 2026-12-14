@@ -1,2 +1,4 @@
-*/__pycache__
+# Python bytecode at any depth
+__pycache__/
+*.py[cod]
 *.swp
