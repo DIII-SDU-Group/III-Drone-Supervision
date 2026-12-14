@@ -769,3 +769,31 @@ def test_the_agents_entity_lines_are_left_out_and_its_session_lines_and_warnings
         assert kept in log_text, kept
     for omitted in ("topic created", "datawriter created", "participant created", "datareader deleted"):
         assert omitted not in log_text, omitted
+
+
+def test_an_exit_during_the_daemons_stop_is_its_stop_and_never_restarted(tmp_path, monkeypatch):
+    """SIGTERM (docs/supervision-and-process-management.md): the daemon stops its children itself."""
+    events = []
+    spec = SystemServiceSpec(
+        service_id="micro_ros_agent",
+        command_factory=lambda profile: "sleep 0.3",
+        restart_delay_sec=0.05,
+        restart_backoff_max_sec=0.1,
+        scope="boot",
+    )
+    monkeypatch.setattr(service_manager.rclpy, "ok", lambda: True)
+    service = ServiceProcess(spec, "real", None, tmp_path, on_event=lambda name, fields: events.append((name, fields)))
+    try:
+        assert service.start()["success"] is True
+        service.begin_daemon_stop()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not any(name == "node_stopped" for name, _ in events):
+            time.sleep(0.02)
+        time.sleep(0.3)
+        assert [(name, fields["reason"]) for name, fields in events if name == "node_stopped"] == [
+            ("node_stopped", "daemon stop (return code 0)")]
+        assert not any(name in ("node_started", "node_recovered") for name, _ in events)
+        assert service.restart_state()["restarts"] == 0
+        assert "exited unexpectedly" not in (tmp_path / "output.log").read_text()
+    finally:
+        service.stop()

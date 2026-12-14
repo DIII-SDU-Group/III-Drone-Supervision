@@ -712,8 +712,31 @@ class SystemManager:
         self._write_entity_log(entity_id, f"[system_manager] {level.upper()}: {text}\n")
         self._flight_event(name, **fields)
 
+    @property
+    def daemon_stopping(self) -> bool:
+        """The system daemon is stopping (SIGTERM, ``begin_daemon_stop``)."""
+        return bool(getattr(self, "_daemon_stopping", False))
+
+    def begin_daemon_stop(self) -> None:
+        """The daemon got SIGTERM: from now on an exit is its own stop.
+
+        Called first, before anything is stopped: no unexpected-exit handling,
+        no automatic recovery or restart (entities and boot-level services);
+        exits are ``node_stopped`` with reason ``daemon stop``.
+        """
+        self._daemon_stopping = True
+        for service in list((getattr(self, "_service_runtimes", None) or {}).values()):
+            begin = getattr(service, "begin_daemon_stop", None)
+            if callable(begin):
+                try:
+                    begin()
+                except Exception as exc:  # pragma: no cover - defensive runtime path
+                    LOGGER.warning("marking a service for the daemon stop failed: %s", exc)
+
     def _fault(self, entity_id: str, reason: str, specificity: int, *, due_now: bool = False) -> None:
         """An entity wanted active went down on its own."""
+        if self.daemon_stopping:
+            return
         event = self.recovery.fault(
             entity_id, reason, specificity=specificity, policy=self._restart_policy(entity_id), due_now=due_now
         )
@@ -740,7 +763,7 @@ class SystemManager:
 
     def recovery_due(self) -> list[str]:
         """Entities whose next recovery attempt is due (the daemon runs them when idle)."""
-        if not getattr(self, "_booted", False) or getattr(self, "_supervisor", None) is None:
+        if not getattr(self, "_booted", False) or getattr(self, "_supervisor", None) is None or self.daemon_stopping:
             return []
         return self.recovery.due()
 
@@ -1068,6 +1091,12 @@ class SystemManager:
             self._sweep_processes_left_by_wrapper(entity_id, event.pid)
             # Within an operation that brings it up, the node failed.
             self._progress.entity_exited(entity_id, f"its process exited (return code {event.returncode})")
+            if booted and self.daemon_stopping:
+                # Exited during the daemon's stop: its stop, not a crash (no recovery).
+                self._flight_event(
+                    "node_stopped", node=entity_id, reason=f"daemon stop (return code {event.returncode})"
+                )
+                return None
             if booted:
                 self._flight_event(
                     "node_stopped", node=entity_id, reason=f"process exited (return code {event.returncode})"

@@ -21,6 +21,14 @@ skipped with its reason (``skipped``) and the rest is downloaded::
     {"ok": false, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"}
     {"ok": false, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING", "error": "III's arming authority has not reported ..."}
 
+``{"command": "flight_data_cut", "note": "battery swap"}`` cuts the open
+flight at once (``iii flight-data cut``, the GUI's "Cut flight"): closed
+cleanly, the next one opened; refused while PX4 reports the aircraft armed
+or in the air, or a mission or custom operation is active::
+
+    {"ok": true, "result": {"closed": <id>, "opened": <id>}}
+    {"ok": false, "code": "FLIGHT_CUT_REFUSED", "error": "the aircraft is armed: disarm first"}
+
 While a PX4 log downloads, ``restart``, ``shutdown``, ``kill_session``,
 ``service_stop`` and ``service_restart`` are refused (they could stop the
 arming authority or the DDS agent)::
@@ -325,6 +333,23 @@ def _px4_download(flight_data, request: dict) -> dict:
     return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
 
 
+def _flight_cut(flight_data, request: dict) -> dict:
+    """``flight_data_cut``: an operator's cut, answered once the closed flight is complete."""
+    if flight_data is None:
+        return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "flight data is not running in this daemon"}
+    note = request.get("note")
+    if note is not None and not isinstance(note, str):
+        return {"ok": False, "error": "note must be text"}
+    try:
+        reply = flight_data.request_cut(note=note, requested_by=request.get("requester"),
+                                        operation_id=request.get("operation_id"))
+    except Exception as exc:  # never fail the daemon
+        return {"ok": False, "error": f"the flight cut failed: {exc}"}
+    if not reply.get("ok"):
+        return {key: value for key, value in reply.items() if key in ("ok", "code", "error")}
+    return {"ok": True, "result": {key: value for key, value in reply.items() if key != "ok"}}
+
+
 def _gate(flight_data, command: str) -> dict | None:
     """The refusal of a command while a PX4 log downloads."""
     if flight_data is None:
@@ -623,6 +648,8 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
             response = _kill_session(self.server.flight_data)  # type: ignore[attr-defined]
         elif command == "flight_data_px4_download":
             response = _px4_download(self.server.flight_data, request)  # type: ignore[attr-defined]
+        elif command == "flight_data_cut":
+            response = _flight_cut(self.server.flight_data, request)  # type: ignore[attr-defined]
         elif command == "px4_reboot":
             if runtime is None:
                 response = _px4_reboot(self.server.manager, self.server.flight_data, request)  # type: ignore[attr-defined]
@@ -671,6 +698,7 @@ class _DaemonHandler(socketserver.StreamRequestHandler):
 IMMEDIATE_STATE_CHANGING = {
     "px4_reboot": lambda request: not request.get("check"),
     "flight_data_px4_download": lambda request: not request.get("list"),
+    "flight_data_cut": lambda request: True,
     "autoboot": lambda request: request.get("enabled") is not None,
     "kill_session": lambda request: True,
     "viz_start": lambda request: True,
@@ -1247,6 +1275,8 @@ async def _run_request(
         return {"ok": True, "result": {"allowed": True}}
     if command == "flight_data_px4_download":
         return _px4_download(flight_data, request)
+    if command == "flight_data_cut":
+        return _flight_cut(flight_data, request)
     if command == "px4_reboot":
         return _px4_reboot(manager, flight_data, request)
     if command == "px4_reboot_status":
@@ -1374,6 +1404,7 @@ def serve(socket_path: Path) -> None:
                 LOGGER.info("received signal %s; stopping (no client announced this stop: systemd, "
                             "a direct systemctl or a kill)", signal.Signals(signum).name)
             stop_logs.stopping = True
+            begin_daemon_stop(manager, flight_data, signal.Signals(signum).name, announced)
             runtime.stop()
 
         previous_handlers = {
@@ -1392,18 +1423,51 @@ def serve(socket_path: Path) -> None:
             server_thread.join(timeout=1.0)
             if viz is not None:
                 viz.close()
-            if flight_data is not None:
-                # Its ROS node goes before rclpy shuts down with the manager.
-                flight_data.stop_inputs()
-            if arming_holds is not None:
-                arming_holds.stop()
-            manager.close()
-            if flight_data is not None:
-                # The open flight ends with the daemon (a crash leaves it to
-                # the next start, which closes it as cut off).
-                flight_data.close("daemon_stop")
+            finish_daemon_stop(manager, flight_data, arming_holds)
             if socket_path.exists():
                 socket_path.unlink()
+
+
+def begin_daemon_stop(manager, flight_data, signal_name: str = "SIGTERM", announced: dict | None = None) -> None:
+    """SIGTERM (or SIGINT): the daemon stops (docs/supervision-and-process-management.md section 8).
+
+    First of all, before anything is stopped: the daemon is "stopping", so an
+    exit from now on is its own stop (``node_stopped``, reason ``daemon
+    stop``), never an unexpected exit: no automatic recovery or restart, no
+    new bag. systemd (``KillMode=mixed``) signals only the daemon; it stops
+    its children itself (``finish_daemon_stop``).
+    """
+    for what, target in (("the system manager", manager), ("flight data", flight_data)):
+        begin = getattr(target, "begin_daemon_stop", None) if target is not None else None
+        if not callable(begin):
+            continue
+        try:
+            if target is flight_data:
+                begin(signal_name, announced)
+            else:
+                begin()
+        except Exception:  # never keep the daemon from stopping
+            LOGGER.exception("marking %s as stopping failed", what)
+
+
+def finish_daemon_stop(manager, flight_data, arming_holds=None) -> None:
+    """The stop, in order, within systemd's 20 s stop timeout: close the open
+    flight (the recorder stops cleanly, its bag finalized), then stop the
+    managed nodes and the boot-level entities (the manager), last rclpy."""
+    if flight_data is not None:
+        try:
+            # The open flight ends with the daemon (a crash leaves it to the
+            # next start, which closes it as cut off). Its ROS node goes
+            # before rclpy shuts down with the manager.
+            flight_data.close("daemon_stop")
+        except Exception:  # never keep the daemon from stopping
+            LOGGER.exception("closing the flight at the daemon stop failed")
+    if arming_holds is not None:
+        try:
+            arming_holds.stop()
+        except Exception:  # never keep the daemon from stopping
+            LOGGER.exception("stopping the arming hold client failed")
+    manager.close()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

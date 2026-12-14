@@ -10,9 +10,9 @@ system daemon:
 - the cut decision (``CutPolicy``), fed about 5 times a second from the PX4
   link's telemetry and the ROS inputs (``RosInputs``);
 - at a cut: the journal copied into the closing flight, the old flight closed,
-  the next one opened (``previous``/``next`` linked), the recording handed
-  over (``BagRecorder.handover``: the new bag starts before the old one
-  stops), the node logs switched (``FlightLogRouter.switch``) and PX4's logs
+  the next one opened (``previous``/``next`` linked), the boot's recording
+  split (``BagRecorder.split``: the recorder's split service closes the bag
+  file, which moves into the closing flight; one recorder per boot), the node logs switched (``FlightLogRouter.switch``) and PX4's logs
   listed (``Px4LogDownloader.request_listing``): the flight that ended notes
   its PX4 log(s) as ``on_px4``. III keeps running;
 - the PX4 link (``Px4Link``), clock (``Px4ClockKeeper``) and PX4 logs
@@ -90,7 +90,7 @@ from .node_logs import FlightLogRouter
 from . import definitions as bag_definitions
 from . import missions as mission_content
 from .parameters import ParameterRecorder
-from .resources import ResourceMonitor
+from .resources import RESOURCES_FILE, ResourceMonitor, _iso as resource_time
 from . import runtime_record
 from .ros_inputs import nav_state_name
 from .runtime_events import COPY_PERIOD_S as EVENTS_COPY_PERIOD_S, RuntimeEventCopier
@@ -104,8 +104,12 @@ from .recorder import (
     bags_needing_reindex,
     bags_size,
     load_manifest_or_fallback,
+    recover_live_recordings,
     reindex_bag,
+    repair_mcap,
+    storage_files_in_order,
 )
+from .gps_time import GpsTimeFeeder
 from ..log_retention import DEFAULT_ENTITY_LOG_MAX_BYTES, configured_max_bytes
 from ..log_setup import get_logger
 
@@ -131,7 +135,7 @@ RECORDING_GATE_PERIOD_S = 1.0
 # A flight open this long is split while idle (disarmed, not in the air, no
 # mission or custom operation, for IDLE_QUIET_S): III left booted for days
 # must not grow one record without bound (an 86 GB idle SIM flight filled a
-# workstation's disk). The bags overlap at the split as at every cut, so
+# workstation's disk). The recording is split there as at every cut, so
 # nothing is lost; never while armed or held. III_FLIGHT_DATA_IDLE_SPLIT_S
 # overrides it (0: never).
 IDLE_SPLIT_S = 1800.0
@@ -155,6 +159,16 @@ QUIET_EVENTS = frozenset({
 # open flight.
 OPEN_FLIGHT_PX4_EVENTS = frozenset({"px4_log_listing", "px4_sd_card"})
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+# An operator's cut (``iii flight-data cut``, the GUI's "Cut flight"):
+# the end reason of the closed flight and the start reason of the next.
+OPERATOR_CUT = "operator_cut"
+# The cut's reply waits this long for the closed flight's bag metadata.
+OPERATOR_CUT_REINDEX_S = 30.0
+# The profiles whose chrony takes PX4's GPS time (gps_time).
+GPS_TIME_PROFILES = ("real", "opti_track")
+# At the daemon's stop the closed flight's bag is reindexed within this long
+# (systemd's stop timeout is 20 s); else the next daemon start does it.
+STOP_REINDEX_S = 6.0
 # <profile>/current: a link to the open flight, for followers across cuts.
 CURRENT_LINK = "current"
 RECORDER_POLL_S = 1.0
@@ -224,6 +238,8 @@ def last_timeline_time(flight_dir: Path) -> datetime | None:
             if event.get("event") == "flight_closed" and event.get("reason") == CUT_OFF_REASON:
                 continue
             if event.get("event") == "error" and "cut off" in str(event.get("detail", "")):
+                continue
+            if event.get("event") in ("flight_ended_by_power_off", "recording_recovered", "rosbag_repaired"):
                 continue
             moment = layout.parse_iso8601(event.get("t"))
             if moment is not None:
@@ -329,7 +345,15 @@ class FlightDataController:
         self._resources = resource_monitor if resource_monitor is not None else ResourceMonitor(
             self._resource_roots, disk_path=lambda: self.root
         )
-        self._runtime_events = runtime_events if runtime_events is not None else RuntimeEventCopier()
+        self._runtime_events = runtime_events if runtime_events is not None else RuntimeEventCopier(
+            boot_id=lambda: self._boot_id())
+        # PX4's GPS time into chrony while the GPS has a 3D fix (gps_time).
+        self.gps_time = GpsTimeFeeder(enabled=lambda: (self._profile or "") in GPS_TIME_PROFILES)
+        # SIGTERM: the daemon stops (begin_daemon_stop); no cut, no new bag.
+        self._stopping = False
+        # Bag folders being reindexed (one reindex per folder; others wait for it).
+        self._reindex_lock = threading.Lock()
+        self._reindexing: dict[Path, threading.Event] = {}
         self._next_events = 0.0
         self._mission_catalogs = mission_catalogs
         # How the processes ran (runtime_record): the daemon's setup drift,
@@ -537,6 +561,11 @@ class FlightDataController:
             if record is None:
                 continue
             self._guard(f"writing {event.name} into {record.id}", record.event, event.name, at=self._now(), **event.fields)
+            if event.name == "recording_stopped" and event.fields.get("files"):
+                # The flight's bag segment(s) of the boot's recording, and its own metadata.yaml.
+                self._guard("noting the bag segment", self._note_segment, record, event.bag_dir.name, event.fields)
+                if not self._closed:
+                    self._spawn(self._reindex_job, event.bag_dir)
             if event.name == "recording_stopped":
                 # The bag is finalized: its final size, its types' definitions.
                 self._guard("noting the rosbag", self._note_rosbag, record)
@@ -779,6 +808,7 @@ class FlightDataController:
         return RosInputs(
             on_active_set=self.parameters.on_active_set,
             on_parameter_update=self.parameters.on_update,
+            on_gps=self.gps_time.on_gps,
         )
 
     def stop_inputs(self) -> None:
@@ -787,17 +817,36 @@ class FlightDataController:
         if inputs is not None:
             self._guard("stopping the ROS inputs", inputs.stop)
 
+    def begin_daemon_stop(self, signal_name: str = "SIGTERM", announced: Mapping[str, Any] | None = None) -> None:
+        """SIGTERM: the daemon stops. No cut, no new bag, no recorder restart from now on;
+        the open flight notes it (``daemon_stopping``) and ``close`` ends it."""
+        self._stopping = True
+        self._stop.set()
+        recorder = self._recorder
+        if recorder is not None and hasattr(recorder, "hold"):
+            self._guard("holding the recording", recorder.hold)
+        fields: dict[str, Any] = {"signal": signal_name}
+        if announced:
+            fields.update({key: announced.get(key) for key in ("operation", "operation_id", "requested_by")
+                           if announced.get(key)})
+        self.event("daemon_stopping", **fields)
+
     def close(self, reason: str = "daemon_stop") -> None:
         """Daemon stop: close the open flight and stop every thread."""
         if self._closed:
             return
         self._closed = True
+        self._stopping = True
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=5.0)
         self._threads = []
         with self._lock:
+            closing = self._record
             self._close_flight(reason)
+        if closing is not None:
+            # Its bag's metadata now, within the stop timeout; else the next start.
+            self._reindex_now(closing, STOP_REINDEX_S)
         self.stop_inputs()
         for component, what in ((self._downloader, "PX4 log downloads"), (self._keeper, "PX4 clock")):
             if component is not None:
@@ -807,11 +856,58 @@ class FlightDataController:
         self._guard("stopping the resource monitor", self._resources.stop)
         self._guard("closing the node logs", self.router.close)
 
+    def _reindex_now(self, record: FlightRecord, timeout_s: float) -> None:
+        """Reindex the flight's bags without metadata, waiting at most ``timeout_s``."""
+        bags = self._guard("finding the bags to reindex", bags_needing_reindex, record.path) or []
+        if not bags:
+            return
+        worker = threading.Thread(target=lambda: [self._reindex_job(bag) for bag in bags], daemon=True)
+        worker.start()
+        worker.join(timeout_s)
+        if worker.is_alive():
+            LOGGER.info(f"flight {record.id}: its bag metadata is still being written; the next daemon start "
+                        "completes it if this one stops first")
+
+    def _recover_live(self, profile_root: Path) -> None:
+        """What the previous boot's (or crashed daemon's) recording left: into its flight, repaired."""
+        def newest_cut_off() -> Path | None:
+            flights = layout.list_flights(profile_root)
+            return flights[-1].path if flights else None
+
+        for item in recover_live_recordings(profile_root, fallback=newest_cut_off) or []:
+            record = self._record_by_path(item["flight_dir"])
+            if record is None:
+                continue
+            at = self._guard("reading the last event", last_timeline_time, record.path) or self._now()
+            self._guard("noting the recovered recording", record.event, "recording_recovered", at=at,
+                        bag=Path(item["bag_dir"]).name, recording=item["recording"], files=item["files"])
+            for repaired in item["repaired"]:
+                self._guard("noting the repaired bag file", record.event, "rosbag_repaired", at=at,
+                            bag=Path(item["bag_dir"]).name, **repaired)
+            if item["repaired"]:
+                self._guard("marking the repair", record.update, cut_off_repaired=True)
+
+    def _repair_footerless(self, flight_dir: Path) -> None:
+        """A bag without metadata whose last MCAP file has no footer (power loss): repaired first."""
+        for bag in bags_needing_reindex(flight_dir):
+            for entry in storage_files_in_order(bag):
+                result = repair_mcap(entry) if entry.suffix == ".mcap" else None
+                if result is None:
+                    continue
+                record = self._record_by_path(flight_dir)
+                if record is not None:
+                    at = last_timeline_time(record.path) or self._now()
+                    self._guard("noting the repaired bag file", record.event, "rosbag_repaired", at=at,
+                                bag=bag.name, file=entry.name, **result)
+                    self._guard("marking the repair", record.update, cut_off_repaired=True)
+
     def _recover(self) -> None:
-        """Close flights left open (crash, power loss), reindex bags without
-        metadata (left open, or the metadata lost to a power loss right after
-        a cut), and reopen a flight when the previous daemon had the system
-        booted."""
+        """Close flights left open (crash, power loss), move a recording's live
+        files into their flight, repair footerless bag files and reindex bags
+        without metadata (left open, or the metadata lost to a power loss right
+        after a cut), copy the rest of the previous boot's Runtime API events
+        into its cut-off flight, and reopen a flight when the previous daemon
+        had the system booted."""
         now = self._now()
         booted_before: str | None = None
         previous_id: str | None = None
@@ -827,8 +923,18 @@ class FlightDataController:
         except OSError:
             profiles = []
         for profile_root in profiles:
-            closed_now = set(close_stale_open_flights(profile_root, now))
+            # Closed at its last recorded event (never this boot's stale clock).
+            closed_now = set(close_stale_open_flights(profile_root, now, at_last_event=True))
+            self._guard(f"recovering the live recording of {profile_root.name}", self._recover_live, profile_root)
             for span in layout.list_flights(profile_root):
+                if span.id in closed_now:
+                    record = self._record_by_path(span.path)
+                    copy_rest = getattr(self._runtime_events, "copy_rest_of_boot", None)
+                    if record is not None and copy_rest is not None:
+                        # The rest of that boot's operator commands (docs/flight-data.md "Operator commands").
+                        self._guard(f"copying the rest of the Runtime API's events into {span.id}",
+                                    copy_rest, record, record.data.get("boot_id"))
+                self._guard(f"repairing the bags of {span.id}", self._repair_footerless, span.path)
                 self._guard(f"summarizing the bags of {span.id}", self._resummarize, span.path)
                 reindex = bags_needing_reindex(span.path)
                 for bag in reindex:
@@ -860,11 +966,27 @@ class FlightDataController:
                         f"copied for {copied} unit(s)")
 
     def _reindex_job(self, bag: Path) -> None:
-        if not self._guard(f"reindexing {bag}", self._reindex, bag):
-            self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
+        bag = Path(bag)
+        with self._reindex_lock:
+            running = self._reindexing.get(bag)
+            owner = running is None
+            if owner:
+                running = self._reindexing[bag] = threading.Event()
+        if not owner:
+            running.wait()  # the same folder's reindex in progress: its result stands
             return
-        self._guard(f"summarizing the bags of {bag.parent.name}", self._resummarize, bag.parent)
-        self._jobs.put(lambda path=bag.parent: self._definitions_job(path))
+        try:
+            if bag not in bags_needing_reindex(bag.parent):
+                return
+            if not self._guard(f"reindexing {bag}", self._reindex, bag):
+                self._error(f"bag {bag} has no usable metadata.yaml and could not be reindexed")
+                return
+            self._guard(f"summarizing the bags of {bag.parent.name}", self._resummarize, bag.parent)
+            self._jobs.put(lambda path=bag.parent: self._definitions_job(path))
+        finally:
+            with self._reindex_lock:
+                self._reindexing.pop(bag, None)
+            running.set()
 
     def _definitions_job(self, path: Path) -> None:
         record = self._record_by_path(path)
@@ -970,6 +1092,12 @@ class FlightDataController:
             self._error(error)
         self._recorder = self._recorder_factory(manifest)
         self._recorder_profile = profile
+        if hasattr(self._recorder, "reindex_on_finish"):
+            self._recorder.reindex_on_finish = False  # the flight's reindex job does it (_reindex_job)
+        inputs = self._ros_inputs
+        if hasattr(self._recorder, "set_split_call") and inputs is not None and hasattr(inputs, "call_split"):
+            # A cut splits the boot's recording through its split service.
+            self._recorder.set_split_call(inputs.call_split)
         required = dict(getattr(manifest, "required_topics", ()) or ())
         inputs = self._ros_inputs
         if required and inputs is not None and hasattr(inputs, "watch_topics"):
@@ -989,6 +1117,15 @@ class FlightDataController:
             self._write_recorder_events(recorder.start(record.rosbag_dir, self._output_log(record)))
         except Exception as exc:
             self._error(f"cannot start recording flight {record.id}: {exc}")
+
+    def _note_segment(self, record: FlightRecord, bag: str, fields: Mapping[str, Any]) -> None:
+        """flight.yaml ``rosbag.segments``: which files of which recording this flight holds."""
+        segments = list((record.data.get("rosbag") or {}).get("segments") or [])
+        segment = {"bag": bag, "recording": fields.get("recording"), "files": list(fields.get("files") or [])}
+        if fields.get("split"):
+            segment["split"] = True
+        segments.append(segment)
+        record.set_rosbag(segments=segments)
 
     def _note_rosbag(self, record: FlightRecord) -> None:
         """Every bag folder of the flight (a recorder restart adds ``rosbag_2``, ...)."""
@@ -1023,12 +1160,12 @@ class FlightDataController:
         self._guard("removing the current link", self._point_current, None)
         LOGGER.info(f"flight {record.id} closed ({reason})")
 
-    def _cut(self, now: datetime, fields: dict, *, reason: str = "cut") -> None:
+    def _cut(self, now: datetime, fields: dict, *, reason: str = "cut", closing: Mapping[str, Any] | None = None) -> None:
         old = self._record
-        if old is None:
+        if old is None or self._stopping:
             return
         self._guard("noting the rosbag", self._note_rosbag, old)
-        self._guard("closing the flight", old.close, reason, now)
+        self._guard("closing the flight", old.close, reason, now, **dict(closing or {}))
         self._last_closed = old
         self._jobs.put(lambda: self._journal.copy_into(old.logs_dir, old.started_at or now))
         self._guard("copying the Runtime API's events", self._runtime_events.copy_into, old)
@@ -1057,9 +1194,10 @@ class FlightDataController:
                     self._write_recorder_events(recorder.stop())
                     self._error(f"not recording flight {new.id}: {self._recording_blocked}")
                 else:
-                    self._write_recorder_events(recorder.handover(new.rosbag_dir, self._output_log(new), wait=False))
+                    # One recorder per boot: its split service closes the bag file into the old flight.
+                    self._write_recorder_events(recorder.split(new.rosbag_dir, self._output_log(new)))
             except Exception as exc:
-                self._error(f"cannot hand the recording over to flight {new.id}: {exc}")
+                self._error(f"cannot split the recording into flight {new.id}: {exc}")
             self._guard("switching the node logs", self.router.switch, new.logs_dir)
             self._guard("pointing current at the flight", self._point_current, new)
             self._flight_opened(new, reason)
@@ -1078,6 +1216,54 @@ class FlightDataController:
         if downloader is not None:
             # Only a listing: the flight notes its PX4 log(s) as on PX4.
             self._guard("listing PX4's logs", downloader.request_listing, f"flight {old.id} ended")
+
+    def request_cut(self, *, note: str | None = None, requested_by: Any = None,
+                    operation_id: str | None = None) -> dict:
+        """An operator's cut (``iii flight-data cut``, the GUI's "Cut flight", docs/flight-data.md "Flights").
+
+        Closes the open flight cleanly (the bag split and its metadata written,
+        PX4's logs listed, the journal and the Runtime API's events copied)
+        and opens the next, as before switching the aircraft off or swapping
+        its battery. Refused while PX4 reports the aircraft armed or in the
+        air, or a mission or custom operation is active.
+        """
+        if self._stopping or self._closed:
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the system daemon is stopping"}
+        telemetry = self._guard("reading the PX4 link", self._telemetry)
+        connected = bool(getattr(telemetry, "connected", False))
+        armed = getattr(telemetry, "armed", None) if connected else None
+        in_air = getattr(telemetry, "in_air", None) if connected else None
+        if armed is True:
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the aircraft is armed: disarm first"}
+        if in_air is True:
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "PX4 reports the aircraft in the air"}
+        inputs = self._ros_inputs
+        snapshot = self._guard("reading the ROS inputs", inputs.snapshot) if inputs is not None else None
+        if getattr(snapshot, "mission_active", False):
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED",
+                    "error": f"mission {getattr(snapshot, 'mission_id', '') or ''} is active".replace("  ", " ")}
+        if getattr(snapshot, "custom_operation_active", False):
+            return {"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "a custom operation is active"}
+        now = self._now()
+        with self._lock:
+            old = self._record
+            if old is None:
+                return {"ok": False, "code": "FLIGHT_CUT_NO_FLIGHT", "error": "no flight is open (III is not booted)"}
+            closing = {"requested_by": requested_by, "operation_id": operation_id,
+                       "note": (str(note).strip()[:500] or None) if note else None}
+            self._cut(now, {"reason": "operator"}, reason=OPERATOR_CUT, closing=closing)
+            new = self._record
+        # The closed flight complete before the answer: a pull right after finds it finished.
+        self._reindex_now(old, OPERATOR_CUT_REINDEX_S)
+        self._guard("copying the journal", self._journal.copy_into, old.logs_dir, old.started_at or now)
+        self._guard("noting the rosbag", self._note_rosbag, old)
+        reply: dict[str, Any] = {"ok": True, "closed": old.id, "opened": new.id if new is not None else None,
+                                 "bags_needing_reindex": [bag.name for bag in bags_needing_reindex(old.path)]}
+        if not connected:
+            reply["note"] = "PX4's link is down: its arming state is unknown"
+        LOGGER.info(f"operator cut{(' (' + str(note).strip() + ')') if note else ''}: flight {old.id} closed"
+                    + (f", flight {new.id} opened" if new is not None else ""))
+        return reply
 
     # -- PX4 -------------------------------------------------------------------------------
 
@@ -1386,11 +1572,18 @@ class FlightDataController:
         """The clock stepped since each flight's reference: correct the flights.
 
         A time is moved when it is closer to the old clock than to the new one,
-        so events written after the step keep their time. A flight whose start
-        moves to another second is renamed to its true id; the recording is
-        restarted around the renames (``ros2 bag record`` writes by path).
+        so events written after the step keep their time; the same for each
+        flight's ``resources.jsonl``. A flight whose start moves to another
+        second is renamed to its true id. The boot's recording keeps running:
+        it records into its live folder, so a rename only retargets it, and a
+        split at the step puts the bag recorded before it (its message stamps
+        on the stale clock) into a bag folder of its own, noted in
+        ``rosbag.clock_offsets`` (seconds to add to its stamps), or dropped
+        when nothing ran yet (``_drop_presync_bags``). Every bag of a closed
+        flight re-dated here was recorded before the step: noted the same way.
         """
         new_now = self._now()
+        open_record = self._record
         for record, step in steps:
             delta = timedelta(seconds=step)
             old_now = new_now - delta
@@ -1399,67 +1592,132 @@ class FlightDataController:
                 return moment + delta if abs(moment - old_now) < abs(moment - new_now) else moment
 
             record.shift_times(shift)
+            self._guard(f"re-dating the resources of {record.id}", self._shift_resources, record, shift,
+                        record is open_record)
             reference = dict(record.data.get(CLOCK_REFERENCE) or {})
             reference["offset"] = round(offset, 3)
             record.update(
                 clock_corrected_seconds=round(float(record.data.get("clock_corrected_seconds") or 0.0) + step, 3),
                 **{CLOCK_REFERENCE: reference},
             )
+            if record is not open_record:
+                for bag in bag_directories(record.path):
+                    self._guard("noting the bag's clock offset", self._note_clock_offset, record, bag.name, step)
             LOGGER.info(f"the clock stepped by {step:+.1f} s; corrected {record.id}")
         moving = [
             record for record, _ in steps
             if record.started_at is not None and layout.flight_id_at(record.started_at) != record.id.split("Z")[0] + "Z"
         ]
-        if not moving:
-            return
         recorder = self._recorder
-        if recorder is not None:
-            # Also waits for a cut's background stop into an older flight,
-            # and forgets a pending restart into the old path.
-            self._write_recorder_events(self._guard("stopping the recording", recorder.stop) or ())
         renamed: dict[str, str] = {}
-        # A journal copy in progress would write into (and recreate) the old
-        # folder: rename only between copies.
-        with getattr(self._journal, "lock", None) or contextlib.nullcontext():
-            for record in moving:
-                old_id = record.id
-                if record is self._record:
-                    # Node log writes are held over the rename.
-                    self._guard(f"renaming flight {old_id}", self.router.move,
-                                lambda record=record: (self._rename_flight(record), record.logs_dir)[1])
-                else:
-                    self._guard(f"renaming flight {old_id}", self._rename_flight, record)
-                if record.id != old_id:
-                    renamed[old_id] = record.id
-        self._relink(renamed)
+        if moving:
+            # A journal copy in progress would write into (and recreate) the old
+            # folder: rename only between copies.
+            with getattr(self._journal, "lock", None) or contextlib.nullcontext():
+                for record in moving:
+                    old_id = record.id
+                    if record is self._record:
+                        # Node log writes are held over the rename.
+                        self._guard(f"renaming flight {old_id}", self.router.move,
+                                    lambda record=record: (self._rename_flight(record), record.logs_dir)[1])
+                    else:
+                        self._guard(f"renaming flight {old_id}", self._rename_flight, record)
+                    if record.id != old_id:
+                        renamed[old_id] = record.id
+            self._relink(renamed)
         record = self._record
         if record is not None and record in moving:
             self._guard("pointing current at the flight", self._point_current, record)
             self._guard("switching the resource telemetry", self._resources.switch, record.path)
-            self._guard("dropping the bag from before the clock step", self._drop_presync_bags, record)
         if recorder is not None and record is not None:
-            self._write_recorder_events(
-                self._guard("restarting the recording", recorder.start, record.rosbag_dir, self._output_log(record)) or ()
-            )
+            status = self._guard("reading the recording", recorder.status) or {}
+            if status.get("active") and status.get("bag_dir") and hasattr(recorder, "retarget"):
+                # Renamed or not: its live files go into the (renamed) open flight.
+                self._guard("retargeting the recording", recorder.retarget,
+                            record.path / Path(status["bag_dir"]).name, self._output_log(record))
+            step = next((step for stepped, step in steps if stepped is record), None)
+            if step is not None:
+                self._guard("splitting the recording at the clock step", self._split_at_step, record, step)
+        for old_id, new_id in renamed.items():
+            moved = self._record_by_id(new_id)
+            if moved is not None and moved is not record:
+                for bag in bags_needing_reindex(moved.path):
+                    self._spawn(self._reindex_job, bag)
 
-    def _drop_presync_bags(self, record: FlightRecord) -> None:
-        """The bag recorded before the clock step, while nothing ran yet.
+    def _split_at_step(self, record: FlightRecord, step: float) -> None:
+        """The bag recorded before the clock step: its own folder (kept, its offset noted) or dropped."""
+        recorder = self._recorder
+        status = recorder.status() if recorder is not None else {}
+        if not status.get("active") or not status.get("bag_dir"):
+            return
+        before = Path(status["bag_dir"]).name
+        self._write_recorder_events(recorder.split(record.rosbag_dir, self._output_log(record)))
+        if self._drop_presync_bags(record, before):
+            after = Path((recorder.status() or {}).get("bag_dir") or "")
+            if after.name and after.parent == record.path and after.is_dir() and not any(after.iterdir()):
+                after.rmdir()
+                # The recording takes the dropped folder's name.
+                (record.path / before).mkdir(exist_ok=True)
+                recorder.retarget(record.path / before, self._output_log(record))
+            segments = [segment for segment in (record.data.get("rosbag") or {}).get("segments") or []
+                        if segment.get("bag") != before]
+            record.set_rosbag(segments=segments)
+        else:
+            self._note_clock_offset(record, before, step)
+        self._note_rosbag(record)
+
+    @staticmethod
+    def _note_clock_offset(record: FlightRecord, bag: str, step: float) -> None:
+        """flight.yaml ``rosbag.clock_offsets``: seconds to add to a bag's stamps (recorded on a stale clock)."""
+        offsets = dict((record.data.get("rosbag") or {}).get("clock_offsets") or {})
+        offsets[bag] = round(float(offsets.get(bag) or 0.0) + step, 3)
+        record.set_rosbag(clock_offsets=offsets)
+
+    def _shift_resources(self, record: FlightRecord, shift: Callable[[datetime], datetime], is_open: bool) -> None:
+        """``resources.jsonl``'s times through ``shift`` (written while the clock was stale)."""
+        path = record.path / RESOURCES_FILE
+        if not path.is_file():
+            return
+        if is_open:
+            self._resources.switch(None)
+        try:
+            lines = []
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    sample = json.loads(raw)
+                    moment = layout.parse_iso8601(sample.get("t"))
+                except (ValueError, AttributeError):
+                    lines.append(raw + "\n")
+                    continue
+                if moment is not None:
+                    sample["t"] = resource_time(shift(moment))
+                lines.append(json.dumps(sample) + "\n")
+            layout.write_atomically(path, "".join(lines))
+        finally:
+            if is_open:
+                self._resources.switch(record.path)
+
+    def _drop_presync_bags(self, record: FlightRecord, bag_name: str | None = None) -> bool:
+        """The bag recorded before the clock step, while nothing ran yet: dropped (True).
 
         It holds only a few seconds of the daemon's own messages, stamped
-        with the stale clock; the restarted recording takes ``rosbag``
-        instead of leaving a near-empty ``rosbag`` beside ``rosbag_2``.
-        Once anything ran (a node started, armed, ...) the bag is kept.
+        with the stale clock; the recording continues in ``rosbag`` instead
+        of leaving a near-empty ``rosbag`` beside ``rosbag_2``. Once anything
+        ran (a node started, armed, ...) the bag is kept (False).
         """
         if any(entry.get("event") not in QUIET_EVENTS
                or (entry.get("event") == "processes_running" and entry.get("processes"))
                for entry in record.timeline()):
-            return
-        for bag in bag_directories(record.path):
+            return False
+        bags = [record.path / bag_name] if bag_name else bag_directories(record.path)
+        for bag in bags:
+            if not bag.exists():
+                continue
             shutil.rmtree(bag)
             layout.fsync_directory(record.path)
             record.event("recording_dropped", at=self._now(), bag=bag.name,
                          reason="recorded before the clock step, while nothing ran")
-        self._note_rosbag(record)
+        return True
 
     def _rename_flight(self, record: FlightRecord) -> str:
         old_path, old_id = record.path, record.id
@@ -2211,5 +2469,6 @@ class FlightDataController:
             "resources": part("resource telemetry status", self._resources.status, {}),
             "software": part("software status", self._software_status, {}),
             "recording_health": part("recording health", self._recording_health_status, {}),
+            "gps_time": part("GPS time status", self.gps_time.status, {}),
             "error": self._last_error,
         }

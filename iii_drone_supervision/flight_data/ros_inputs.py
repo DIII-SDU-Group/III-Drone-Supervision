@@ -57,6 +57,12 @@ API:
   never), for the pre-arm recording gate. Never raises into the daemon: without
   ``rclpy`` or the interfaces every input stays unknown and ``status()`` says
   why.
+- ``call_split(timeout_s) -> (ok, error)``: the boot's recorder's split
+  service (``/rosbag2_recorder/split_bagfile``), called at a cut.
+- ``on_gps(fix_type, time_utc_usec, timestamp, timestamp_sample,
+  received_ns)``: each PX4 GPS sample (``/fmu/out/vehicle_gps_position``)
+  with its DDS reception time, for chrony's PX4 GPS reference clock
+  (``gps_time``).
 """
 
 from __future__ import annotations
@@ -76,6 +82,12 @@ CUSTOM_OPERATION_STATUS_TOPIC = "/mission/custom_operation/mode_status"
 GRIPPER_STATUS_TOPIC = "/payload/charger_gripper/gripper_status"
 GRIPPER_STATUS_CLOSED = 1
 VEHICLE_STATUS_TOPIC = "/fmu/out/vehicle_status_v1"
+# PX4's GPS fix and UTC (px4_msgs SensorGps), for the onboard clock
+# (gps_time: chrony's PX4 GPS reference clock).
+GPS_TOPIC = "/fmu/out/vehicle_gps_position"
+# The boot's recorder's split service (rosbag2_interfaces/srv/SplitBagfile):
+# a cut closes the current bag file there (recorder.BagRecorder.split).
+SPLIT_SERVICE = "/rosbag2_recorder/split_bagfile"
 # PX4's VehicleStatus.nav_state names (px4_msgs NAVIGATION_STATE_*); 23-30
 # are the external modes (III's mission modes, the Custom Operation), named
 # from the mission status's mode registry where it knows them.
@@ -264,7 +276,12 @@ class RosInputs:
         vehicle_status_topic: str = VEHICLE_STATUS_TOPIC,
         on_active_set: Callable[[dict], None] | None = None,
         on_parameter_update: Callable[[dict], None] | None = None,
+        on_gps: Callable[..., None] | None = None,
+        gps_topic: str = GPS_TOPIC,
     ):
+        self._on_gps = on_gps
+        self._gps_topic = gps_topic
+        self._split_client: Any = None
         self._on_active_set = on_active_set
         self._on_parameter_update = on_parameter_update
         self._spin_lock = threading.Lock()
@@ -347,6 +364,18 @@ class RosInputs:
             )
         except Exception as exc:  # no px4_msgs: the timeline has no px4_mode events
             self._error = f"flight data: PX4's vehicle status not followed: {exc}"
+        if self._on_gps is not None:
+            try:
+                from px4_msgs.msg import SensorGps
+
+                node.create_subscription(
+                    SensorGps,
+                    self._gps_topic,
+                    self._gps_sample,
+                    _qos(reliable=False, transient_local=False),
+                )
+            except Exception as exc:  # no px4_msgs: no GPS time for chrony
+                self._error = f"flight data: PX4's GPS not followed: {exc}"
         from std_msgs.msg import String
 
         for topic, handler, depth in (
@@ -391,6 +420,56 @@ class RosInputs:
                     self._watched.pop(topic, None)
                     self._watch_errors[topic] = f"cannot subscribe ({type_name}): {exc}"
 
+    def _gps_sample(self, msg: Any, info: Any = None) -> None:
+        """A PX4 GPS sample with its reception time (the middleware's, else now)."""
+        received = None
+        try:
+            received = int(info["received_timestamp"]) if info else None
+        except (KeyError, TypeError, ValueError):
+            received = None
+        if not received:
+            received = time.time_ns()
+        try:
+            self._on_gps(int(msg.fix_type), int(msg.time_utc_usec), int(msg.timestamp),
+                         int(msg.timestamp_sample), received)
+        except Exception as exc:  # the clock feed never stops the inputs
+            self._error = f"flight data: handling a GPS sample failed: {exc}"
+
+    def call_split(self, timeout_s: float = 5.0) -> tuple[bool, str]:
+        """Split the boot's recording (``/rosbag2_recorder/split_bagfile``): (ok, error)."""
+        node = self._node
+        if node is None:
+            return False, self._error or "the flight data ROS node is not running"
+        try:
+            from rosbag2_interfaces.srv import SplitBagfile
+        except Exception as exc:  # no rosbag2_interfaces
+            return False, f"rosbag2_interfaces unavailable: {exc}"
+        deadline = time.monotonic() + timeout_s
+        with self._spin_lock:
+            client = self._split_client
+            if client is None:
+                client = node.create_client(SplitBagfile, SPLIT_SERVICE)
+                self._split_client = client
+        if not client.wait_for_service(timeout_sec=max(0.1, timeout_s)):
+            return False, f"{SPLIT_SERVICE} is not available"
+        with self._spin_lock:
+            future = client.call_async(SplitBagfile.Request())
+        while not future.done():
+            if time.monotonic() >= deadline or self._stop.is_set():
+                try:
+                    client.remove_pending_request(future)
+                except Exception:  # silent: the request is dropped either way
+                    pass
+                return False, f"{SPLIT_SERVICE} did not answer within {timeout_s:g} s"
+            executor = self._executor
+            if executor is None:
+                return False, "the flight data ROS node stopped"
+            with self._spin_lock:
+                executor.spin_once(timeout_sec=0.02)
+        if future.exception() is not None:
+            return False, f"{SPLIT_SERVICE} failed: {future.exception()}"
+        return True, ""
+
     def topic_ages(self) -> dict[str, float | None]:
         now = self._clock()
         ages: dict[str, float | None] = {
@@ -418,6 +497,7 @@ class RosInputs:
         executor, node = self._executor, self._node
         self._executor = None
         self._node = None
+        self._split_client = None
         if executor is not None:
             try:
                 executor.shutdown(timeout_sec=0.5)

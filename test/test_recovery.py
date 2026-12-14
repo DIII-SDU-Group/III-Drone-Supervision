@@ -702,3 +702,16 @@ def test_the_health_is_republished_every_second_while_booted():
     assert published == [True]
     manager._stop_health_timer()
     assert manager._node.destroyed == manager._node.timers
+
+
+def test_an_entity_exit_during_the_daemons_stop_is_no_fault():
+    """SIGTERM: the daemon is stopping first; its children's exits are its stop, never recovered."""
+    manager = _manager()
+    manager.begin_daemon_stop()
+    exited = SystemManager._make_process_exited_callback(manager, "tf", 1)
+    exited(type("Event", (), {"pid": 102, "returncode": -15})(), None)
+
+    assert [(name, fields["reason"]) for name, fields in _events(manager)] == [
+        ("node_stopped", "daemon stop (return code -15)")]
+    assert manager.recovery_due() == []
+    assert not _events(manager, "recovery_scheduled", "node_recovered")
